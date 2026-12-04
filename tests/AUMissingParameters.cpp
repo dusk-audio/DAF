@@ -132,8 +132,9 @@ OSStatus pickFactoryPreset(AudioUnit unit, const SInt32 number)
                                 &preset, sizeof(preset));
 }
 
-// +infinity from its bits: the tests build with -ffast-math, under which an infinity the compiler can see is undefined
-float infinity()
+// +infinity from its bits: the tests build with -ffast-math, under which an infinity the compiler can see is undefined.
+// It is not called infinity: under -ffast-math clang 17 (Xcode 16) warns about any call to a function of that name.
+float nonFinite()
 {
     const uint32_t bits = 0x7f800000U;
     float value;
@@ -226,7 +227,7 @@ int main()
         Unit instance(component);
         DAF_ASSERT_NOT_EQUAL(instance.unit, nullptr, "test AU must instantiate");
         DAF_ASSERT_EQUAL(load(instance.unit, makeClassInfo(1, true,
-                                                          { { "old", 2.0f }, { "added", infinity() },
+                                                          { { "old", 2.0f }, { "added", nonFinite() },
                                                             { "integer", 4.0f } })),
                          noErr, "a state with a value that is not finite must load");
         DAF_ASSERT_EQUAL(gPluginValues[kParamOld], 2.0f, "the other parameters must take their saved values");
