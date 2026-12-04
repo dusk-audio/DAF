@@ -1,0 +1,1124 @@
+/*
+ * Dusk Audio Framework (DAF)
+ * Copyright (C) 2026 Dusk Audio
+ *
+ * Permission to use, copy, modify, and/or distribute this software for any purpose with
+ * or without fee is hereby granted, provided that the above copyright notice and this
+ * permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD
+ * TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN
+ * NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL
+ * DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER
+ * IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
+ * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+
+/* The Dusk widget kit driven headless: a real Dear ImGui context with no window and no
+ * renderer, fed pointer and key events frame by frame the way the DGL bridge feeds them,
+ * and checked by what the widgets return and what they put in the draw list. */
+
+#define DAF_TEST_NO_DGL
+#include "tests.hpp"
+
+#include "widgets/imgui/DearImGui/imgui.cpp"
+#include "widgets/imgui/DearImGui/imgui_draw.cpp"
+#include "widgets/imgui/DearImGui/imgui_tables.cpp"
+#include "widgets/imgui/DearImGui/imgui_widgets.cpp"
+#include "widgets/dusk/DuskWidgets.cpp"
+
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace dw = DuskWidgets;
+
+// --------------------------------------------------------------------------------------------------------------------
+
+static bool approx(const float a, const float b, const float tolerance = 1.0e-4f)
+{
+    return std::fabs(a - b) <= tolerance;
+}
+
+// One Dear ImGui context per test, so a click in one test cannot pair with a click in
+// the next into a double-click.
+class Harness
+{
+public:
+    Harness()
+    {
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        ImGuiIO& io(ImGui::GetIO());
+        io.IniFilename = nullptr;
+        io.LogFilename = nullptr;
+        io.DisplaySize = ImVec2(600.0f, 600.0f);
+        io.DeltaTime = 1.0f / 60.0f;
+        // The modifier keys as Linux and Windows report them; macOS swaps Cmd and Ctrl
+        // before the kit sees them.
+        io.ConfigMacOSXBehaviors = false;
+        // Lines drawn from the atlas would sample it away from the white pixel and read as
+        // text to glyphVertices().
+        ImGui::GetStyle().AntiAliasedLinesUseTex = false;
+
+        ImFont* const font = io.Fonts->AddFontDefault();
+        knobs.reserve(*io.Fonts, 64);
+        io.Fonts->Build();
+        knobs.rasterise(*io.Fonts);
+        io.Fonts->SetTexID((ImTextureID) 1);
+
+        fonts.caption = fonts.label = fonts.pill = fonts.band = font;
+        fonts.title = fonts.value = fonts.valueLarge = fonts.textEntry = font;
+    }
+
+    ~Harness()
+    {
+        ImGui::DestroyContext();
+    }
+
+    void move(const float x, const float y) { ImGui::GetIO().AddMousePosEvent(x, y); }
+    void button(const int which, const bool down) { ImGui::GetIO().AddMouseButtonEvent(which, down); }
+    void key(const ImGuiKey which, const bool down) { ImGui::GetIO().AddKeyEvent(which, down); }
+    void wheel(const float notches) { ImGui::GetIO().AddMouseWheelEvent(0.0f, notches); }
+    void type(const char* const text) { ImGui::GetIO().AddInputCharactersUTF8(text); }
+
+    // Runs one frame, drawing whatever `draw` submits, and keeps its vertices.
+    template <typename Draw>
+    void frame(const Draw& draw)
+    {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+        ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
+        ImGui::Begin("##widgets", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove
+                     | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
+
+        dw::Context ctx;
+        ctx.dl = ImGui::GetWindowDrawList();
+        ctx.theme = &theme;
+        ctx.fonts = &fonts;
+        ctx.knobAtlas = &knobs;
+        ctx.drag = &drag;
+        ctx.entry = withEntry ? &entry : nullptr;
+        ctx.scale = 1.0f;
+
+        draw(ctx);
+        textFieldOpen = ctx.textFieldOpen;
+        shortcuts = dw::shortcutsAvailable(ctx);
+        vertices.assign(ctx.dl->VtxBuffer.begin(), ctx.dl->VtxBuffer.end());
+
+        ImGui::End();
+        ImGui::Render();
+    }
+
+    template <typename Draw>
+    void frames(const int count, const Draw& draw)
+    {
+        for (int i = 0; i < count; ++i)
+            frame(draw);
+    }
+
+    bool hasColour(const ImU32 colour) const
+    {
+        for (size_t i = 0; i < vertices.size(); ++i)
+            if (vertices[i].col == colour)
+                return true;
+        return false;
+    }
+
+    // Vertices that sample the atlas away from its white pixel: text, here.
+    int glyphVertices() const
+    {
+        const ImVec2 white = ImGui::GetFontTexUvWhitePixel();
+        int count = 0;
+        for (size_t i = 0; i < vertices.size(); ++i)
+            if (vertices[i].uv.x != white.x || vertices[i].uv.y != white.y)
+                ++count;
+        return count;
+    }
+
+    bool allInside(const ImVec2 tl, const ImVec2 br, const float slack) const
+    {
+        for (size_t i = 0; i < vertices.size(); ++i)
+        {
+            const ImVec2 p = vertices[i].pos;
+            // a range check rather than isnan, the tests are built with -ffast-math
+            if (!(p.x >= tl.x - slack && p.x <= br.x + slack && p.y >= tl.y - slack && p.y <= br.y + slack))
+            {
+                d_stderr2("vertex outside the widget: %f %f", (double) p.x, (double) p.y);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    dw::Theme theme;
+    dw::Fonts fonts;
+    dw::KnobAtlas knobs;
+    dw::DragState drag;
+    dw::EntryState entry;
+    bool withEntry = true;
+    bool textFieldOpen = false;
+    bool shortcuts = true;
+    std::vector<ImDrawVert> vertices;
+};
+
+// --------------------------------------------------------------------------------------------------------------------
+// Range
+
+// Dusk Studio's EqKnobTravel, which the anchor law has to reproduce: knob position to
+// value through the table, and back.
+static float eqValueAt(const float* const a, const int count, const bool reversed, float position)
+{
+    const int last = count - 1;
+    position = position < 0.0f ? 0.0f : (position > 1.0f ? 1.0f : position);
+    const float turned = position * (float) last;
+    const float x = reversed ? (float) last - turned : turned;
+    const int i = (int) x < last - 1 ? (int) x : last - 1;
+    return a[i] + (x - (float) i) * (a[i + 1] - a[i]);
+}
+
+static float eqPositionOf(const float* const a, const int count, const bool reversed, const float value)
+{
+    const int last = count - 1;
+    float x = 0.0f;
+    if (!(value < a[last]))
+        x = (float) last;
+    else if (value > a[0])
+    {
+        int i = 0;
+        while (value > a[i + 1])
+            ++i;
+        x = (float) i + (value - a[i]) / (a[i + 1] - a[i]);
+    }
+    return (reversed ? (float) last - x : x) / (float) last;
+}
+
+static int testRangeAnchors()
+{
+    static const float rising[] = { 20.0f, 30.0f, 60.0f, 100.0f, 200.0f };
+    const dw::Range freq = dw::Range::withAnchors(rising, 5);
+
+    DAF_ASSERT_EQUAL(approx(freq.start, 20.0f) && approx(freq.end, 200.0f), true, "an anchor range spans its table");
+    DAF_ASSERT_EQUAL(approx(freq.toNorm(20.0f), 0.0f), true, "first anchor at the start of the travel");
+    DAF_ASSERT_EQUAL(approx(freq.toNorm(200.0f), 1.0f), true, "last anchor at the end of the travel");
+    DAF_ASSERT_EQUAL(approx(freq.toNorm(60.0f), 0.5f), true, "middle anchor at the middle");
+    DAF_ASSERT_EQUAL(approx(freq.toNorm(45.0f), 0.375f), true, "linear between two anchors");
+    DAF_ASSERT_EQUAL(approx(freq.fromNorm(0.375f), 45.0f), true, "and back");
+    DAF_ASSERT_EQUAL(approx(freq.toNorm(5.0f), 0.0f), true, "a value under the table rests on its start");
+    DAF_ASSERT_EQUAL(approx(freq.toNorm(5000.0f), 1.0f), true, "a value over the table rests on its end");
+    DAF_ASSERT_EQUAL(approx(freq.fromNorm(-1.0f), 20.0f) && approx(freq.fromNorm(2.0f), 200.0f), true,
+                     "travel past the ends clamps");
+
+    const dw::Range q = dw::Range::withAnchors(rising, 5, true);
+    DAF_ASSERT_EQUAL(approx(q.start, 200.0f) && approx(q.end, 20.0f), true, "a reversed table starts at its end");
+    DAF_ASSERT_EQUAL(approx(q.toNorm(200.0f), 0.0f) && approx(q.toNorm(20.0f), 1.0f), true,
+                     "a reversed table turns the other way");
+    DAF_ASSERT_EQUAL(approx(q.fromNorm(0.25f), 100.0f), true, "a quarter of a reversed table");
+
+    static const float falling[] = { 8.0f, 4.0f, 2.0f, 1.0f };
+    const dw::Range down = dw::Range::withAnchors(falling, 4);
+    DAF_ASSERT_EQUAL(approx(down.toNorm(8.0f), 0.0f) && approx(down.toNorm(1.0f), 1.0f), true,
+                     "a falling table reads from its first anchor");
+    DAF_ASSERT_EQUAL(approx(down.toNorm(3.0f), 0.5f), true, "between two falling anchors");
+    DAF_ASSERT_EQUAL(approx(down.fromNorm(0.5f), 3.0f), true, "and back");
+    DAF_ASSERT_EQUAL(approx(down.toNorm(0.5f), 1.0f) && approx(down.toNorm(9.0f), 0.0f), true,
+                     "a falling table clamps the right way round");
+
+    static const float flat[] = { 1.0f, 2.0f, 2.0f, 3.0f };
+    const dw::Range run = dw::Range::withAnchors(flat, 4);
+    DAF_ASSERT_EQUAL(approx(run.toNorm(2.0f), 1.0f / 3.0f), true, "a run of equal anchors reads its first");
+    DAF_ASSERT_EQUAL(approx(run.fromNorm(0.5f), 2.0f), true, "a flat run holds its value");
+
+    static const float one[] = { 5.0f };
+    const dw::Range single = dw::Range::withAnchors(one, 1);
+    DAF_ASSERT_EQUAL(approx(single.toNorm(0.5f), 0.5f), true, "a one-anchor table is no law at all");
+
+    // A 21-anchor frequency table and its Q, against the travel Dusk Studio's EQ knobs have.
+    float table[21];
+    for (int i = 0; i < 21; ++i)
+        table[i] = 30.0f * std::pow(2.0f, (float) i * 0.45f) + (float) (i % 3);
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        const bool reversed = pass == 1;
+        const dw::Range law = dw::Range::withAnchors(table, 21, reversed);
+        for (int step = 0; step <= 200; ++step)
+        {
+            const float position = (float) step / 200.0f;
+            const float expected = eqValueAt(table, 21, reversed, position);
+            DAF_ASSERT_EQUAL(approx(law.fromNorm(position), expected, expected * 1.0e-5f), true,
+                             "travel to value matches EqKnobTravel");
+            DAF_ASSERT_EQUAL(approx(law.toNorm(expected), eqPositionOf(table, 21, reversed, expected), 1.0e-4f),
+                             true, "value to travel matches EqKnobTravel");
+        }
+    }
+
+    // The skew law is untouched.
+    const dw::Range fader = dw::Range::withMidPoint(-90.0f, 6.0f, -12.0f);
+    DAF_ASSERT_EQUAL(approx(fader.toNorm(-12.0f), 0.5f), true, "the mid-point skew still centres");
+    DAF_ASSERT_EQUAL(approx(fader.fromNorm(fader.toNorm(-24.0f)), -24.0f, 1.0e-3f), true, "and round-trips");
+    return 0;
+}
+
+static int testRangeInterval()
+{
+    const dw::Range faderDb = dw::Range(-100.0f, 12.0f).withInterval(0.1f);
+    DAF_ASSERT_EQUAL(faderDb.snap(-4.23f) == -4.2f, true, "a tenth lands on the float a user typing -4.2 gets");
+    DAF_ASSERT_EQUAL(faderDb.snap(-4.25f) == -4.2f || faderDb.snap(-4.25f) == -4.3f, true, "half a step rounds");
+    DAF_ASSERT_EQUAL(faderDb.snap(0.04f) == 0.0f, true, "zero is on the grid");
+    DAF_ASSERT_EQUAL(faderDb.snap(13.0f) == 12.0f && faderDb.snap(-101.0f) == -100.0f, true, "snapping clamps");
+
+    const dw::Range choice = dw::Range(0.0f, 3.0f).withInterval(1.0f);
+    DAF_ASSERT_EQUAL(choice.snap(1.6f) == 2.0f && choice.snap(1.4f) == 1.0f, true, "a choice snaps to the nearest");
+    DAF_ASSERT_EQUAL(choice.snap(-0.4f) == 0.0f && choice.snap(3.4f) == 3.0f, true, "and stays in range");
+
+    const dw::Range inverted = dw::Range(3.0f, 0.0f).withInterval(1.0f);
+    DAF_ASSERT_EQUAL(inverted.snap(1.4f) == 1.0f && inverted.snap(4.0f) == 3.0f, true,
+                     "an inverted range snaps from its lower end");
+
+    const dw::Range thirds = dw::Range(0.0f, 1.0f).withInterval(0.3f);
+    DAF_ASSERT_EQUAL(approx(thirds.snap(0.5f), 0.6f, 1.0e-6f) && approx(thirds.snap(0.95f), 0.9f, 1.0e-6f), true,
+                     "an interval that is not a fraction of one snaps by multiples");
+
+    const dw::Range none = dw::Range(0.0f, 1.0f).withInterval(-1.0f);
+    DAF_ASSERT_EQUAL(none.interval == 0.0f && approx(none.snap(0.123f), 0.123f, 0.0f), true,
+                     "no interval only clamps");
+
+    static const float anchors[] = { 0.5f, 1.0f, 2.0f, 4.0f };
+    const dw::Range qRange = dw::Range::withAnchors(anchors, 4, true).withInterval(0.01f);
+    DAF_ASSERT_EQUAL(qRange.anchors == anchors && qRange.reversed, true, "an interval keeps the anchor law");
+    DAF_ASSERT_EQUAL(approx(qRange.snap(1.234f), 1.23f, 1.0e-6f), true, "snapping an anchor range");
+    return 0;
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// knob
+
+namespace
+{
+// A knob at (100, 100) the way a view drives one: the value it returns goes back in.
+struct KnobRig
+{
+    Harness& gui;
+    dw::Range range;
+    dw::KnobStyle style;
+    float value;
+    float defaultValue;
+    dw::KnobResult last;
+    bool everChanged = false;
+    bool everReset = false;
+    bool everRight = false;
+
+    KnobRig(Harness& harness, const dw::Range& r, const float v, const float d)
+        : gui(harness), range(r), value(v), defaultValue(d) {}
+
+    void step()
+    {
+        gui.frame([this](dw::Context& ctx) {
+            last = dw::knob(ctx, "##knob", ImVec2(100.0f, 100.0f), 20.0f, value, range, defaultValue, style);
+            if (last.changed)
+                value = last.value;
+            everChanged = everChanged || last.changed;
+            everReset = everReset || last.reset;
+            everRight = everRight || last.rightClicked;
+        });
+    }
+
+    void press() { gui.button(ImGuiMouseButton_Left, true); step(); }
+    void release() { gui.button(ImGuiMouseButton_Left, false); step(); }
+    void moveTo(const float x, const float y) { gui.move(x, y); step(); }
+};
+}
+
+static int testKnobDrag()
+{
+    {
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.5f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        knob.press();
+        knob.step();
+        knob.release();
+        DAF_ASSERT_EQUAL(knob.everChanged, false, "a click that does not move leaves the value alone");
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.5f, 0.0f), true, "not even by a round trip through the law");
+    }
+    {
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.5f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        knob.press();
+        DAF_ASSERT_EQUAL(knob.last.dragging, true, "a press starts the drag");
+        knob.moveTo(100.0f, 86.0f);
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.6f), true, "14 px of a 140 px travel turns a tenth");
+        knob.moveTo(100.0f, -500.0f);
+        DAF_ASSERT_EQUAL(approx(knob.value, 1.0f), true, "dragging past the end stops there");
+        knob.moveTo(100.0f, -486.0f);
+        DAF_ASSERT_EQUAL(approx(knob.value, 1.0f), true, "and comes back only once the pointer does");
+        knob.release();
+        DAF_ASSERT_EQUAL(knob.last.dragging, false, "a release ends it");
+    }
+
+    // Shift, Ctrl and Super (Cmd where ImGui does not swap it to Ctrl) each turn it fine.
+    const ImGuiKey fineKeys[] = { ImGuiMod_Shift, ImGuiMod_Ctrl, ImGuiMod_Super };
+    for (int i = 0; i < 3; ++i)
+    {
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.5f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        gui.key(fineKeys[i], true);
+        knob.press();
+        knob.moveTo(100.0f, 86.0f);
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.525f), true, "a fine drag turns a quarter as far");
+        gui.key(fineKeys[i], false);
+        knob.step();
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.525f), true, "letting go of the modifier does not jump");
+        knob.moveTo(100.0f, 72.0f);
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.625f), true, "then the drag goes on at full rate");
+        knob.release();
+    }
+    {
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.5f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        knob.press();
+        knob.moveTo(100.0f, 86.0f);
+        gui.key(ImGuiMod_Ctrl, true);
+        knob.step();
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.6f), true, "pressing the modifier part way does not jump");
+        knob.moveTo(100.0f, 72.0f);
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.625f), true, "it only slows what follows");
+        knob.release();
+    }
+    {
+        // A stepped knob snaps as it is dragged.
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 3.0f).withInterval(1.0f), 1.0f, 0.0f);
+        knob.moveTo(100.0f, 100.0f);
+        knob.press();
+        knob.moveTo(100.0f, 90.0f);
+        DAF_ASSERT_EQUAL(approx(knob.value, 1.0f, 0.0f), true, "under half a step stays put");
+        knob.moveTo(100.0f, 40.0f);
+        DAF_ASSERT_EQUAL(approx(knob.value, 2.0f, 0.0f), true, "past half a step lands on the next");
+        knob.release();
+    }
+    return 0;
+}
+
+static int testKnobReset()
+{
+    {
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.8f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        knob.press();
+        knob.release();
+        DAF_ASSERT_EQUAL(knob.everReset, false, "one click is not a reset");
+        knob.press();
+        DAF_ASSERT_EQUAL(knob.last.reset && knob.last.changed, true, "a double-click resets");
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.25f, 0.0f), true, "to the default");
+        knob.moveTo(100.0f, 60.0f);
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.25f, 0.0f), true, "and the rest of that press drags nothing");
+        knob.release();
+    }
+    {
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.8f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        gui.key(ImGuiMod_Alt, true);
+        knob.press();
+        DAF_ASSERT_EQUAL(knob.last.reset && knob.last.changed, true, "an Alt-click resets");
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.25f, 0.0f), true, "to the default");
+        knob.moveTo(100.0f, 60.0f);
+        DAF_ASSERT_EQUAL(knob.last.dragging || !approx(knob.value, 0.25f, 0.0f), false,
+                         "an Alt-click does not drag");
+        knob.release();
+        gui.key(ImGuiMod_Alt, false);
+    }
+    {
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.25f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        gui.key(ImGuiMod_Alt, true);
+        knob.press();
+        DAF_ASSERT_EQUAL(knob.last.reset, true, "a reset at the default still says so");
+        DAF_ASSERT_EQUAL(knob.last.changed, false, "and that nothing moved");
+        knob.release();
+        gui.key(ImGuiMod_Alt, false);
+    }
+    {
+        // Alt with Shift is not the reset click: it is a fine drag.
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.5f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        gui.key(ImGuiMod_Alt, true);
+        gui.key(ImGuiMod_Shift, true);
+        knob.press();
+        knob.moveTo(100.0f, 86.0f);
+        DAF_ASSERT_EQUAL(knob.everReset, false, "Alt with another modifier is no reset");
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.525f), true, "it drags fine");
+        knob.release();
+    }
+    return 0;
+}
+
+static int testKnobRightClickAndWheel()
+{
+    {
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.5f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        gui.button(ImGuiMouseButton_Right, true);
+        knob.step();
+        DAF_ASSERT_EQUAL(knob.everRight, false, "the menu waits for the release");
+        gui.button(ImGuiMouseButton_Right, false);
+        knob.step();
+        DAF_ASSERT_EQUAL(knob.last.rightClicked, true, "a right-click is reported");
+        DAF_ASSERT_EQUAL(knob.everChanged, false, "and changes nothing");
+
+        knob.moveTo(300.0f, 300.0f);
+        gui.button(ImGuiMouseButton_Right, true);
+        knob.step();
+        gui.button(ImGuiMouseButton_Right, false);
+        knob.step();
+        DAF_ASSERT_EQUAL(knob.last.rightClicked, false, "not off the knob");
+    }
+    {
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 3.0f).withInterval(1.0f), 1.0f, 0.0f);
+        knob.moveTo(100.0f, 100.0f);
+        gui.wheel(1.0f);
+        knob.step();
+        DAF_ASSERT_EQUAL(approx(knob.value, 2.0f, 0.0f), true, "a notch smaller than a step still moves one");
+        gui.wheel(-1.0f);
+        knob.step();
+        gui.wheel(-1.0f);
+        knob.step();
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.0f, 0.0f), true, "down as well");
+        gui.wheel(-1.0f);
+        knob.step();
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.0f, 0.0f), true, "and not past the end");
+    }
+    {
+        // A reversed table: up the travel is down the value.
+        static const float anchors[] = { 0.5f, 1.0f, 2.0f, 4.0f, 8.0f };
+        Harness gui;
+        KnobRig knob(gui, dw::Range::withAnchors(anchors, 5, true), 2.0f, 2.0f);
+        knob.moveTo(100.0f, 100.0f);
+        gui.wheel(1.0f);
+        knob.step();
+        DAF_ASSERT_EQUAL(knob.value < 2.0f, true, "the wheel follows the travel, not the value");
+    }
+    {
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.5f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        gui.wheel(1.0f);
+        knob.step();
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.52f), true, "a continuous knob moves by its wheel step");
+    }
+    return 0;
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// fader
+
+namespace
+{
+// A fader whose track runs from y 68 to 332 (inset 18 from 50..350), 264 px of travel.
+// ImGui floors pointer positions to whole pixels, so the moves below are whole pixels.
+struct FaderRig
+{
+    Harness& gui;
+    dw::Range range;
+    float value;
+    float defaultValue;
+    dw::FaderResult last;
+    bool everChanged = false;
+
+    FaderRig(Harness& harness, const dw::Range& r, const float v, const float d)
+        : gui(harness), range(r), value(v), defaultValue(d) {}
+
+    void step()
+    {
+        gui.frame([this](dw::Context& ctx) {
+            last = dw::fader(ctx, "##fader", ImVec2(50.0f, 50.0f), ImVec2(90.0f, 350.0f), value, range,
+                             defaultValue);
+            if (last.changed)
+                value = last.value;
+            everChanged = everChanged || last.changed;
+        });
+    }
+
+    void press() { gui.button(ImGuiMouseButton_Left, true); step(); }
+    void release() { gui.button(ImGuiMouseButton_Left, false); step(); }
+    void moveTo(const float y) { gui.move(70.0f, y); step(); }
+};
+}
+
+static int testFader()
+{
+    {
+        Harness gui;
+        FaderRig fader(gui, dw::Range(0.0f, 1.0f), 0.2f, 0.75f);
+        fader.moveTo(200.0f);
+        // ImGui finds the hovered window from the frame before, and a new context has none.
+        fader.step();
+        DAF_ASSERT_EQUAL(fader.last.hovered, true, "the fader reports hover");
+        fader.press();
+        DAF_ASSERT_EQUAL(approx(fader.value, 0.5f), true, "a press puts the cap under the pointer");
+        fader.moveTo(134.0f);
+        DAF_ASSERT_EQUAL(approx(fader.value, 0.75f), true, "and it follows the pointer");
+        fader.release();
+    }
+    {
+        Harness gui;
+        FaderRig fader(gui, dw::Range(0.0f, 1.0f), 0.2f, 0.75f);
+        fader.moveTo(200.0f);
+        gui.key(ImGuiMod_Shift, true);
+        fader.press();
+        DAF_ASSERT_EQUAL(approx(fader.value, 0.2f, 0.0f), true, "a fine press leaves the cap where it is");
+        fader.moveTo(134.0f);
+        DAF_ASSERT_EQUAL(approx(fader.value, 0.2625f), true, "and moves it a quarter as far as the pointer");
+        // ImGui holds a pointer move queued after a key change back to the next frame.
+        gui.key(ImGuiMod_Shift, false);
+        fader.step();
+        fader.moveTo(68.0f);
+        DAF_ASSERT_EQUAL(approx(fader.value, 0.5125f), true,
+                         "letting go of the modifier keeps it relative, at full rate, with no jump");
+        fader.release();
+    }
+    {
+        Harness gui;
+        FaderRig fader(gui, dw::Range(0.0f, 1.0f), 0.2f, 0.75f);
+        fader.moveTo(200.0f);
+        fader.press();
+        gui.key(ImGuiMod_Ctrl, true);
+        fader.step();
+        DAF_ASSERT_EQUAL(approx(fader.value, 0.5f), true, "going fine part way does not jump");
+        fader.moveTo(134.0f);
+        DAF_ASSERT_EQUAL(approx(fader.value, 0.5625f), true, "Ctrl drags fine from where the cap is");
+        gui.key(ImGuiMod_Ctrl, false);
+        fader.release();
+    }
+    {
+        Harness gui;
+        FaderRig fader(gui, dw::Range(0.0f, 1.0f), 0.2f, 0.75f);
+        fader.moveTo(100.0f);
+        gui.key(ImGuiMod_Alt, true);
+        fader.press();
+        DAF_ASSERT_EQUAL(fader.last.reset && approx(fader.value, 0.75f, 0.0f), true,
+                         "an Alt-click resets instead of jumping to the pointer");
+        fader.moveTo(300.0f);
+        DAF_ASSERT_EQUAL(approx(fader.value, 0.75f, 0.0f) && !fader.last.dragging, true,
+                         "and drags nothing after");
+        fader.release();
+        gui.key(ImGuiMod_Alt, false);
+    }
+    {
+        Harness gui;
+        FaderRig fader(gui, dw::Range(0.0f, 1.0f), 0.2f, 0.75f);
+        fader.moveTo(200.0f);
+        fader.press();
+        fader.release();
+        fader.press();
+        DAF_ASSERT_EQUAL(fader.last.reset && approx(fader.value, 0.75f, 0.0f), true, "a double-click resets");
+        fader.release();
+
+        gui.button(ImGuiMouseButton_Right, true);
+        fader.step();
+        gui.button(ImGuiMouseButton_Right, false);
+        fader.step();
+        DAF_ASSERT_EQUAL(fader.last.rightClicked, true, "a right-click is reported");
+    }
+    {
+        Harness gui;
+        FaderRig fader(gui, dw::Range(-100.0f, 12.0f).withInterval(0.1f), 0.0f, 0.0f);
+        fader.moveTo(123.4f);
+        fader.press();
+        DAF_ASSERT_EQUAL(fader.value == fader.range.snap(fader.value), true, "a fader with an interval snaps");
+        fader.release();
+    }
+    return 0;
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// valueEntry
+
+static bool parseDecibels(const char* const text, float& value, void*)
+{
+    if (std::strncmp(text, "-INF", 4) == 0 || std::strncmp(text, "-inf", 4) == 0)
+    {
+        value = -100.0f;
+        return true;
+    }
+    char* end = nullptr;
+    const float parsed = std::strtof(text, &end);
+    if (end == text)
+        return false;
+    value = parsed;
+    return true;
+}
+
+static void formatDecibelsForEntry(const float value, char* const out, const std::size_t size, void*)
+{
+    std::snprintf(out, size, "%.1f", (double) value);
+}
+
+namespace
+{
+struct EntryRig
+{
+    Harness& gui;
+    dw::ValueCodec codec;
+    float value;
+    const char* readout = "-3.0";
+    bool drawn = true;
+    dw::ValueEntryResult last;
+
+    EntryRig(Harness& harness, const float v) : gui(harness), value(v)
+    {
+        codec.parse = parseDecibels;
+        codec.format = formatDecibelsForEntry;
+    }
+
+    void step()
+    {
+        gui.frame([this](dw::Context& ctx) {
+            last = dw::ValueEntryResult();
+            if (!drawn)
+                return;
+            last = dw::valueEntry(ctx, "##readout", ImVec2(40.0f, 40.0f), ImVec2(120.0f, 60.0f), value, readout,
+                                  codec);
+            if (last.changed)
+                value = last.value;
+        });
+    }
+
+    void click()
+    {
+        gui.move(80.0f, 50.0f);
+        step();
+        gui.button(ImGuiMouseButton_Left, true);
+        step();
+        gui.button(ImGuiMouseButton_Left, false);
+        step();
+    }
+
+    void tap(const ImGuiKey which)
+    {
+        gui.key(which, true);
+        step();
+        gui.key(which, false);
+        step();
+    }
+};
+}
+
+static int testValueEntry()
+{
+    {
+        Harness gui;
+        EntryRig entry(gui, -3.0f);
+        entry.click();
+        DAF_ASSERT_EQUAL(entry.last.editing, true, "a click opens the field");
+        entry.step();
+        DAF_ASSERT_EQUAL(gui.textFieldOpen && !gui.shortcuts, true, "an open field holds the shortcuts back");
+        DAF_ASSERT_EQUAL(std::strcmp(gui.entry.text, "-3.0"), 0, "it opens holding the readout");
+        // SetKeyboardFocusHere() lands on the frame after it is asked for.
+        entry.step();
+        DAF_ASSERT_EQUAL(ImGui::GetActiveID() != 0 && entry.last.editing, true, "with the keyboard");
+        gui.type("-6.5");
+        entry.step();
+        entry.tap(ImGuiKey_Enter);
+        DAF_ASSERT_EQUAL(approx(entry.value, -6.5f), true, "Enter commits what was typed, all of it replaced");
+        DAF_ASSERT_EQUAL(entry.last.editing || gui.entry.editing != 0, false, "and closes the field");
+        entry.step();
+        DAF_ASSERT_EQUAL(gui.textFieldOpen, false, "the shortcuts come back");
+    }
+    {
+        Harness gui;
+        EntryRig entry(gui, -3.0f);
+        bool committed = false;
+        entry.click();
+        entry.step();
+        entry.step();
+        gui.type("-INF");
+        entry.step();
+        gui.key(ImGuiKey_Enter, true);
+        entry.step();
+        committed = entry.last.committed && entry.last.changed;
+        gui.key(ImGuiKey_Enter, false);
+        entry.step();
+        DAF_ASSERT_EQUAL(committed, true, "the codec's own words parse");
+        DAF_ASSERT_EQUAL(approx(entry.value, -100.0f), true, "to its own value");
+    }
+    {
+        Harness gui;
+        EntryRig entry(gui, -3.0f);
+        bool cancelled = false;
+        entry.click();
+        entry.step();
+        entry.step();
+        gui.type("12");
+        entry.step();
+        gui.key(ImGuiKey_Escape, true);
+        entry.step();
+        cancelled = entry.last.cancelled;
+        gui.key(ImGuiKey_Escape, false);
+        entry.step();
+        DAF_ASSERT_EQUAL(cancelled, true, "Escape cancels");
+        DAF_ASSERT_EQUAL(approx(entry.value, -3.0f, 0.0f) && gui.entry.editing == 0, true,
+                         "leaving the value and closing the field");
+    }
+    {
+        Harness gui;
+        EntryRig entry(gui, -3.0f);
+        entry.click();
+        entry.step();
+        entry.step();
+        gui.type("loud");
+        entry.step();
+        entry.tap(ImGuiKey_Enter);
+        DAF_ASSERT_EQUAL(approx(entry.value, -3.0f, 0.0f), true, "text that does not parse changes nothing");
+        DAF_ASSERT_EQUAL(gui.entry.editing, (ImGuiID) 0, "and the field closes");
+    }
+    {
+        Harness gui;
+        EntryRig entry(gui, -3.0f);
+        entry.click();
+        entry.step();
+        entry.drawn = false;
+        entry.step();
+        entry.drawn = true;
+        entry.step();
+        DAF_ASSERT_EQUAL(entry.last.cancelled && !entry.last.editing, true,
+                         "a field that went undrawn is abandoned, not left open");
+    }
+    {
+        Harness gui;
+        gui.withEntry = false;
+        EntryRig entry(gui, -3.0f);
+        entry.click();
+        entry.step();
+        DAF_ASSERT_EQUAL(entry.last.editing || gui.textFieldOpen, false, "without an EntryState it is a readout");
+        DAF_ASSERT_EQUAL(gui.glyphVertices() > 0, true, "that still shows its text");
+    }
+    {
+        Harness gui;
+        EntryRig entry(gui, -12.25f);
+        entry.readout = nullptr;
+        entry.click();
+        entry.step();
+        DAF_ASSERT_EQUAL(std::strcmp(gui.entry.text, "-12.2") == 0 || std::strcmp(gui.entry.text, "-12.3") == 0,
+                         true, "without a readout the codec formats it");
+    }
+    return 0;
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// modulePill
+
+static int testModulePill()
+{
+    const ImVec2 tl(20.0f, 20.0f);
+    const ImVec2 br(220.0f, 40.0f);
+    {
+        Harness gui;
+        dw::PillResult pill;
+        bool rightClicked = false;
+        const auto draw = [&](dw::Context& ctx) {
+            pill = dw::modulePill(ctx, "##pill", tl, br, "COMP", true, 0);
+            rightClicked = rightClicked || pill.rightClicked;
+        };
+        gui.move(150.0f, 30.0f);
+        gui.frame(draw);
+        DAF_ASSERT_EQUAL(gui.hasColour(gui.theme.lampOn), true, "an accent of 0 lights the lamp colour");
+        DAF_ASSERT_EQUAL(pill.meterTl.x == tl.x && pill.meterBr.x == tl.x && pill.meterTl.y == tl.y, true,
+                         "no slot when none was asked for");
+        gui.button(ImGuiMouseButton_Right, true);
+        gui.frame(draw);
+        gui.button(ImGuiMouseButton_Right, false);
+        gui.frame(draw);
+        DAF_ASSERT_EQUAL(rightClicked, true, "a right-click is reported");
+        DAF_ASSERT_EQUAL(pill.toggled || pill.labelClicked, false, "and is neither half's click");
+
+        bool toggled = false;
+        bool labelClicked = false;
+        gui.move(30.0f, 30.0f);
+        gui.frame(draw);
+        gui.button(ImGuiMouseButton_Left, true);
+        gui.frame(draw);
+        gui.button(ImGuiMouseButton_Left, false);
+        gui.frame(draw);
+        toggled = pill.toggled;
+        gui.move(150.0f, 30.0f);
+        gui.frame(draw);
+        gui.button(ImGuiMouseButton_Left, true);
+        gui.frame(draw);
+        gui.button(ImGuiMouseButton_Left, false);
+        gui.frame(draw);
+        labelClicked = pill.labelClicked;
+        DAF_ASSERT_EQUAL(toggled && labelClicked, true, "the LED and the label still split the clicks");
+    }
+    {
+        Harness gui;
+        gui.move(500.0f, 500.0f);
+        dw::PillStyle bare;
+        bare.framed = false;
+        gui.frame([&](dw::Context& ctx) { dw::modulePill(ctx, "##pill", tl, br, "EQ", false, 0); });
+        const size_t framedVertices = gui.vertices.size();
+        DAF_ASSERT_EQUAL(gui.hasColour(gui.theme.textBypassed), true, "a framed bypassed label is dim");
+        DAF_ASSERT_EQUAL(gui.hasColour(gui.theme.pillBorder), true, "a framed pill has its border");
+        gui.frame([&](dw::Context& ctx) { dw::modulePill(ctx, "##pill", tl, br, "EQ", false, 0, bare); });
+        DAF_ASSERT_EQUAL(gui.vertices.size() < framedVertices, true, "a bare header draws less");
+        DAF_ASSERT_EQUAL(gui.hasColour(gui.theme.pillBorder), false, "no border");
+        DAF_ASSERT_EQUAL(gui.hasColour(dw::withAlpha(gui.theme.pillFill, 0.92f)), false, "no fill");
+        DAF_ASSERT_EQUAL(gui.hasColour(gui.theme.pillTextBare), true,
+                         "and its bypassed label is set lighter, to read on the section's colour");
+    }
+    {
+        Harness gui;
+        gui.move(500.0f, 500.0f);
+        dw::PillResult pill;
+        dw::PillStyle right;
+        right.meter = dw::PillMeter::right;
+        gui.frame([&](dw::Context& ctx) { pill = dw::modulePill(ctx, "##pill", tl, br, "COMP", true, 0, right); });
+        DAF_ASSERT_EQUAL(pill.meterTl.x > tl.x + 40.0f && pill.meterBr.x < br.x && pill.meterTl.x < pill.meterBr.x,
+                         true, "a right slot sits in the label half");
+        DAF_ASSERT_EQUAL(approx(pill.meterBr.x - pill.meterTl.x, 47.0f), true, "sized from the pill, at most 47");
+        DAF_ASSERT_EQUAL(pill.meterTl.y >= tl.y && pill.meterBr.y <= br.y && pill.meterTl.y < pill.meterBr.y, true,
+                         "inside the pill's height");
+
+        right.meterWidth = 30.0f;
+        gui.frame([&](dw::Context& ctx) { pill = dw::modulePill(ctx, "##pill", tl, br, "COMP", true, 0, right); });
+        DAF_ASSERT_EQUAL(approx(pill.meterBr.x - pill.meterTl.x, 30.0f), true, "or as wide as asked");
+
+        dw::PillStyle below;
+        below.meter = dw::PillMeter::below;
+        const ImVec2 tallBr(60.0f, 56.0f);
+        gui.frame([&](dw::Context& ctx) { pill = dw::modulePill(ctx, "##pill", tl, tallBr, "COMP", true, 0, below); });
+        DAF_ASSERT_EQUAL(pill.meterTl.y >= tl.y + 16.0f && pill.meterBr.y <= tallBr.y, true,
+                         "a slot below sits under the header row");
+        DAF_ASSERT_EQUAL(pill.meterBr.x - pill.meterTl.x > 36.0f, true, "across the pill");
+        DAF_ASSERT_EQUAL(gui.allInside(tl, tallBr, 1.5f), true, "and the stacked pill stays in its box");
+    }
+    return 0;
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// needleMeter
+
+static int testNeedleScales()
+{
+    const dw::NeedleScale& vu = dw::consoleVuScale();
+    DAF_ASSERT_EQUAL(approx(dw::needleDeflection(vu, -20.0f), 0.0f), true, "console VU rests at -20");
+    DAF_ASSERT_EQUAL(approx(dw::needleDeflection(vu, -10.0f), 0.22f), true, "-10 where the face prints it");
+    DAF_ASSERT_EQUAL(approx(dw::needleDeflection(vu, 0.0f), 0.605f), true, "0 VU where the face prints it");
+    DAF_ASSERT_EQUAL(approx(dw::needleDeflection(vu, 3.0f), 1.0f), true, "+3 at full deflection");
+    DAF_ASSERT_EQUAL(approx(dw::needleDeflection(vu, -1.5f), 0.5325f), true, "linear between printed marks");
+    DAF_ASSERT_EQUAL(approx(dw::needleDeflection(vu, -40.0f), 0.0f) && approx(dw::needleDeflection(vu, 12.0f), 1.0f),
+                     true, "pinned at the stops");
+    DAF_ASSERT_EQUAL(vu.red && approx(vu.redFrom, 0.0f), true, "red from 0");
+
+    int numbered = 0;
+    for (int i = 0; i < vu.tickCount; ++i)
+        if (vu.ticks[i].label != nullptr)
+            ++numbered;
+    DAF_ASSERT_EQUAL(numbered, 7, "the console face numbers -20, 10, 7, 5, 3, 0 and +3");
+
+    const dw::NeedleScale& tape = dw::tapeMachineVuScale();
+    DAF_ASSERT_EQUAL(approx(dw::needleDeflection(tape, 0.0f), 0.70794578f), true,
+                     "the tape meter is the broadcast amplitude law");
+
+    const dw::NeedleMeterStyle console = dw::consoleVuStyle();
+    DAF_ASSERT_EQUAL(console.kind == dw::NeedleFace::console && console.hub == dw::NeedleHub::chrome, true,
+                     "the console preset is the console face with a chrome hub");
+    DAF_ASSERT_EQUAL(console.peakLed && approx(console.labelMinWidth, 88.0f), true,
+                     "with its PEAK lamp and its numbers dropped under 88 px");
+    DAF_ASSERT_EQUAL(console.secondNeedle == IM_COL32(0x8a, 0x28, 0x28, 0xff), true, "and an oxblood second needle");
+
+    const dw::NeedleMeterStyle tapeStyle = dw::tapeMachineVuStyle();
+    DAF_ASSERT_EQUAL(tapeStyle.kind == dw::NeedleFace::tapeMachine && tapeStyle.hub == dw::NeedleHub::pin
+                         && !tapeStyle.peakLed && !tapeStyle.glass,
+                     true, "the tape preset");
+    return 0;
+}
+
+static int testNeedleMeter()
+{
+    Harness gui;
+    gui.move(-100.0f, -100.0f);
+    const ImU32 lit = IM_COL32(0xff, 0x30, 0x30, 0xff);
+
+    // Every face, one needle and two, lamp lit and dark: drawn inside its box, and the
+    // same twice over.
+    const dw::NeedleMeterStyle styles[3] = { dw::NeedleMeterStyle(), dw::consoleVuStyle(), dw::tapeMachineVuStyle() };
+    const dw::NeedleScale* const scales[3] = { &dw::broadcastVuScale(), &dw::consoleVuScale(),
+                                               &dw::tapeMachineVuScale() };
+    for (int face = 0; face < 3; ++face)
+    {
+        dw::NeedleMeterStyle style = styles[face];
+        if (face == 0)
+        {
+            style.bezel = IM_COL32(0xa8, 0x8c, 0x60, 0xff);
+            style.peakLed = true;
+        }
+        const ImVec2 tl(40.0f, 40.0f);
+        const ImVec2 br(face == 2 ? 140.0f : 240.0f, face == 2 ? 72.0f : 160.0f);
+
+        dw::NeedleReading reading;
+        reading.deflection = 0.4f;
+        gui.frame([&](dw::Context& ctx) { dw::needleMeter(ctx, tl, br, reading, *scales[face], style); });
+        const std::vector<ImDrawVert> single = gui.vertices;
+        DAF_ASSERT_EQUAL(gui.allInside(tl, br, 1.5f), true, "a needle meter draws inside its box");
+        DAF_ASSERT_EQUAL(gui.hasColour(style.secondNeedle != 0 ? style.secondNeedle
+                                                                : IM_COL32(0x8a, 0x28, 0x28, 0xff)),
+                         false, "one reading draws one needle");
+
+        gui.frame([&](dw::Context& ctx) { dw::needleMeter(ctx, tl, br, 0.4f, *scales[face], style); });
+        DAF_ASSERT_EQUAL(gui.vertices.size() == single.size()
+                             && std::memcmp(gui.vertices.data(), single.data(),
+                                            single.size() * sizeof(ImDrawVert)) == 0,
+                         true, "the deflection overload is a one-needle reading");
+
+        reading.second = 0.7f;
+        reading.hasSecond = true;
+        gui.frame([&](dw::Context& ctx) { dw::needleMeter(ctx, tl, br, reading, *scales[face], style); });
+        DAF_ASSERT_EQUAL(gui.hasColour(IM_COL32(0x8a, 0x28, 0x28, 0xff)), true, "a second needle in oxblood");
+        DAF_ASSERT_EQUAL(gui.allInside(tl, br, 1.5f), true, "still inside its box");
+
+        DAF_ASSERT_EQUAL(gui.hasColour(lit), false, "the PEAK lamp is dark until a peak");
+        reading.peak = true;
+        gui.frame([&](dw::Context& ctx) { dw::needleMeter(ctx, tl, br, reading, *scales[face], style); });
+        DAF_ASSERT_EQUAL(gui.hasColour(lit), style.peakLed, "a peak lights the lamp of a face that has one");
+        const std::vector<ImDrawVert> first = gui.vertices;
+        gui.frame([&](dw::Context& ctx) { dw::needleMeter(ctx, tl, br, reading, *scales[face], style); });
+        DAF_ASSERT_EQUAL(gui.vertices.size() == first.size()
+                             && std::memcmp(gui.vertices.data(), first.data(), first.size() * sizeof(ImDrawVert))
+                                    == 0,
+                         true, "and the same reading draws the same frame");
+    }
+
+    // The console face's numbers and captions go below 88 px; its ticks stay.
+    {
+        const dw::NeedleMeterStyle style = dw::consoleVuStyle();
+        dw::NeedleReading reading;
+        gui.frame([&](dw::Context& ctx) {
+            dw::needleMeter(ctx, ImVec2(10.0f, 10.0f), ImVec2(130.0f, 90.0f), reading, dw::consoleVuScale(), style);
+        });
+        const int wide = gui.glyphVertices();
+        const size_t wideVertices = gui.vertices.size();
+        gui.frame([&](dw::Context& ctx) {
+            dw::needleMeter(ctx, ImVec2(10.0f, 10.0f), ImVec2(90.0f, 90.0f), reading, dw::consoleVuScale(), style);
+        });
+        DAF_ASSERT_EQUAL(wide > 0, true, "a wide console face prints its numbers");
+        DAF_ASSERT_EQUAL(gui.glyphVertices(), 0, "a narrow one prints none");
+        DAF_ASSERT_EQUAL(gui.vertices.size() > wideVertices / 2, true, "but keeps its face and ticks");
+
+        dw::NeedleMeterStyle always = style;
+        always.labelMinWidth = 0.0f;
+        gui.frame([&](dw::Context& ctx) {
+            dw::needleMeter(ctx, ImVec2(10.0f, 10.0f), ImVec2(90.0f, 90.0f), reading, dw::consoleVuScale(), always);
+        });
+        DAF_ASSERT_EQUAL(gui.glyphVertices() > 0, true, "a face with no minimum prints at any width");
+    }
+
+    // The plain face keeps its numbers by default and drops them when asked.
+    {
+        dw::NeedleMeterStyle style;
+        style.legend = "VU";
+        style.labelMinWidth = 110.0f;
+        gui.frame([&](dw::Context& ctx) {
+            dw::needleMeter(ctx, ImVec2(10.0f, 10.0f), ImVec2(100.0f, 80.0f), 0.5f, dw::broadcastVuScale(), style);
+        });
+        DAF_ASSERT_EQUAL(gui.glyphVertices(), 0, "the plain face drops its print under its minimum");
+        style.labelMinWidth = 0.0f;
+        gui.frame([&](dw::Context& ctx) {
+            dw::needleMeter(ctx, ImVec2(10.0f, 10.0f), ImVec2(100.0f, 80.0f), 0.5f, dw::broadcastVuScale(), style);
+        });
+        DAF_ASSERT_EQUAL(gui.glyphVertices() > 0, true, "and keeps it without one");
+    }
+    return 0;
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// togglePlate
+
+static int testTogglePlate()
+{
+    Harness gui;
+    const ImVec2 tl(20.0f, 20.0f);
+    const ImVec2 br(56.0f, 41.0f);
+    dw::ButtonResult result;
+    bool clicked = false;
+    bool rightClicked = false;
+    bool on = false;
+    const auto draw = [&](dw::Context& ctx) {
+        result = dw::togglePlate(ctx, "##hp", tl, br, "HP", on);
+        clicked = clicked || result.clicked;
+        rightClicked = rightClicked || result.rightClicked;
+    };
+
+    gui.move(500.0f, 500.0f);
+    gui.frame(draw);
+    DAF_ASSERT_EQUAL(gui.hasColour(gui.theme.lampOn), false, "off does not light");
+    DAF_ASSERT_EQUAL(gui.hasColour(gui.theme.plateFace), true, "off is the grey cap");
+    DAF_ASSERT_EQUAL(gui.hasColour(gui.theme.textValue), true, "with a neutral legend");
+    DAF_ASSERT_EQUAL(gui.allInside(tl, br, 1.0f), true, "drawn inside its box");
+
+    on = true;
+    gui.frame(draw);
+    DAF_ASSERT_EQUAL(gui.hasColour(gui.theme.lampOn), true, "on lights the cap in the lamp colour");
+    DAF_ASSERT_EQUAL(gui.hasColour(gui.theme.plateFace), false, "the grey cap is gone");
+    DAF_ASSERT_EQUAL(gui.hasColour(gui.theme.textOn), true, "with a dark legend on it");
+    DAF_ASSERT_EQUAL(gui.theme.lampOn == IM_COL32(0x60, 0xd0, 0x60, 0xff), true, "and that colour is 0x60d060");
+
+    dw::TogglePlateStyle red;
+    red.lit = IM_COL32(0xd0, 0x30, 0x30, 0xff);
+    gui.frame([&](dw::Context& ctx) { dw::togglePlate(ctx, "##arm", tl, br, "ARM", true, red); });
+    DAF_ASSERT_EQUAL(gui.hasColour(red.lit) && !gui.hasColour(gui.theme.lampOn), true,
+                     "a switch that is not \"in\" can light its own colour");
+
+    gui.move(38.0f, 30.0f);
+    gui.frame(draw);
+    gui.button(ImGuiMouseButton_Left, true);
+    gui.frame(draw);
+    gui.button(ImGuiMouseButton_Left, false);
+    gui.frame(draw);
+    DAF_ASSERT_EQUAL(clicked, true, "a click is reported");
+    gui.button(ImGuiMouseButton_Right, true);
+    gui.frame(draw);
+    gui.button(ImGuiMouseButton_Right, false);
+    gui.frame(draw);
+    DAF_ASSERT_EQUAL(rightClicked, true, "and a right-click");
+    return 0;
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+
+int main()
+{
+    int failures = 0;
+    failures += testRangeAnchors();
+    failures += testRangeInterval();
+    failures += testKnobDrag();
+    failures += testKnobReset();
+    failures += testKnobRightClickAndWheel();
+    failures += testFader();
+    failures += testValueEntry();
+    failures += testModulePill();
+    failures += testNeedleScales();
+    failures += testNeedleMeter();
+    failures += testTogglePlate();
+
+    if (failures != 0)
+    {
+        d_stderr2("%d DuskWidgets test groups failed", failures);
+        return 1;
+    }
+    d_stdout("DuskWidgets: all test groups passed");
+    return 0;
+}
+
+// --------------------------------------------------------------------------------------------------------------------

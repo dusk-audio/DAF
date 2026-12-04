@@ -29,12 +29,51 @@
 #include "../dusk/DuskWidgets.hpp"
 #include "src/Resources.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 START_NAMESPACE_DGL
 
 namespace dw = DuskWidgets;
+
+// A band's frequency knob travels by its EQ core's anchors, evenly spaced along the
+// travel however unevenly they are spaced in hertz. The Q table rises from broad to
+// narrow while its knob turns from narrow to broad, so it is read from its far end.
+static const float kFreqAnchors[] = { 30.0f, 40.0f, 50.0f, 60.0f, 80.0f, 100.0f,
+                                      130.0f, 170.0f, 220.0f, 300.0f, 450.0f };
+static const int kFreqAnchorCount = (int) (sizeof(kFreqAnchors) / sizeof(kFreqAnchors[0]));
+static const float kQAnchors[] = { 0.4f, 0.5f, 0.7f, 1.0f, 1.4f, 2.0f, 2.8f, 4.0f };
+static const int kQAnchorCount = (int) (sizeof(kQAnchors) / sizeof(kQAnchors[0]));
+
+// The fader readout's codec: what a console accepts typed into it, "-INF" included.
+static bool parseFaderText(const char* const text, float& value, void*)
+{
+    const char* p = text;
+    while (*p == ' ' || *p == '+')
+        ++p;
+    if (std::strncmp(p, "-INF", 4) == 0 || std::strncmp(p, "-inf", 4) == 0)
+    {
+        value = -90.0f;
+        return true;
+    }
+    char* end = nullptr;
+    const float parsed = std::strtof(p, &end);
+    if (end == p)
+        return false;
+    value = std::min(6.0f, std::max(-90.0f, parsed));
+    return true;
+}
+
+static void formatFaderText(const float value, char* const out, const std::size_t size, void*)
+{
+    if (value <= -89.95f)
+        std::snprintf(out, size, "-INF");
+    else
+        std::snprintf(out, size, "%.1f", (double) value);
+}
 
 class DuskWidgetsGallery : public ImGuiStandaloneWindow
 {
@@ -80,6 +119,7 @@ protected:
         ctx.fonts = &fonts;
         ctx.knobAtlas = &knobs;
         ctx.drag = &drag;
+        ctx.entry = &entry;
         ctx.scale = 1.0f;
 
         char text[32];
@@ -108,6 +148,23 @@ protected:
                                          knobValues[i], gainRange, 0.0f, style);
             if (result.changed)
                 knobValues[i] = result.value;
+            if (result.reset)
+                std::snprintf(status, sizeof status, "%s reset to its default", captions[i]);
+            if (result.rightClicked)
+            {
+                learnKnob = i;
+                ImGui::OpenPopup("##learn");
+            }
+        }
+
+        // A right-click hands the host its menu, MIDI learn and the like.
+        if (ImGui::BeginPopup("##learn"))
+        {
+            if (ImGui::MenuItem("MIDI learn"))
+                std::snprintf(status, sizeof status, "learning %s", captions[learnKnob]);
+            if (ImGui::MenuItem("Reset"))
+                knobValues[learnKnob] = 0.0f;
+            ImGui::EndPopup();
         }
 
         const bool engaged = compEngaged;
@@ -160,6 +217,8 @@ protected:
 
         dw::text(ctx, fonts.caption, 8.0f, ImVec2(20, 206), 180, theme.textDim,
                  "double-click the name to rename, the knobs to reset", dw::Align::left);
+        dw::text(ctx, fonts.caption, 8.0f, ImVec2(20, 216), 180, theme.textDim,
+                 "alt-click resets, shift or ctrl drags fine", dw::Align::left);
 
         // A moving programme signal, so the meter and the gain reduction column show
         // their ballistics rather than a still frame.
@@ -169,7 +228,7 @@ protected:
         meterBallistics.tick(level, 2.0f);
 
         const float top = 240.0f;
-        const float bottom = std::max(top + 80.0f, height - 30.0f);
+        const float bottom = std::max(top + 80.0f, height - 44.0f);
 
         dw::FaderStyle faderStyle;
         faderStyle.gutterLeft = 20.0f;
@@ -177,6 +236,16 @@ protected:
                                      faderDb, faderRange, 0.0f, faderStyle);
         if (moved.changed)
             faderDb = moved.value;
+
+        // The readout under the fader takes a typed level: Enter keeps it, Escape does not.
+        char readout[16];
+        formatFaderText(faderDb, readout, sizeof readout, nullptr);
+        dw::ValueCodec codec;
+        codec.parse = parseFaderText;
+        const auto typed = dw::valueEntry(ctx, "##faderValue", ImVec2(56, bottom + 6.0f),
+                                          ImVec2(116, bottom + 24.0f), faderDb, readout, codec);
+        if (typed.changed)
+            faderDb = typed.value;
 
         dw::meter(ctx, ImVec2(112, top + 18.0f), ImVec2(126, bottom - 18.0f),
                   meterBallistics.displayed, meterBallistics.peakHold);
@@ -200,7 +269,7 @@ protected:
                       ImGui::GetIO().DeltaTime);
 
         const float rightLeft = 180.0f;
-        const float rightRight = std::max(rightLeft + 120.0f, width - 20.0f);
+        const float rightRight = std::max(rightLeft + 120.0f, std::min(500.0f, width - 20.0f));
 
         dw::NeedleMeterStyle vuStyle;
         vuStyle.bezel = IM_COL32(0xa8, 0x8c, 0x60, 0xff);
@@ -251,6 +320,8 @@ protected:
         if (mode.changed)
             meterMode = mode.clicked;
 
+        drawConsoleColumn(ctx, 520.0f, height);
+
         dw::drawDragBubble(ctx);
 
         std::snprintf(text, sizeof text, "%d widgets   %d verts", ctx.widgets,
@@ -264,16 +335,174 @@ protected:
     }
 
 private:
+    // What a console strip adds to the set: its two VU faces, a section whose header sits
+    // inside its box, latching switch caps, stepped and anchored knobs, and module pills
+    // that leave room for a meter.
+    void drawConsoleColumn(dw::Context& ctx, const float left, const float height)
+    {
+        const float dt = ImGui::GetIO().DeltaTime;
+        const ImU32 gold = IM_COL32(0xd0, 0x90, 0x60, 0xff);
+
+        // A needle per channel, from the programme signal at a VU reference, and the PEAK
+        // lamp held for 600 ms after +4.
+        const float vuLeft = meterBallistics.displayed + 16.0f;
+        const float vuRight = meterBallistics.displayed + 13.0f;
+        consoleLeft.tick(dw::needleDeflection(dw::consoleVuScale(), vuLeft), dt);
+        consoleRight.tick(dw::needleDeflection(dw::consoleVuScale(), vuRight), dt);
+        tapeLeft.tick(dw::needleDeflection(dw::tapeMachineVuScale(), vuLeft - 3.0f), dt);
+        tapeRight.tick(dw::needleDeflection(dw::tapeMachineVuScale(), vuRight - 3.0f), dt);
+        peakHold = std::max(vuLeft, vuRight) >= 4.0f ? 0.6f : std::max(0.0f, peakHold - dt);
+
+        dw::NeedleReading stereo;
+        stereo.deflection = consoleLeft.deflection;
+        stereo.second = consoleRight.deflection;
+        stereo.hasSecond = true;
+        stereo.peak = peakHold > 0.0f;
+        // At the sizes a bus or master strip gives it: 164 x 90, and 76 tall when compact.
+        const dw::NeedleMeterStyle console = dw::consoleVuStyle();
+        dw::needleMeter(ctx, ImVec2(left, 40.0f), ImVec2(left + 164.0f, 130.0f), stereo,
+                        dw::consoleVuScale(), console);
+        // The same face too narrow for its numbers keeps its ticks and drops the rest.
+        dw::needleMeter(ctx, ImVec2(left + 174.0f, 40.0f), ImVec2(left + 254.0f, 116.0f), stereo,
+                        dw::consoleVuScale(), console);
+
+        // The tape module's record meters, one per channel.
+        const dw::NeedleMeterStyle tape = dw::tapeMachineVuStyle();
+        dw::needleMeter(ctx, ImVec2(left, 140.0f), ImVec2(left + 75.0f, 177.0f), tapeLeft.deflection,
+                        dw::tapeMachineVuScale(), tape);
+        dw::needleMeter(ctx, ImVec2(left + 81.0f, 140.0f), ImVec2(left + 156.0f, 177.0f), tapeRight.deflection,
+                        dw::tapeMachineVuScale(), tape);
+
+        // A section in a box of its own: its header draws no pill, so it reads as part of
+        // the section rather than as a box in a box.
+        const ImVec2 boxTl(left, 190.0f);
+        const ImVec2 boxBr(left + 310.0f, 310.0f);
+        dw::panel(ctx, boxTl, boxBr, theme.panelFill, theme.panelBorder, 1.0f, 4.0f, 1.0f);
+        dw::PillStyle bare;
+        bare.framed = false;
+        const auto header = dw::modulePill(ctx, "##eqHeader", ImVec2(boxTl.x + 4.0f, boxTl.y + 4.0f),
+                                           ImVec2(boxBr.x - 4.0f, boxTl.y + 24.0f), "EQ", eqEngaged, 0, bare);
+        if (header.toggled)
+            eqEngaged = !eqEngaged;
+        if (header.rightClicked)
+            ImGui::OpenPopup("##eqMenu");
+        if (ImGui::BeginPopup("##eqMenu"))
+        {
+            if (ImGui::MenuItem("Reset EQ"))
+            {
+                lfStep = 1.0f;
+                eqFreq = 100.0f;
+                eqQ = 1.0f;
+            }
+            ImGui::EndPopup();
+        }
+
+        // Latching switch caps: raised when out, recessed and lit when in.
+        if (dw::togglePlate(ctx, "##hp", ImVec2(boxTl.x + 12.0f, boxTl.y + 40.0f),
+                            ImVec2(boxTl.x + 48.0f, boxTl.y + 61.0f), "HP", hpOn).clicked)
+            hpOn = !hpOn;
+        if (dw::togglePlate(ctx, "##lp", ImVec2(boxTl.x + 12.0f, boxTl.y + 70.0f),
+                            ImVec2(boxTl.x + 48.0f, boxTl.y + 91.0f), "LP", lpOn).clicked)
+            lpOn = !lpOn;
+
+        // A stepped knob, and two that travel by a table of anchors: a frequency, and a Q
+        // whose table is read from its far end.
+        static const char* const lfSteps[] = { "20", "30", "60", "100" };
+        dw::KnobStyle style;
+        style.fill = gold;
+        style.caption = "LF";
+        style.value = lfSteps[std::min(3, std::max(0, (int) lfStep))];
+        const auto stepped = dw::knob(ctx, "##lfStep", ImVec2(boxTl.x + 100.0f, boxTl.y + 66.0f), 16.0f,
+                                      lfStep, dw::Range(0.0f, 3.0f).withInterval(1.0f), 1.0f, style);
+        if (stepped.changed)
+            lfStep = stepped.value;
+
+        char text[16];
+        dw::formatFrequency(text, sizeof text, eqFreq);
+        style.fill = IM_COL32(0x58, 0x78, 0xb0, 0xff);
+        style.caption = "FREQ";
+        style.value = text;
+        const auto freq = dw::knob(ctx, "##eqFreq", ImVec2(boxTl.x + 170.0f, boxTl.y + 66.0f), 16.0f, eqFreq,
+                                   dw::Range::withAnchors(kFreqAnchors, kFreqAnchorCount).withInterval(1.0f),
+                                   100.0f, style);
+        if (freq.changed)
+            eqFreq = freq.value;
+
+        char qText[16];
+        std::snprintf(qText, sizeof qText, "%.2f", (double) eqQ);
+        style.fill = IM_COL32(0xe0, 0xe0, 0xe4, 0xff);
+        style.caption = "Q";
+        style.value = qText;
+        const auto q = dw::knob(ctx, "##eqQ", ImVec2(boxTl.x + 240.0f, boxTl.y + 66.0f), 16.0f, eqQ,
+                                dw::Range::withAnchors(kQAnchors, kQAnchorCount, true).withInterval(0.01f), 1.0f,
+                                style);
+        if (q.changed)
+            eqQ = q.value;
+
+        // Module pills with room for a small meter, which the host draws: inline, and
+        // stacked under the header of a pill too narrow for one row.
+        const float reduction = std::max(0.0f, meterBallistics.displayed - threshold);
+        dw::PillStyle inlineMeter;
+        inlineMeter.meter = dw::PillMeter::right;
+        const auto comp = dw::modulePill(ctx, "##compMeter", ImVec2(left, 326.0f), ImVec2(left + 180.0f, 348.0f),
+                                         "COMP", compEngaged, 0, inlineMeter);
+        if (comp.toggled)
+            compEngaged = !compEngaged;
+        drawMiniMeter(ctx, comp.meterTl, comp.meterBr, compEngaged ? reduction : 0.0f);
+
+        dw::PillStyle stacked;
+        stacked.meter = dw::PillMeter::below;
+        const auto narrow = dw::modulePill(ctx, "##compStacked", ImVec2(left + 192.0f, 320.0f),
+                                           ImVec2(left + 238.0f, 358.0f), "COMP", compEngaged, 0, stacked);
+        if (narrow.toggled)
+            compEngaged = !compEngaged;
+        drawMiniMeter(ctx, narrow.meterTl, narrow.meterBr, compEngaged ? reduction : 0.0f);
+
+        dw::text(ctx, fonts.caption, 8.0f, ImVec2(left, 370.0f), 310.0f, theme.textDim,
+                 "right-click a knob or the EQ header for its menu; click the fader readout to type",
+                 dw::Align::left);
+        dw::text(ctx, fonts.label, 9.0f, ImVec2(left, height - 24.0f), 310.0f, theme.textValue, status,
+                 dw::Align::left);
+    }
+
+    // A gain-reduction bar for a pill's meter slot, the way a host might draw one.
+    void drawMiniMeter(const dw::Context& ctx, const ImVec2 tl, const ImVec2 br, const float reductionDb) const
+    {
+        if (br.x - tl.x < 6.0f || br.y - tl.y < 4.0f)
+            return;
+        ctx.dl->AddRectFilled(tl, br, IM_COL32(0x1a, 0x20, 0x1a, 0xff), 1.6f);
+        ctx.dl->AddRect(tl, br, IM_COL32(0x6a, 0x75, 0x67, 0xff), 1.6f, 0, 0.7f);
+        const float fill = std::min(1.0f, reductionDb / 20.0f);
+        if (fill > 0.0f)
+            ctx.dl->AddRectFilled(ImVec2(tl.x + 2.0f, tl.y + 2.0f),
+                                  ImVec2(tl.x + 2.0f + (br.x - tl.x - 4.0f) * fill, br.y - 2.0f),
+                                  IM_COL32(0xef, 0xc5, 0x74, 0xff));
+    }
+
     dw::Theme theme;
     dw::Fonts fonts;
     dw::KnobAtlas knobs;
     dw::DragState drag;
+    dw::EntryState entry;
+    dw::NeedleBallistics consoleLeft;
+    dw::NeedleBallistics consoleRight;
+    dw::NeedleBallistics tapeLeft;
+    dw::NeedleBallistics tapeRight;
+    float peakHold = 0.0f;
+    float lfStep = 1.0f;
+    float eqFreq = 100.0f;
+    float eqQ = 1.0f;
+    int learnKnob = 0;
+    char status[64] = "";
+    bool eqEngaged = true;
+    bool hpOn = false;
+    bool lpOn = true;
     dw::MeterBallistics meterBallistics;
     dw::NeedleBallistics vuNeedle;
     dw::NeedleBallistics grNeedle;
     dw::NeedleScale vuScale;
     dw::Range gainRange { -15.0f, 15.0f, 1.0f };
-    dw::Range faderRange = dw::Range::withMidPoint(-90.0f, 6.0f, -12.0f);
+    dw::Range faderRange = dw::Range::withMidPoint(-90.0f, 6.0f, -12.0f).withInterval(0.1f);
 
     float knobValues[5] = { 2.5f, -1.5f, 0.0f, 6.0f, -3.0f };
     float faderDb = 0.0f;
@@ -297,8 +526,8 @@ int main(int, char**)
 
     Application app;
     DuskWidgetsGallery win(app);
-    win.setGeometryConstraints(460, 480, false);
-    win.setSize(520, 780);
+    win.setGeometryConstraints(860, 720, false);
+    win.setSize(880, 800);
     win.setResizable(true);
     win.setTitle("Dusk widgets");
     win.show();

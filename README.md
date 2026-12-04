@@ -84,7 +84,8 @@ the clipboard and file dialogs, on native windowing for X11, Wayland, macOS and 
   be a web view, which on Linux needs X11 (XWayland included), or a window another toolkit or
   process draws.
 - **Widgets**: Dear ImGui inside DGL widgets, and the Dusk widget kit of knobs, faders, meters,
-  button banks and text fields drawn with Dear ImGui; see [widgets/README.md](widgets/README.md).
+  needle meters, button banks, toggle plates, text fields and click-to-type readouts drawn with
+  Dear ImGui; see [widgets/README.md](widgets/README.md).
 - **High-DPI**: windows know their scale factor and can scale their content automatically. Host
   scale changes reach the UI, including in AU hosts that resize the view or move it between a
   standard and a Retina display.

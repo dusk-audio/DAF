@@ -29,7 +29,7 @@ endif
 # ---------------------------------------------------------------------------------------------------------------------
 
 MANUAL_TESTS  =
-UNIT_TESTS    = AudioUnitBufferList Color FileDrop HostKeyFilter IdleCallbacks ImGuiKnobs Point StateParser Utils
+UNIT_TESTS    = AudioUnitBufferList Color DuskWidgets FileDrop HostKeyFilter IdleCallbacks ImGuiKnobs Point StateParser Utils
 # the AU wrapper's MIDI input queue and output packet list, which need nothing from CoreAudio or CoreMIDI
 UNIT_TESTS   += AUMidiInputQueue AUMidiPacketList
 
@@ -45,6 +45,8 @@ endif
 
 # ImGuiKnobs builds Dear ImGui itself, headless, and includes the knobs the way DearImGui.cpp does.
 ../build/tests/ImGuiKnobs.cpp.o: BUILD_CXX_FLAGS += -I../widgets/imgui
+# DuskWidgets does the same for the Dusk widget kit, and drives it with pointer and key events.
+../build/tests/DuskWidgets.cpp.o: BUILD_CXX_FLAGS += -I../widgets/imgui
 
 # Build-time checks: the object compiling is the test, so it is never linked or run.
 # StaticTarget is compiled as a plugin, so it needs a DafPluginInfo.h of its own.

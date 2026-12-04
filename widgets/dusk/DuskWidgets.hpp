@@ -16,8 +16,8 @@
 
 // The mixing-console widget set shared by Dusk Studio and the Dusk plug-in UIs: the
 // knob with its pre-rendered dome, the full-travel fader, the segmented meter, the
-// gain-reduction column, the module header pill, buttons, the drag value bubble and
-// the text field.
+// gain-reduction column, the needle meter, the module header pill, buttons, the toggle
+// plate, the drag value bubble, the text field and the click-to-type readout.
 //
 // The set depends on Dear ImGui only, not on DGL, so a host that already has an ImGui
 // context can use it whatever windowing it runs on. Every widget draws through the
@@ -53,21 +53,47 @@ ImU32 lerpColour(ImU32 a, ImU32 b, float t) noexcept;
 /**
    A skewed value range with the same shape as a JUCE NormalisableRange, so a knob
    sweep lands on the value the same control would produce in a JUCE UI.
+
+   `start` and `end` are the values at the two ends of the travel, so a range whose
+   start is above its end turns the other way.
  */
 struct Range {
     float start;
     float end;
     float skew;
 
+    // The step a value snaps to, counted from the lower end of the range; 0 snaps
+    // nothing. A stepped knob is a range of choice indices with an interval of 1.
+    float interval;
+
+    // A travel law given as a table, which takes over from `skew` when it holds two
+    // anchors or more: anchors[i] is the value at travel i / (anchorCount - 1), and the
+    // value is linear in travel between two anchors. The table must rise or fall all
+    // the way and stays the caller's: the range keeps the pointer.
+    const float* anchors;
+    int anchorCount;
+    // Reads the table from its far end, so travel 0 is anchors[anchorCount - 1]: a Q
+    // knob whose table rises from broad to narrow but whose knob turns the other way.
+    bool reversed;
+
     // Spelled out rather than left to aggregate initialisation, which a C++11 consumer
     // cannot use on a struct carrying default member initialisers.
     constexpr Range(float rangeStart = 0.0f, float rangeEnd = 1.0f, float rangeSkew = 1.0f)
-        : start(rangeStart), end(rangeEnd), skew(rangeSkew) {}
+        : start(rangeStart), end(rangeEnd), skew(rangeSkew), interval(0.0f), anchors(nullptr),
+          anchorCount(0), reversed(false) {}
 
     static Range withMidPoint(float start, float end, float valueAtCentre) noexcept;
+    // `start` and `end` become the values at the two ends of the travel.
+    static Range withAnchors(const float* anchors, int count, bool reversed = false) noexcept;
+    // This range, snapping to `step`.
+    Range withInterval(float step) const noexcept;
 
     float toNorm(float value) const noexcept;
+    // Continuous: the value at a travel, before any snapping.
     float fromNorm(float norm) const noexcept;
+    // The nearest value the range allows: on the interval, and between its ends. A
+    // range without an interval only clamps.
+    float snap(float value) const noexcept;
 };
 
 /**
@@ -110,9 +136,18 @@ struct Theme {
     ImU32 buttonOff = IM_COL32(0x20, 0x20, 0x24, 0xff);
     ImU32 buttonPanel = IM_COL32(0x22, 0x22, 0x26, 0xff);
 
+    // The one colour every lamp and switch lights when it means "in circuit", whatever
+    // the section's own colour.
+    ImU32 lampOn = IM_COL32(0x60, 0xd0, 0x60, 0xff);
+    // A toggle plate's cap while it stands up, off.
+    ImU32 plateFace = IM_COL32(0x5a, 0x60, 0x5c, 0xff);
+
     ImU32 pillFill = IM_COL32(0x20, 0x20, 0x24, 0xff);
     ImU32 pillBorder = IM_COL32(0x55, 0x55, 0x5c, 0xff);
     ImU32 pillDivider = IM_COL32(0x4a, 0x4a, 0x50, 0xff);
+    // A bypassed header's label with no pill behind it, on the section's own colour,
+    // where textBypassed is too dark to read.
+    ImU32 pillTextBare = IM_COL32(0x9a, 0x9a, 0xa2, 0xff);
     ImU32 ledRing = IM_COL32(0x09, 0x09, 0x0b, 0xff);
     ImU32 ledOff = IM_COL32(0x29, 0x29, 0x2e, 0xff);
 
@@ -263,6 +298,26 @@ struct DragState {
     float startValue = 0.0f;
     ImVec2 bubbleAt {};
     char bubbleText[32] = {};
+
+    // Where the gesture has carried the control, as travel. Accumulated frame by frame,
+    // so pressing or letting go of the fine modifier part way changes the rate without
+    // moving the value, and not clamped, so a knob dragged past its end comes back only
+    // once the pointer does.
+    float travel = 0.0f;
+    bool moved = false;     // the pointer has moved since the press
+    bool relative = false;  // a fader following the pointer's movement, not its position
+    bool resetOnly = false; // the press was a reset; the rest of the gesture does nothing
+};
+
+/**
+   The one readout in a view that is being typed into. One per view, like DragState: a
+   view edits one value at a time.
+ */
+struct EntryState {
+    ImGuiID editing = 0;
+    int lastFrame = -1;  // the ImGui frame the field was last drawn in
+    bool focus = false;  // the field asks for the keyboard on its next frame
+    char text[64] = {};
 };
 
 /**
@@ -275,6 +330,7 @@ struct Context {
     const Fonts* fonts = nullptr;
     const KnobAtlas* knobAtlas = nullptr; // null falls back to the vector dome
     DragState* drag = nullptr;
+    EntryState* entry = nullptr; // null leaves valueEntry() a plain readout
     float scale = 1.0f;
 
     // Counts what the frame submitted, so a view can report its own cost.
@@ -328,17 +384,27 @@ struct KnobStyle {
     ImU32 outline = 0; // 0 draws no extra ring
     const char* caption = nullptr;
     const char* value = nullptr;
-    // Travel in design pixels for a full sweep; shift-drag divides it by four.
+    // Travel in design pixels for a full sweep. Shift, Ctrl or Cmd held turns the drag
+    // fine: a full sweep then takes four times as far.
     float dragTravel = 140.0f;
+    // Travel per wheel notch. On a range with an interval a notch moves at least one step.
     float wheelStep = 0.02f;
     bool bubble = true; // float the value beside the pointer while dragging
 };
 
+/**
+   What a knob or fader did this frame. A double-click, or a click with Alt and no other
+   modifier, puts the value back to its default and sets `reset`: a caller that treats
+   a reset apart from a turn, such as not engaging a section a knob belongs to, reads
+   it. `changed` still says whether the value moved.
+ */
 struct KnobResult {
     float value = 0.0f;
     bool changed = false;
     bool dragging = false;
     bool hovered = false;
+    bool reset = false;
+    bool rightClicked = false; // released over the knob, for a menu such as MIDI learn
 };
 
 KnobResult knob(Context& ctx, const char* id, ImVec2 centre, float radius, float value,
@@ -365,10 +431,16 @@ struct FaderStyle {
     const char* valueText = nullptr; // null formats the value as decibels
 };
 
+// As KnobResult. A press puts the cap under the pointer, unless Shift, Ctrl or Cmd is
+// held: then the cap stays where it is and follows the pointer's movement at a quarter
+// of the rate, and once a drag has gone fine it stays relative until release.
 struct FaderResult {
     float value = 0.0f;
     bool changed = false;
     bool dragging = false;
+    bool hovered = false;
+    bool reset = false;
+    bool rightClicked = false;
 };
 
 FaderResult fader(Context& ctx, const char* id, ImVec2 tl, ImVec2 br, float value,
@@ -489,20 +561,49 @@ struct NeedleBallistics {
     void reset() noexcept;
 };
 
+/**
+   How a face is built: its proportions, where its numbers sit and how it is finished.
+ */
+enum class NeedleFace {
+    // The arc nearly fills the face and the numbers sit inside it.
+    plain,
+    // The console's warm-cream VU: a shallow arc fitted to leave room for numbers above
+    // ticks that rise from a baseline arc, a radial cream finish with an aged vignette,
+    // a two-tone bezel and convex glass.
+    console,
+    // A tape machine's meter in a shallow window: the arc stretched to the window's
+    // width, numbers inside it, and a brass frame.
+    tapeMachine,
+};
+
+// What sits on the pivot. Drawn over the needles, so their bases tuck under it.
+enum class NeedleHub {
+    mound,  // a dark mound with a pivot dot
+    chrome, // a chrome dome under the needles and a chrome cap over their bases
+    pin,    // a small cap, for a meter too shallow for a dome
+};
+
 struct NeedleMeterStyle {
-    ImU32 face = 0;       // 0 takes the aged-cream face
-    ImU32 faceShade = 0;  // the bottom of the face gradient; 0 derives it from `face`
+    NeedleFace kind = NeedleFace::plain;
+    NeedleHub hub = NeedleHub::mound;
+
+    ImU32 face = 0;       // 0 takes the aged-cream face; the lit centre of a console face
+    ImU32 faceShade = 0;  // the bottom of the face gradient, the rim of a console face;
+                          // 0 derives it from `face`
     ImU32 ink = 0;        // ticks, numbers, legends
     ImU32 accent = 0;     // the red zone, its ticks and its numbers
     ImU32 needle = 0;     // 0 takes `ink`
+    ImU32 secondNeedle = 0; // the needle behind, in a two-needle reading; 0 takes oxblood
     ImU32 bezel = 0;      // the housing; 0 draws the face alone
-    ImU32 innerInk = 0;   // the second tick row; 0 fades `ink`
+    ImU32 bezelInner = 0; // a console or tape bezel's inner lip; 0 lightens `bezel`
+    ImU32 innerInk = 0;   // the second tick row and the sublegend; 0 fades `ink`
 
     const char* legend = nullptr;    // "VU"
     const char* sublegend = nullptr; // channel tag, "GAIN REDUCTION"
     const char* leftMark = nullptr;  // the corner marks a VU face carries
     const char* rightMark = nullptr;
 
+    // The plain face's type sizes. A console or tape face sizes its print from its dial.
     ImFont* font = nullptr;   // null takes Fonts::caption
     float labelSize = 10.0f;
     float innerLabelSize = 8.5f;
@@ -514,13 +615,34 @@ struct NeedleMeterStyle {
 
     float bezelInset = 7.0f;
     float rounding = 3.0f;
-    bool arc = true;   // the hairline the ticks stand on
-    bool glass = true; // the reflection sweep across the face
+    bool arc = true;   // the arc the ticks stand on
+    bool glass = true; // the reflection across the face
+
+    // The PEAK lamp in the face's top-right corner, lit by NeedleReading::peak.
+    bool peakLed = false;
+    // A meter narrower than this, in design pixels, drops its numbers, inner row, legend
+    // and sublegend and keeps its ticks, so a narrow strip's meter does not print
+    // numbers over each other. 0 always prints them.
+    float labelMinWidth = 0.0f;
+};
+
+/**
+   What a meter shows this frame. One needle, or two on one face, a stereo pair: the
+   second is drawn first, so the first reads on top where they meet.
+ */
+struct NeedleReading {
+    float deflection = 0.0f;
+    float second = 0.0f;
+    bool hasSecond = false;
+    bool peak = false; // lights the PEAK lamp of a face that has one
 };
 
 // The face, the scale and the needle. Display only, so it takes no id and no Context
 // mutation: pass the deflection, which is what the ballistics produce.
 void needleMeter(const Context& ctx, ImVec2 tl, ImVec2 br, float deflection,
+                 const NeedleScale& scale,
+                 const NeedleMeterStyle& style = NeedleMeterStyle());
+void needleMeter(const Context& ctx, ImVec2 tl, ImVec2 br, const NeedleReading& reading,
                  const NeedleScale& scale,
                  const NeedleMeterStyle& style = NeedleMeterStyle());
 
@@ -531,16 +653,57 @@ const NeedleInnerTick* broadcastVuPercentTicks(int& count) noexcept;
 // 20 dB of gain reduction down to 0, resting at full right, linear in decibels.
 const NeedleScale& gainReductionScale() noexcept;
 
+// The console's VU, -20 to +3 with the red zone from 0, at the spacing its face is
+// printed with: wide below -10, tight from -3 to 0, and the red zone a third of the
+// sweep. The values are VU, so 0 is whatever reference level the caller meters against.
+const NeedleScale& consoleVuScale() noexcept;
+// Its warm-cream face: the two-tone brown bezel, black print with the red zone in red,
+// "VU" over "OUTPUT LEVEL", a chrome hub, the PEAK lamp, and the numbers dropped below
+// 88 design pixels wide. Needles black and oxblood.
+NeedleMeterStyle consoleVuStyle() noexcept;
+// Tape Machine 2's meter: -20 to +3 on the broadcast amplitude law, with fewer numbers
+// than a broadcast face so its low end reads in a shallow window.
+const NeedleScale& tapeMachineVuScale() noexcept;
+// Its brass-framed ivory face with "VU", corner marks, a pin hub and no glass.
+NeedleMeterStyle tapeMachineVuStyle() noexcept;
+
+// --------------------------------------------------------------------------------------------------------------------
+
+// Where a module header leaves room for a small meter, which the caller draws.
+enum class PillMeter {
+    none,
+    right, // at the right end of the label half, the label centred in what is left
+    below, // under a header row, across the pill: for a pill too narrow for one row
+};
+
+struct PillStyle {
+    // False draws no fill, border or divider: a header inside a section's own box reads
+    // as part of that section rather than as a box in a box. A header standing alone
+    // keeps its pill.
+    bool framed = true;
+    PillMeter meter = PillMeter::none;
+    float meterWidth = 0.0f;    // PillMeter::right, in design pixels; 0 sizes it from the pill
+    float headerHeight = 16.0f; // PillMeter::below: the LED and label row
+    ImU32 onText = 0;  // 0 takes Theme::textBright
+    ImU32 offText = 0; // 0 takes Theme::textBypassed framed, Theme::pillTextBare bare
+};
+
 struct PillResult {
     bool toggled = false;      // the LED half was clicked
     bool labelClicked = false; // the label half was clicked
+    bool rightClicked = false; // released anywhere over the pill, for the section's menu
     bool hovered = false;
     ImVec2 labelAt {};         // where a menu opened by the label half belongs
+    // The meter slot PillStyle asked for; empty, both corners at the pill's top left,
+    // when it asked for none.
+    ImVec2 meterTl {};
+    ImVec2 meterBr {};
 };
 
 // The module header: an LED that engages the section, and a label that opens its menu.
+// An accent of 0 lights the LED in Theme::lampOn.
 PillResult modulePill(Context& ctx, const char* id, ImVec2 tl, ImVec2 br, const char* label,
-                      bool engaged, ImU32 accent);
+                      bool engaged, ImU32 accent, const PillStyle& style = PillStyle());
 
 struct ButtonStyle {
     ImU32 offFill = 0; // 0 takes Theme::buttonOff
@@ -561,6 +724,25 @@ struct ButtonResult {
 
 ButtonResult textButton(Context& ctx, const char* id, ImVec2 tl, ImVec2 br, const char* label,
                         bool on, const ButtonStyle& style = ButtonStyle());
+
+/**
+   A latching switch cap. Off, it stands raised: lit along its top and left edges, with
+   its shadow below it and a neutral grey legend. On, it sits recessed and lit: the cap
+   takes the lamp colour under a shadow from the bezel, its edges lit from below, and the
+   legend goes dark on it.
+ */
+struct TogglePlateStyle {
+    ImU32 face = 0;    // the cap when off; 0 takes Theme::plateFace
+    ImU32 lit = 0;     // the cap when on; 0 takes Theme::lampOn, the colour that means "in"
+    ImU32 offText = 0; // 0 takes Theme::textValue
+    ImU32 onText = 0;  // 0 takes Theme::textOn
+    ImFont* font = nullptr; // null takes Fonts::pill
+    float fontSize = 9.0f;
+    float rounding = 2.0f;
+};
+
+ButtonResult togglePlate(Context& ctx, const char* id, ImVec2 tl, ImVec2 br, const char* label,
+                         bool on, const TogglePlateStyle& style = TogglePlateStyle());
 
 /**
    A hardware latching button bank: a row or column of rectangular buttons of which
@@ -635,6 +817,48 @@ struct TextFieldResult {
 // An in-place editable label. `buffer` is edited directly and stays the caller's.
 TextFieldResult textField(Context& ctx, const char* id, ImVec2 tl, ImVec2 br, char* buffer,
                           std::size_t bufferSize, bool takeFocus);
+
+/**
+   How a readout's text and its value convert, both ways, supplied by the caller so the
+   text a control shows and the text it accepts come from one place. Plain function
+   pointers and a context pointer: nothing here allocates.
+ */
+struct ValueCodec {
+    // Writes the text for a value. Only needed when valueEntry() is given no readout.
+    void (*format)(float value, char* out, std::size_t size, void* user) = nullptr;
+    // The value the text stands for; false when it stands for none.
+    bool (*parse)(const char* text, float& value, void* user) = nullptr;
+    void* user = nullptr;
+};
+
+struct ValueEntryStyle {
+    ImFont* font = nullptr; // null takes Fonts::value
+    float fontSize = 11.0f;
+    ImU32 colour = 0;       // 0 takes Theme::textValue
+    Align align = Align::centre;
+};
+
+struct ValueEntryResult {
+    float value = 0.0f;
+    bool changed = false;   // committed to a value other than the one passed in
+    bool committed = false; // Enter, or focus left the field, with text that parsed
+    bool cancelled = false; // Escape, or the field went undrawn for a frame
+    bool editing = false;   // the field is open this frame
+    bool hovered = false;
+};
+
+/**
+   A readout that turns into a text field when clicked. Enter commits what was typed,
+   through the codec's parser; text that does not parse leaves the value as it was;
+   Escape cancels. The field opens holding the readout, all of it selected.
+
+   `readout` is the text to show, which a caller that caches its value text passes so
+   that nothing is formatted per frame; null formats `value` through the codec. Editing
+   needs Context::entry and a parser; without either it stays a plain readout.
+ */
+ValueEntryResult valueEntry(Context& ctx, const char* id, ImVec2 tl, ImVec2 br, float value,
+                            const char* readout, const ValueCodec& codec,
+                            const ValueEntryStyle& style = ValueEntryStyle());
 
 // --------------------------------------------------------------------------------------------------------------------
 // formatting, shared so two views cannot disagree about what 8000 Hz reads as

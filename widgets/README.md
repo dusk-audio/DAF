@@ -66,8 +66,9 @@ See [imgui-template-app](https://github.com/DISTRHO/imgui-template-app/) for a s
 
 The mixing-console widget set shared by Dusk Studio and the Dusk plug-in UIs: the knob with its
 pre-rendered dome, the full-travel fader, the segmented meter, the gain-reduction column, the
-analogue needle meter, the latching button bank, the module header pill, buttons, the drag value
-bubble and the text field, plus the theme, the font baking and the shared value formatting.
+analogue needle meter, the latching button bank, the module header pill, buttons, the toggle
+plate, the drag value bubble, the text field and the click-to-type readout, plus the theme, the
+font baking and the shared value formatting.
 
 The set is a namespace of free functions taking
 an `ImDrawList` and a `Context`, not a `SubWidget` subclass, so that a host which already has a Dear
@@ -82,6 +83,39 @@ worked example of the whole set, including the two calls the baked knob dome nee
 
 Values go in and come back out: a widget never writes through a pointer, so the caller decides
 whether a parameter lives in an atomic, in a host parameter or in a plain float.
+
+What the set does, beyond drawing:
+
+- **Ranges.** A `Range` is skewed the way a JUCE `NormalisableRange` is, or travels by a table of
+  anchors (`Range::withAnchors()`): anchor *i* is the value at travel *i* / (count - 1), linear in
+  between, read from either end, so a knob can follow the positions its DSP core prints. An
+  interval (`withInterval()`) makes it stepped; the knob and the fader snap what they produce,
+  and `snap()` lands a decimal step such as 0.1 on the float a typed value gives.
+- **Knobs and faders.** Shift, Ctrl or Cmd drags fine, at a quarter of the rate. Pressing or
+  letting go of the modifier part way changes the rate without moving the value. A double-click,
+  or a click with Alt alone, puts the value back to its default and sets the result's `reset`,
+  so a caller can treat a reset apart from a turn. A right-click comes back as `rightClicked`
+  for the host's menu, MIDI learn for one, and a click that does not move changes nothing. A
+  wheel notch moves a stepped knob at least one step. A fader press puts the cap under the
+  pointer; with a fine modifier held the cap stays put and follows the pointer's movement.
+- **Click-to-type readouts.** `valueEntry()` shows a readout that opens a text field when
+  clicked. A `ValueCodec` the caller supplies parses what is typed, and Enter commits it,
+  Escape cancels and text that does not parse changes nothing. One `EntryState` per view,
+  handed over in `Context::entry`, holds the field being edited.
+- **Module pills.** `PillStyle` draws a header with no pill of its own, for a header inside its
+  section's box, and leaves a slot for a small meter, beside the label or under a header row,
+  which the caller draws into. A right-click on the pill is reported, and an accent of 0 lights
+  the LED in `Theme::lampOn`.
+- **Needle meters.** A `NeedleReading` carries one needle or a stereo pair, and lights the PEAK
+  lamp. A `NeedleMeterStyle` picks the face (`plain`, `console`, `tapeMachine`) and the hub (a
+  mound, a chrome dome and cap, or a pin), and drops the numbers and captions on a meter narrower
+  than `labelMinWidth`. `consoleVuScale()` with `consoleVuStyle()` is the console's warm-cream VU,
+  and `tapeMachineVuScale()` with `tapeMachineVuStyle()` is Tape Machine 2's meter.
+- **Toggle plates.** `togglePlate()` is a latching switch cap: raised when off, recessed and lit
+  when on, in `Theme::lampOn` (0x60d060), the one colour every lamp or switch meaning "in" uses.
+
+`tests/DuskWidgets.cpp` drives all of this headless, with pointer and key events, as one of the
+unit tests `make -C tests run` runs.
 
 Being adopted by Dusk Studio and the Dusk plug-in fleet, which reached the same widgets
 independently and are converging on this copy.
