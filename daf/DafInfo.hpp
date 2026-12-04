@@ -629,6 +629,24 @@ START_NAMESPACE_DAF
 #define DAF_PLUGIN_WANT_FULL_STATE 1
 
 /**
+   Whether a parameter that a restored host state does not set takes its default value.@n
+   Without it such a parameter keeps the value it had, which after the saved program has been loaded
+   is that program's value. A state saved by an older build of the plugin does not name the parameters
+   added since, so with programs those parameters play the saved program's values, which that build
+   never played. Enable it when the default of every parameter added over the plugin's life plays the
+   way builds without that parameter did, so that their sessions keep their sound.@n
+   A saved value the wrapper refuses (one that is not finite, or beyond a float's range) counts as not set, so
+   its parameter takes its default as well; text that reads as a number, if only as 0, is used as before.
+   Output and trigger parameters are left alone.@n
+   The VST3, CLAP and AU wrappers do this, for a restored state that carries a parameter list and is not a
+   parameter snapshot (see kStateIsParameterSnapshot). The AU wrapper stops reading the list at an entry it
+   cannot read (a value that does not convert to a float exactly, for instance), as it does without the macro,
+   so the parameters after that entry take their defaults too. An LV2 host restores the plugin's ports itself,
+   and the VST2 wrapper does not do this.
+ */
+#define DAF_PLUGIN_DEFAULT_MISSING_PARAMETERS_ON_RESTORE 1
+
+/**
    Whether the plugin wants time position information from the host.
    @see Plugin::getTimePosition()
  */

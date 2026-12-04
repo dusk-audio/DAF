@@ -2496,6 +2496,25 @@ public:
             parameterSnapshot = parameterSnapshot || fPlugin.isParameterSnapshotState(item.key.c_str());
         }
        #endif
+
+        // a value the state gives a parameter, or the default of one it does not set (see below): to the plugin and
+        // the cache the UI is updated from
+        const auto restoreParameter = [&](const uint32_t index, const float value)
+        {
+            fCachedParameters.values[index] = value;
+           #if DAF_PLUGIN_HAS_UI
+            if (ui != nullptr)
+            {
+                // UI parameter updates are handled outside the read loop (after host param restart)
+                fCachedParameters.changed[index] = true;
+            }
+           #endif
+            fPlugin.setParameterValue(index, value);
+        };
+       #if DAF_PLUGIN_DEFAULT_MISSING_PARAMETERS_ON_RESTORE
+        std::vector<bool> restoredParameters(fCachedParameters.numParams, false);
+       #endif
+
         for (const PluginStateParser::Entry& item : parser.entries)
         {
             const char* const key = item.key.c_str();
@@ -2555,20 +2574,26 @@ public:
                             if (! fPlugin.parseSavedParameterValue(j, value, fvalue))
                                 break;
 
-                            fCachedParameters.values[j] = fvalue;
-                           #if DAF_PLUGIN_HAS_UI
-                            if (ui != nullptr)
-                            {
-                                // UI parameter updates are handled outside the read loop (after host param restart)
-                                fCachedParameters.changed[j] = true;
-                            }
+                           #if DAF_PLUGIN_DEFAULT_MISSING_PARAMETERS_ON_RESTORE
+                            restoredParameters[j] = true;
                            #endif
-                            fPlugin.setParameterValue(j, fvalue);
+                            restoreParameter(j, fvalue);
                             break;
                         }
                     }
 
         }
+       #if DAF_PLUGIN_DEFAULT_MISSING_PARAMETERS_ON_RESTORE
+        // A parameter the state did not set takes its default rather than what the saved program set (DafInfo.hpp),
+        // so one added after the state was saved plays as the build that saved it did. Only for a state with a
+        // parameter list: one without names no parameter, and a parameter snapshot is the plugin's own.
+        if (! parameterSnapshot && parser.getSection() == 'x')
+        {
+            for (uint32_t j = 0; j < fCachedParameters.numParams; ++j)
+                if (! restoredParameters[j] && ! fPlugin.isParameterOutputOrTrigger(j))
+                    restoreParameter(j, fPlugin.getParameterDefault(j));
+        }
+       #endif
         if (parameterSnapshot)
         {
            #if DAF_PLUGIN_WANT_PROGRAMS

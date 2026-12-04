@@ -1229,6 +1229,37 @@ public:
             parameterSnapshot = parameterSnapshot || fPlugin.isParameterSnapshotState(item.key.c_str());
         }
        #endif
+
+        // a value the state gives a parameter, or the default of one it does not set (see below): to the plugin and
+        // the host's cache, and from there to the controller and the UI
+        const auto restoreParameter = [&](const uint32_t index, const float value)
+        {
+            fCachedParameterValues[kVst3InternalParameterBaseCount + index] = value;
+
+           #if DAF_VST3_USES_SEPARATE_CONTROLLER
+            // If this is the component make sure the controller also knows about the state change
+            if (fIsComponent)
+            {
+                componentValuesChanged = true;
+                fParameterValuesChangedDuringProcessing[kVst3InternalParameterBaseCount + index] = true;
+            }
+           #else
+            componentValuesChanged = true;
+           #endif
+
+           #if DAF_PLUGIN_HAS_UI
+            if (connectedToUI)
+            {
+                // UI parameter updates are handled outside the read loop (after host param restart)
+                fParameterValueChangesForUI[kVst3InternalParameterBaseCount + index] = true;
+            }
+           #endif
+            fPlugin.setParameterValue(index, value);
+        };
+       #if DAF_PLUGIN_DEFAULT_MISSING_PARAMETERS_ON_RESTORE
+        std::vector<bool> restoredParameters(fParameterCount, false);
+       #endif
+
         for (const PluginStateParser::Entry& item : parser.entries)
         {
             const char* const key = item.key.c_str();
@@ -1291,32 +1322,26 @@ public:
                             if (! fPlugin.parseSavedParameterValue(j, value, fvalue))
                                 break;
 
-                            fCachedParameterValues[kVst3InternalParameterBaseCount + j] = fvalue;
-
-                           #if DAF_VST3_USES_SEPARATE_CONTROLLER
-                            // If this is the component make sure the controller also knows about the state change
-                            if (fIsComponent)
-                            {
-                                componentValuesChanged = true;
-                                fParameterValuesChangedDuringProcessing[kVst3InternalParameterBaseCount + j] = true;
-                            }
-                           #else
-                            componentValuesChanged = true;
+                           #if DAF_PLUGIN_DEFAULT_MISSING_PARAMETERS_ON_RESTORE
+                            restoredParameters[j] = true;
                            #endif
-
-                           #if DAF_PLUGIN_HAS_UI
-                            if (connectedToUI)
-                            {
-                                // UI parameter updates are handled outside the read loop (after host param restart)
-                                fParameterValueChangesForUI[kVst3InternalParameterBaseCount + j] = true;
-                            }
-                           #endif
-                            fPlugin.setParameterValue(j, fvalue);
+                            restoreParameter(j, fvalue);
                             break;
                         }
                     }
 
         }
+       #if DAF_PLUGIN_DEFAULT_MISSING_PARAMETERS_ON_RESTORE
+        // A parameter the state did not set takes its default rather than what the saved program set (DafInfo.hpp),
+        // so one added after the state was saved plays as the build that saved it did. Only for a state with a
+        // parameter list: one without names no parameter, and a parameter snapshot is the plugin's own.
+        if (! parameterSnapshot && parser.getSection() == 'x')
+        {
+            for (uint32_t j = 0; j < fParameterCount; ++j)
+                if (! restoredParameters[j] && ! fPlugin.isParameterOutputOrTrigger(j))
+                    restoreParameter(j, fPlugin.getParameterDefault(j));
+        }
+       #endif
         if (parameterSnapshot)
         {
             for (uint32_t i = 0; i < fParameterCount; ++i)

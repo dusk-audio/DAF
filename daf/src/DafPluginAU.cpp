@@ -3721,6 +3721,20 @@ private:
             char* symbol = nullptr;
             CFIndex symbolLen = -1;
 
+            // a value the state gives a parameter, or the default of one it does not set (see below)
+            const auto restoreParameter = [this](const uint32_t index, const float value)
+            {
+                fLastParameterValues[index] = value;
+                fPlugin.setParameterValue(index, value);
+                notifyPropertyListeners('DPFp', kAudioUnitScope_Global, index);
+
+                if (fBypassParameterIndex == index)
+                    notifyPropertyListeners(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
+            };
+           #if DAF_PLUGIN_DEFAULT_MISSING_PARAMETERS_ON_RESTORE
+            std::vector<bool> restoredParameters(fParameterCount, false);
+           #endif
+
             for (CFIndex i=0; i<numParams; ++i)
             {
                 const CFDictionaryRef param = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(paramsRef, i));
@@ -3757,18 +3771,23 @@ private:
                     if (! fPlugin.isSavedParameterSymbol(j, symbol))
                         continue;
 
-                    fLastParameterValues[j] = value;
-                    fPlugin.setParameterValue(j, value);
-                    notifyPropertyListeners('DPFp', kAudioUnitScope_Global, j);
-
-                    if (fBypassParameterIndex == j)
-                        notifyPropertyListeners(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
-
+                   #if DAF_PLUGIN_DEFAULT_MISSING_PARAMETERS_ON_RESTORE
+                    restoredParameters[j] = true;
+                   #endif
+                    restoreParameter(j, value);
                     break;
                 }
             }
 
             std::free(symbol);
+
+           #if DAF_PLUGIN_DEFAULT_MISSING_PARAMETERS_ON_RESTORE
+            // A parameter the state did not set takes its default rather than what the saved program set
+            // (DafInfo.hpp), so one added after the state was saved plays as the build that saved it did.
+            for (uint32_t j = 0; j < fParameterCount; ++j)
+                if (! restoredParameters[j] && ! fPlugin.isParameterOutputOrTrigger(j))
+                    restoreParameter(j, fPlugin.getParameterDefault(j));
+           #endif
         }
         return true;
     }
