@@ -150,6 +150,7 @@ struct PuglWorldInternalsImpl {
   struct wl_registry*   registry;
   struct wl_compositor* compositor;
   struct wl_subcompositor* subcompositor;
+  int                   subsurfaceStackings; ///< Subsurfaces made and restacked so far, see PuglInternalsImpl::stackOrder
   struct wl_shm*        shm;
   struct wl_seat*       seat;
   struct wl_pointer*    pointer;
@@ -268,6 +269,7 @@ struct PuglInternalsImpl {
   PuglArea logicalSize;          ///< Current size in logical pixels (what the compositor uses)
   PuglArea requestedLogicalSize; ///< Host subsurface size or compositor request, zero for free sizing
   PuglPoint parentPosition;      ///< Subsurface offset in the parent's surface coordinates
+  int       stackOrder;          ///< Subsurface order among its world's siblings, highest on top, negative once lowered
 
   double   scale;                    ///< Scale factor in effect, at least 1.0
   int32_t  bufferScale;              ///< wl_surface buffer scale, 1 when a viewport is used

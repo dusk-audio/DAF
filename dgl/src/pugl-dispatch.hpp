@@ -635,6 +635,11 @@ void puglRaiseWindow(PuglView* const view)
     DGL_PUGL_FORWARD0(view, puglRaiseWindow);
 }
 
+PuglStatus puglSetEmbeddedStacking(PuglView* const view, const bool top)
+{
+    return DGL_PUGL_FORWARD(view, puglSetEmbeddedStacking, top);
+}
+
 PuglStatus puglSetGeometryConstraints(PuglView* const view, const uint width, const uint height, const bool aspect)
 {
     return DGL_PUGL_FORWARD(view, puglSetGeometryConstraints, width, height, aspect);

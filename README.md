@@ -100,6 +100,11 @@ the clipboard and file dialogs, on native windowing for X11, Wayland, macOS and 
   hand it back; on X11, editors do not steal it, and their X errors stay out of the host's error
   handler. Widgets are told of focus changes (`Widget::onFocusChanged()`), and the pointer can be
   hidden for drag gestures (`kMouseCursorNone`).
+- **Windows a host embeds itself**: an application that owns both a parent window and the DGL
+  windows embedded in it can move them (`Window::setEmbeddedOffset()`), show and hide them without
+  destroying them (`setEmbeddedVisible()`), and put one under or over its siblings
+  (`setEmbeddedStacking()`) on X11, Wayland, macOS and Windows. On Wayland the children are
+  subsurfaces, and these take effect when the host commits the parent.
 - **Linux**: X11 and native Wayland, as separate builds or in one binary that picks at runtime; see
   [below](#linux-x11-wayland-or-both).
 
