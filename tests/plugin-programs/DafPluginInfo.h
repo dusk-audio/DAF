@@ -17,8 +17,8 @@
 #ifndef DAF_PLUGIN_INFO_H_INCLUDED
 #define DAF_PLUGIN_INFO_H_INCLUDED
 
-// The plugin the *MissingParameters tests link into themselves: a mono effect with programs and no states. See
-// ProgramsTestPlugin.hpp.
+// The plugin the *MissingParameters tests link into themselves: a mono effect with programs and a parameter snapshot
+// state. See ProgramsTestPlugin.hpp.
 
 #define DAF_PLUGIN_BRAND     "DAF"
 #define DAF_PLUGIN_NAME      "ProgramsTest"
@@ -32,6 +32,8 @@
 #define DAF_PLUGIN_NUM_INPUTS    1
 #define DAF_PLUGIN_NUM_OUTPUTS   1
 #define DAF_PLUGIN_WANT_PROGRAMS 1
+#define DAF_PLUGIN_WANT_STATE    1
+#define DAF_PLUGIN_WANT_FULL_STATE 1
 
 // The *MissingParametersLegacy builds leave the macro unset, to check the restore without it is unchanged.
 #ifndef DAF_PROGRAMS_TEST_LEGACY_RESTORE

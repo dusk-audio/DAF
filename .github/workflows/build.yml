@@ -112,13 +112,13 @@ jobs:
         make -C tests ../build/tests/FileDrop ../build/tests/FileDropCocoa USE_WEB_VIEW=false -j5
         ./build/tests/FileDrop
         ./build/tests/FileDropCocoa
-    - name: AU wrapper, sidechain-on-mono-main, latency-notification, reconfiguration-while-rendering, host-reset and MIDI regressions
+    - name: AU wrapper, sidechain-on-mono-main, latency-notification, reconfiguration-while-rendering, host-reset, MIDI and missing-parameter restore regressions
       if: ${{ runner.os == 'macOS' }}
       env:
         CFLAGS: -Werror
         CXXFLAGS: -Werror
       run: |
-        make -C tests ../build/tests/AUWrapper ../build/tests/AUSidechainLayout ../build/tests/AULatency ../build/tests/AULatencyWatch ../build/tests/AUIoRender ../build/tests/AUMidiSilent ../build/tests/AUMidiOnly ../build/tests/AUReset ../build/tests/AUMidiOffsets ../build/tests/AUMidiOutput ../build/tests/AUSilentOutput ../build/tests/AUSysEx ../build/tests/AUSysExEffect ../build/tests/AUMidiInputQueue ../build/tests/AUMidiPacketList USE_WEB_VIEW=false -j5
+        make -C tests ../build/tests/AUWrapper ../build/tests/AUSidechainLayout ../build/tests/AULatency ../build/tests/AULatencyWatch ../build/tests/AUIoRender ../build/tests/AUMidiSilent ../build/tests/AUMidiOnly ../build/tests/AUReset ../build/tests/AUMidiOffsets ../build/tests/AUMidiOutput ../build/tests/AUSilentOutput ../build/tests/AUSysEx ../build/tests/AUSysExEffect ../build/tests/AUMidiInputQueue ../build/tests/AUMidiPacketList ../build/tests/AUMissingParameters ../build/tests/AUMissingParametersLegacy USE_WEB_VIEW=false -j5
         ./build/tests/AUWrapper
         ./build/tests/AUSidechainLayout
         ./build/tests/AULatency
@@ -134,6 +134,8 @@ jobs:
         ./build/tests/AUSysExEffect
         ./build/tests/AUMidiInputQueue
         ./build/tests/AUMidiPacketList
+        ./build/tests/AUMissingParameters
+        ./build/tests/AUMissingParametersLegacy
     # The MIDI output list fills a fixed buffer to its last byte, and a sysex whose host buffer is freed once the call
     # returns must never be read again: a packet placed past the list's end or a sysex read from the freed buffer
     # passes the tests above and is a memory error here.

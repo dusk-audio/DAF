@@ -14,20 +14,25 @@
  * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
-/* A plugin with programs and no states, for testing how the format wrappers restore a host state in-process. A
- * *MissingParameters test defines DAF_PLUGIN_TARGET_<format>, includes this file and then daf/DafPluginMain.cpp, as
- * the *Wrapper tests do with WrapperTestPlugin.hpp, and main() acts as the host.
+/* A plugin with programs, for testing how the format wrappers restore a host state in-process. A *MissingParameters
+ * test defines DAF_PLUGIN_TARGET_<format>, includes this file and then daf/DafPluginMain.cpp, as the *Wrapper tests
+ * do with WrapperTestPlugin.hpp, and main() acts as the host.
  *
  * "added" stands for a parameter that a later build added: the states the tests restore as an older build's do not
  * name it. Its default is neither 0 nor either program's value, so a restore that leaves it anywhere but at its
- * default shows. Both programs set it. The trigger and the output count the values a wrapper gives them, which no
+ * default shows. Both programs set it. The bypass designation is there for states that name it by its symbol from
+ * before the framework was renamed. The trigger and the output count the values a wrapper gives them, which no
  * restore may do.
+ *
+ * Its one state, "snapshot", is a parameter snapshot (kStateIsParameterSnapshot), as some plugins keep: a restored
+ * state that carries it sets the parameters from it alone, and the wrappers skip the program and the parameter list.
  */
 
 #pragma once
 
 #include "daf/DafPlugin.hpp"
 
+#include <cstdio>
 #include <cstring>
 
 START_NAMESPACE_DAF
@@ -38,16 +43,18 @@ enum ProgramsTestParameters {
     kParamOld,      // 0..10, default 1
     kParamAdded,    // 0..1, default 0.25
     kParamInteger,  // integer 0..4, default 2
+    kParamBypass,   // the bypass designation, default 0
     kParamTrigger,  // trigger, default 0
     kParamOutput,   // output
     kParamCount
 };
 
+// the symbols the tests' states use; the bypass designation's is the framework's own
 static constexpr const char* const kProgramsTestSymbols[kParamCount] = {
-    "old", "added", "integer", "trigger", "output"
+    "old", "added", "integer", nullptr, "trigger", "output"
 };
 
-static constexpr const float kProgramsTestDefaults[kParamCount] = { 1.0f, 0.25f, 2.0f, 0.0f, 0.0f };
+static constexpr const float kProgramsTestDefaults[kParamCount] = { 1.0f, 0.25f, 2.0f, 0.0f, 0.0f, 0.0f };
 
 struct ProgramsTestProgram {
     const char* name;
@@ -62,6 +69,14 @@ static constexpr const ProgramsTestProgram kProgramsTestPrograms[] = {
 static constexpr const uint32_t kProgramsTestProgramCount =
     sizeof(kProgramsTestPrograms) / sizeof(kProgramsTestPrograms[0]);
 
+// the parameter snapshot: "old added integer bypass"
+static constexpr const char* const kProgramsTestSnapshotKey = "snapshot";
+
+static bool decodeProgramsTestSnapshot(const char* const text, float values[4])
+{
+    return text != nullptr && std::sscanf(text, "%f %f %f %f", &values[0], &values[1], &values[2], &values[3]) == 4;
+}
+
 static uint32_t gTriggerWrites = 0;
 static uint32_t gOutputWrites = 0;
 
@@ -72,7 +87,7 @@ class ProgramsTestPlugin : public Plugin
 {
 public:
     ProgramsTestPlugin()
-        : Plugin(kParamCount, kProgramsTestProgramCount, 0)
+        : Plugin(kParamCount, kProgramsTestProgramCount, 1)
     {
         for (uint32_t i = 0; i < kParamCount; ++i)
             set(i, kProgramsTestDefaults[i]);
@@ -86,6 +101,12 @@ protected:
 
     void initParameter(const uint32_t index, Parameter& parameter) override
     {
+        if (index == kParamBypass)
+        {
+            parameter.initDesignation(kParameterDesignationBypass);
+            return;
+        }
+
         parameter.name = parameter.symbol = kProgramsTestSymbols[index];
         parameter.ranges.def = kProgramsTestDefaults[index];
         parameter.ranges.min = 0.0f;
@@ -118,6 +139,42 @@ protected:
     void initProgramName(const uint32_t index, String& programName) override
     {
         programName = kProgramsTestPrograms[index].name;
+    }
+
+    void initState(const uint32_t, State& state) override
+    {
+        state.key = kProgramsTestSnapshotKey;
+        state.label = "Snapshot";
+        state.defaultValue = "";
+        state.hints = kStateIsHostReadable | kStateIsParameterSnapshot;
+    }
+
+    bool validateStateValue(const char* const key, const char* const value) const override
+    {
+        float values[4];
+        return std::strcmp(key, kProgramsTestSnapshotKey) == 0 && decodeProgramsTestSnapshot(value, values);
+    }
+
+    String getState(const char* const key) const override
+    {
+        if (std::strcmp(key, kProgramsTestSnapshotKey) != 0)
+            return String();
+        char text[96];
+        std::snprintf(text, sizeof(text), "%.9g %.9g %.9g %.9g", static_cast<double>(fValues[kParamOld]),
+                      static_cast<double>(fValues[kParamAdded]), static_cast<double>(fValues[kParamInteger]),
+                      static_cast<double>(fValues[kParamBypass]));
+        return String(text);
+    }
+
+    void setState(const char* const key, const char* const value) override
+    {
+        float values[4];
+        if (std::strcmp(key, kProgramsTestSnapshotKey) != 0 || ! decodeProgramsTestSnapshot(value, values))
+            return;
+        set(kParamOld, values[0]);
+        set(kParamAdded, values[1]);
+        set(kParamInteger, values[2]);
+        set(kParamBypass, values[3]);
     }
 
     float getParameterValue(const uint32_t index) const override
