@@ -66,6 +66,26 @@ WRAPPER_TESTS += CLAPRemoteControls
 ifeq ($(LINUX),true)
 ../build/tests/CLAPRemoteControls$(APP_EXT): LINK_FLAGS += -ldl
 endif
+# a restored state that does not name every parameter, through the CLAP and VST3 wrappers (AU below), on a plugin with
+# programs built with DAF_PLUGIN_DEFAULT_MISSING_PARAMETERS_ON_RESTORE and, as the *Legacy tests, from the same source
+# without it (see plugin-programs/)
+WRAPPER_TESTS += CLAPMissingParameters CLAPMissingParametersLegacy VST3MissingParameters VST3MissingParametersLegacy
+../build/tests/CLAPMissingParameters.cpp.o: BUILD_CXX_FLAGS += -Iplugin-programs -I../daf
+../build/tests/CLAPMissingParametersLegacy.cpp.o: CLAPMissingParameters.cpp
+	-@mkdir -p ../build/tests
+	@echo "Compiling $< (legacy restore)"
+	$(SILENT)$(CXX) $< $(BUILD_CXX_FLAGS) -Iplugin-programs -I../daf -DDAF_PROGRAMS_TEST_LEGACY_RESTORE -c -o $@
+../build/tests/VST3MissingParameters.cpp.o: BUILD_CXX_FLAGS += -Iplugin-programs -I../daf
+../build/tests/VST3MissingParametersLegacy.cpp.o: VST3MissingParameters.cpp
+	-@mkdir -p ../build/tests
+	@echo "Compiling $< (legacy restore)"
+	$(SILENT)$(CXX) $< $(BUILD_CXX_FLAGS) -Iplugin-programs -I../daf -DDAF_PROGRAMS_TEST_LEGACY_RESTORE -c -o $@
+ifeq ($(LINUX),true)
+../build/tests/CLAPMissingParameters$(APP_EXT): LINK_FLAGS += -ldl
+../build/tests/CLAPMissingParametersLegacy$(APP_EXT): LINK_FLAGS += -ldl
+../build/tests/VST3MissingParameters$(APP_EXT): LINK_FLAGS += -ldl
+../build/tests/VST3MissingParametersLegacy$(APP_EXT): LINK_FLAGS += -ldl
+endif
 ifeq ($(MACOS),true)
 WRAPPER_TESTS += AUWrapper
 ../build/tests/AUWrapper$(APP_EXT): LINK_FLAGS += -framework AudioToolbox -framework CoreFoundation
@@ -117,6 +137,16 @@ WRAPPER_TESTS += AUIoRender
 WRAPPER_TESTS += AUReset
 ../build/tests/AUReset.cpp.o: BUILD_CXX_FLAGS += -Iplugin-reset -I../daf
 ../build/tests/AUReset$(APP_EXT): LINK_FLAGS += -framework AudioToolbox -framework CoreFoundation
+# the AU wrapper's restore of a state that does not name every parameter, with and without
+# DAF_PLUGIN_DEFAULT_MISSING_PARAMETERS_ON_RESTORE, as CLAPMissingParameters (see plugin-programs/)
+WRAPPER_TESTS += AUMissingParameters AUMissingParametersLegacy
+../build/tests/AUMissingParameters.cpp.o: BUILD_CXX_FLAGS += -Iplugin-programs -I../daf
+../build/tests/AUMissingParameters$(APP_EXT): LINK_FLAGS += -framework AudioToolbox -framework CoreFoundation
+../build/tests/AUMissingParametersLegacy.cpp.o: AUMissingParameters.cpp
+	-@mkdir -p ../build/tests
+	@echo "Compiling $< (legacy restore)"
+	$(SILENT)$(CXX) $< $(BUILD_CXX_FLAGS) -Iplugin-programs -I../daf -DDAF_PROGRAMS_TEST_LEGACY_RESTORE -c -o $@
+../build/tests/AUMissingParametersLegacy$(APP_EXT): LINK_FLAGS += -framework AudioToolbox -framework CoreFoundation
 endif
 ../build/tests/%Wrapper.cpp.o: BUILD_CXX_FLAGS += -Iplugin-wrappers -I../daf
 ifeq ($(LINUX),true)

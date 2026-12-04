@@ -47,7 +47,9 @@ under permissive terms except LADSPA's and DSSI's, which are LGPL; see [LICENSIN
   that lacks it fail instead of applying the rest, and `validateStateValue()` lets the plugin refuse
   a malformed value before anything has changed. `updateStateValue()` changes a state from the
   plugin side in VST2, VST3, CLAP and JACK, and `getCurrentProgram()` tells hosts which program is
-  current after a recall.
+  current after a recall. With `DAF_PLUGIN_DEFAULT_MISSING_PARAMETERS_ON_RESTORE`, a VST3, CLAP or
+  AU recall sets the parameters it has no value for to their defaults, so a parameter added in a
+  later version plays its default in an older session instead of the saved program's value.
 - **Latency and tail.** `setLatency()`, and `setTail()` (with `DAF_PLUGIN_WANT_TAIL`) for reverbs,
   delays and anything else whose output outlasts its input: VST3, AU and CLAP hosts are told, so a
   bounce or an idle suspend does not cut the decay short. `kTailInfinite` is for a tail that never
