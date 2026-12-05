@@ -315,6 +315,13 @@ const ImWchar* textEntryGlyphRanges() noexcept
 Fonts buildFonts(ImFontAtlas& atlas, const void* const ttfData, const int ttfDataSize,
                  const float scale, const FontSizes& sizes)
 {
+    return buildFonts(atlas, ttfData, ttfDataSize, nullptr, 0, scale, sizes);
+}
+
+Fonts buildFonts(ImFontAtlas& atlas, const void* const ttfData, const int ttfDataSize,
+                 const void* const boldTtfData, const int boldTtfDataSize,
+                 const float scale, const FontSizes& sizes)
+{
     Fonts fonts;
     if (ttfData == nullptr || ttfDataSize <= 0)
         return fonts;
@@ -325,9 +332,12 @@ Fonts buildFonts(ImFontAtlas& atlas, const void* const ttfData, const int ttfDat
     config.OversampleV = 2;
     config.PixelSnapH = false;
 
+    const auto addFrom = [&](const void* const data, const int dataSize, const float size,
+                             const ImWchar* const ranges) {
+        return atlas.AddFontFromMemoryTTF(const_cast<void*>(data), dataSize, size * scale, &config, ranges);
+    };
     const auto add = [&](const float size, const ImWchar* const ranges) {
-        return atlas.AddFontFromMemoryTTF(const_cast<void*>(ttfData), ttfDataSize,
-                                          size * scale, &config, ranges);
+        return addFrom(ttfData, ttfDataSize, size, ranges);
     };
 
     const ImWchar* const console = consoleGlyphRanges();
@@ -338,6 +348,27 @@ Fonts buildFonts(ImFontAtlas& atlas, const void* const ttfData, const int ttfDat
     fonts.title = add(sizes.title, console);
     fonts.value = add(sizes.value, console);
     fonts.valueLarge = add(sizes.valueLarge, console);
+
+    if (boldTtfData != nullptr && boldTtfDataSize > 0)
+    {
+        const auto bold = [&](const float size) {
+            return addFrom(boldTtfData, boldTtfDataSize, size, console);
+        };
+        fonts.captionBold = bold(sizes.captionBold);
+        fonts.labelBold = bold(sizes.labelBold);
+        fonts.pillBold = bold(sizes.pillBold);
+        fonts.titleBold = bold(sizes.titleBold);
+        fonts.valueBold = bold(sizes.valueBold);
+    }
+    else
+    {
+        fonts.captionBold = fonts.caption;
+        fonts.labelBold = fonts.label;
+        fonts.pillBold = fonts.pill;
+        fonts.titleBold = fonts.title;
+        fonts.valueBold = fonts.value;
+    }
+
     fonts.textEntry = add(sizes.textEntry, textEntryGlyphRanges());
     return fonts;
 }
@@ -1112,7 +1143,8 @@ PillResult modulePill(Context& ctx, const char* const id, const ImVec2 tl, const
 
     // A narrow stacked pill sets its label smaller, as the JUCE pill does under 40 px.
     const float size = ctx.s(below && width < ctx.s(40.0f) ? 8.0f : 10.5f);
-    text(ctx, ctx.fonts->pill, size, ImVec2(dividerX, tl.y + (rowHeight - size) * 0.5f - ctx.s(1.0f)),
+    text(ctx, style.font != nullptr ? style.font : ctx.fonts->pill, size,
+         ImVec2(dividerX, tl.y + (rowHeight - size) * 0.5f - ctx.s(1.0f)),
          labelRight - dividerX, engaged ? onText : offText, label);
 
     return result;
@@ -1781,7 +1813,7 @@ static void cornerMarks(const Context& ctx, ImFont* const font, const float size
 
 static void plainNeedleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 br, const NeedleReading& reading,
                              const NeedleScale& scale, const NeedleMeterStyle& style, const NeedleColours& colours,
-                             ImFont* const font)
+                             ImFont* const font, ImFont* const legendFont)
 {
     ImDrawList* const dl = ctx.dl;
     const ImU32 face = colours.face;
@@ -1886,11 +1918,11 @@ static void plainNeedleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 b
 
     const float legendSize = ctx.s(style.legendSize);
     if (showLabels && style.legend != nullptr)
-        text(ctx, font, legendSize,
+        text(ctx, legendFont, legendSize,
              ImVec2(faceTl.x, pivot.y - radius * 0.46f - legendSize * 0.5f), faceWidth, ink,
              style.legend);
     if (showLabels && style.sublegend != nullptr)
-        text(ctx, font, innerSize,
+        text(ctx, legendFont, innerSize,
              ImVec2(faceTl.x, pivot.y - radius * 0.46f + legendSize * 0.6f), faceWidth, colours.innerInk,
              style.sublegend);
     if (style.leftMark != nullptr)
@@ -1946,7 +1978,7 @@ static void plainNeedleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 b
 
 static void consoleNeedleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 br, const NeedleReading& reading,
                                const NeedleScale& scale, const NeedleMeterStyle& style, const NeedleColours& colours,
-                               ImFont* const font)
+                               ImFont* const font, ImFont* const legendFont)
 {
     ImDrawList* const dl = ctx.dl;
     const float width = br.x - tl.x;
@@ -2066,10 +2098,10 @@ static void consoleNeedleMeter(const Context& ctx, const ImVec2 tl, const ImVec2
         const float legendSize = std::min(std::max(radius * 0.18f, ctx.s(10.0f)), ctx.s(18.0f));
         const float legendBox = legendSize * 1.15f;
         const float legendY = dial.pivot.y - domeRadius - legendBox * 0.5f - radius * 0.04f;
-        centredText(dl, font, legendSize, ImVec2(dial.pivot.x, legendY), colours.ink, style.legend);
+        centredText(dl, legendFont, legendSize, ImVec2(dial.pivot.x, legendY), colours.ink, style.legend);
 
         const float sublegendSize = std::min(std::max(radius * 0.085f, ctx.s(5.0f)), ctx.s(9.0f));
-        centredText(dl, font, sublegendSize,
+        centredText(dl, legendFont, sublegendSize,
                     ImVec2(dial.pivot.x, legendY + legendBox * 0.5f + sublegendSize * 0.7f), colours.innerInk,
                     style.sublegend);
     }
@@ -2116,7 +2148,8 @@ static void consoleNeedleMeter(const Context& ctx, const ImVec2 tl, const ImVec2
 
 static void tapeMachineNeedleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 br,
                                    const NeedleReading& reading, const NeedleScale& scale,
-                                   const NeedleMeterStyle& style, const NeedleColours& colours, ImFont* const font)
+                                   const NeedleMeterStyle& style, const NeedleColours& colours, ImFont* const font,
+                                   ImFont* const legendFont)
 {
     ImDrawList* const dl = ctx.dl;
     const float inset = ctx.s(style.bezelInset);
@@ -2192,9 +2225,9 @@ static void tapeMachineNeedleMeter(const Context& ctx, const ImVec2 tl, const Im
             centredText(dl, font, labelSize * 0.85f,
                         dialPoint(dial, radius * 0.55f, dialAngle(dial, scale.innerTicks[i].deflection)),
                         colours.innerInk, scale.innerTicks[i].label);
-        centredText(dl, font, labelSize + ctx.s(0.5f), ImVec2(dial.pivot.x, dial.pivot.y - radius * 0.42f),
+        centredText(dl, legendFont, labelSize + ctx.s(0.5f), ImVec2(dial.pivot.x, dial.pivot.y - radius * 0.42f),
                     colours.ink, style.legend);
-        centredText(dl, font, labelSize, ImVec2(dial.pivot.x, dial.pivot.y - radius * 0.42f + labelSize * 1.1f),
+        centredText(dl, legendFont, labelSize, ImVec2(dial.pivot.x, dial.pivot.y - radius * 0.42f + labelSize * 1.1f),
                     colours.innerInk, style.sublegend);
     }
     cornerMarks(ctx, font, labelSize + ctx.s(0.5f), faceTl, faceBr, style, colours, ctx.s(2.0f));
@@ -2248,17 +2281,18 @@ void needleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 br, const Nee
     ImFont* const font = style.font != nullptr ? style.font
                        : (ctx.fonts != nullptr && ctx.fonts->caption != nullptr ? ctx.fonts->caption
                                                                                : ImGui::GetFont());
+    ImFont* const legendFont = style.legendFont != nullptr ? style.legendFont : font;
 
     switch (style.kind)
     {
     case NeedleFace::plain:
-        plainNeedleMeter(ctx, tl, br, reading, scale, style, colours, font);
+        plainNeedleMeter(ctx, tl, br, reading, scale, style, colours, font, legendFont);
         break;
     case NeedleFace::console:
-        consoleNeedleMeter(ctx, tl, br, reading, scale, style, colours, font);
+        consoleNeedleMeter(ctx, tl, br, reading, scale, style, colours, font, legendFont);
         break;
     case NeedleFace::tapeMachine:
-        tapeMachineNeedleMeter(ctx, tl, br, reading, scale, style, colours, font);
+        tapeMachineNeedleMeter(ctx, tl, br, reading, scale, style, colours, font, legendFont);
         break;
     }
 }
@@ -2559,7 +2593,14 @@ ValueEntryResult valueEntry(Context& ctx, const char* const id, const ImVec2 tl,
     ImFont* const font = style.font != nullptr ? style.font
                        : (ctx.fonts != nullptr && ctx.fonts->value != nullptr ? ctx.fonts->value
                                                                              : ImGui::GetFont());
-    const float size = ctx.s(style.fontSize);
+    float size = ctx.s(style.fontSize);
+    if (style.minFit < 1.0f)
+    {
+        const float natural = font->CalcTextSizeA(size, FLT_MAX, 0.0f, shown).x;
+        const float room = br.x - tl.x;
+        if (natural > room && natural > 0.0f)
+            size *= std::max(style.minFit, room / natural);
+    }
     text(ctx, font, size, ImVec2(tl.x, tl.y + (br.y - tl.y - size) * 0.5f), br.x - tl.x,
          style.colour != 0 ? style.colour : theme.textValue, shown, style.align);
 

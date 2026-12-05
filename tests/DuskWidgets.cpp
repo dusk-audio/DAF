@@ -26,6 +26,8 @@
 #include "widgets/imgui/DearImGui/imgui_tables.cpp"
 #include "widgets/imgui/DearImGui/imgui_widgets.cpp"
 #include "widgets/dusk/DuskWidgets.cpp"
+#include "dgl/src/Resources.cpp"
+#include "dgl/src/ResourcesBold.cpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -718,6 +720,21 @@ struct EntryRig
 static int testValueEntry()
 {
     {
+        // A readout too wide for its box: drawn whole past its edges, or fitted inside.
+        Harness gui;
+        const ImVec2 tl(100.0f, 100.0f);
+        const ImVec2 br(130.0f, 116.0f);
+        dw::ValueEntryStyle style;
+        const auto draw = [&](dw::Context& ctx) {
+            dw::valueEntry(ctx, "##wide", tl, br, -12.5f, "-12.5 dB", dw::ValueCodec(), style);
+        };
+        gui.frame(draw);
+        DAF_ASSERT_EQUAL(gui.allInside(tl, br, 0.5f), false, "at its size the readout runs past its box");
+        style.minFit = 0.5f;
+        gui.frame(draw);
+        DAF_ASSERT_EQUAL(gui.allInside(tl, br, 0.5f), true, "with room to shrink it fits");
+    }
+    {
         Harness gui;
         EntryRig entry(gui, -3.0f);
         entry.click();
@@ -1097,6 +1114,52 @@ static int testTogglePlate()
 
 // --------------------------------------------------------------------------------------------------------------------
 
+static float advance(ImFont* const font, const float size, const char* const str)
+{
+    return font->CalcTextSizeA(size, FLT_MAX, 0.0f, str).x;
+}
+
+static int testBuildFonts()
+{
+    {
+        ImFontAtlas atlas;
+        const dw::Fonts fonts = dw::buildFonts(atlas, daf_resources::dejavusans_ttf,
+                                               (int) daf_resources::dejavusans_ttf_size, 1.0f);
+        DAF_ASSERT_EQUAL(atlas.Fonts.Size, 8, "no bold TTF bakes the regular faces alone");
+        DAF_ASSERT_EQUAL(fonts.captionBold == fonts.caption && fonts.labelBold == fonts.label
+                         && fonts.pillBold == fonts.pill && fonts.titleBold == fonts.title
+                         && fonts.valueBold == fonts.value, true,
+                         "and each bold role is the regular face of its role");
+    }
+    {
+        ImFontAtlas atlas;
+        const dw::Fonts fonts = dw::buildFonts(atlas, daf_resources::dejavusans_ttf,
+                                               (int) daf_resources::dejavusans_ttf_size,
+                                               daf_resources::dejavusans_bold_ttf,
+                                               (int) daf_resources::dejavusans_bold_ttf_size, 1.0f);
+        DAF_ASSERT_EQUAL(atlas.Fonts.Size, 13, "a bold TTF adds five faces");
+        DAF_ASSERT_EQUAL(atlas.Fonts.back() == fonts.textEntry, true, "and the text entry face is still the last");
+        DAF_ASSERT_EQUAL(atlas.Build(), true, "the atlas builds");
+
+        ImFont* const regular[] = { fonts.caption, fonts.label, fonts.pill, fonts.title, fonts.value };
+        ImFont* const bold[] = { fonts.captionBold, fonts.labelBold, fonts.pillBold, fonts.titleBold, fonts.valueBold };
+        for (int i = 0; i < 5; ++i)
+        {
+            DAF_ASSERT_EQUAL(bold[i] != nullptr && bold[i] != regular[i], true, "each bold role is a face of its own");
+            DAF_ASSERT_EQUAL(approx(bold[i]->FontSize, regular[i]->FontSize), true,
+                             "baked at the size of its regular face");
+            DAF_ASSERT_EQUAL(advance(bold[i], 10.0f, "MASTER 0.0") > advance(regular[i], 10.0f, "MASTER 0.0"),
+                             true, "and sets the same text wider than the regular face");
+            DAF_ASSERT_EQUAL(bold[i]->FindGlyphNoFallback((ImWchar) 0x2212) != nullptr
+                             && bold[i]->FindGlyphNoFallback((ImWchar) 0x221e) != nullptr, true,
+                             "with the console's marks");
+        }
+    }
+    return 0;
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+
 int main()
 {
     int failures = 0;
@@ -1111,6 +1174,7 @@ int main()
     failures += testNeedleScales();
     failures += testNeedleMeter();
     failures += testTogglePlate();
+    failures += testBuildFonts();
 
     if (failures != 0)
     {

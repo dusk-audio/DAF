@@ -1219,7 +1219,9 @@ function(daf__add_dgl_cairo SHARED_RESOURCES USE_FILE_BROWSER USE_WEB_VIEW)
     "${DAF_ROOT_DIR}/dgl/src/WindowPrivateData.cpp"
     "${DAF_ROOT_DIR}/dgl/src/Cairo.cpp")
   if(SHARED_RESOURCES)
-    target_sources(dgl-cairo PRIVATE "${DAF_ROOT_DIR}/dgl/src/Resources.cpp")
+    target_sources(dgl-cairo PRIVATE
+      "${DAF_ROOT_DIR}/dgl/src/Resources.cpp"
+      "${DAF_ROOT_DIR}/dgl/src/ResourcesBold.cpp")
   else()
     target_compile_definitions(dgl-cairo PUBLIC "DGL_NO_SHARED_RESOURCES")
   endif()
@@ -1379,7 +1381,9 @@ function(daf__add_dgl_gles2 SHARED_RESOURCES USE_FILE_BROWSER USE_WEB_VIEW)
     "${DAF_ROOT_DIR}/dgl/src/OpenGL3.cpp"
     "${DAF_ROOT_DIR}/dgl/src/NanoVG.cpp")
   if(SHARED_RESOURCES)
-    target_sources(dgl-gles2 PRIVATE "${DAF_ROOT_DIR}/dgl/src/Resources.cpp")
+    target_sources(dgl-gles2 PRIVATE
+      "${DAF_ROOT_DIR}/dgl/src/Resources.cpp"
+      "${DAF_ROOT_DIR}/dgl/src/ResourcesBold.cpp")
   else()
     target_compile_definitions(dgl-gles2 PUBLIC "DGL_NO_SHARED_RESOURCES")
   endif()
@@ -1479,7 +1483,9 @@ function(daf__add_dgl_gles3 SHARED_RESOURCES USE_FILE_BROWSER USE_WEB_VIEW)
     "${DAF_ROOT_DIR}/dgl/src/OpenGL3.cpp"
     "${DAF_ROOT_DIR}/dgl/src/NanoVG.cpp")
   if(SHARED_RESOURCES)
-    target_sources(dgl-gles3 PRIVATE "${DAF_ROOT_DIR}/dgl/src/Resources.cpp")
+    target_sources(dgl-gles3 PRIVATE
+      "${DAF_ROOT_DIR}/dgl/src/Resources.cpp"
+      "${DAF_ROOT_DIR}/dgl/src/ResourcesBold.cpp")
   else()
     target_compile_definitions(dgl-gles3 PUBLIC "DGL_NO_SHARED_RESOURCES")
   endif()
@@ -1579,7 +1585,9 @@ function(daf__add_dgl_opengl SHARED_RESOURCES USE_FILE_BROWSER USE_WEB_VIEW)
     "${DAF_ROOT_DIR}/dgl/src/OpenGL2.cpp"
     "${DAF_ROOT_DIR}/dgl/src/NanoVG.cpp")
   if(SHARED_RESOURCES)
-    target_sources(dgl-opengl PRIVATE "${DAF_ROOT_DIR}/dgl/src/Resources.cpp")
+    target_sources(dgl-opengl PRIVATE
+      "${DAF_ROOT_DIR}/dgl/src/Resources.cpp"
+      "${DAF_ROOT_DIR}/dgl/src/ResourcesBold.cpp")
   else()
     target_compile_definitions(dgl-opengl PUBLIC "DGL_NO_SHARED_RESOURCES")
   endif()
@@ -1676,7 +1684,9 @@ function(daf__add_dgl_opengl3 SHARED_RESOURCES USE_FILE_BROWSER USE_WEB_VIEW)
     "${DAF_ROOT_DIR}/dgl/src/OpenGL3.cpp"
     "${DAF_ROOT_DIR}/dgl/src/NanoVG.cpp")
   if(SHARED_RESOURCES)
-    target_sources(dgl-opengl3 PRIVATE "${DAF_ROOT_DIR}/dgl/src/Resources.cpp")
+    target_sources(dgl-opengl3 PRIVATE
+      "${DAF_ROOT_DIR}/dgl/src/Resources.cpp"
+      "${DAF_ROOT_DIR}/dgl/src/ResourcesBold.cpp")
   else()
     target_compile_definitions(dgl-opengl3 PUBLIC "DGL_NO_SHARED_RESOURCES")
   endif()
@@ -1763,7 +1773,9 @@ function(daf__add_dgl_vulkan SHARED_RESOURCES USE_FILE_BROWSER USE_WEB_VIEW)
     "${DAF_ROOT_DIR}/dgl/src/WindowPrivateData.cpp"
     "${DAF_ROOT_DIR}/dgl/src/Vulkan.cpp")
   if(SHARED_RESOURCES)
-    target_sources(dgl-vulkan PRIVATE "${DAF_ROOT_DIR}/dgl/src/Resources.cpp")
+    target_sources(dgl-vulkan PRIVATE
+      "${DAF_ROOT_DIR}/dgl/src/Resources.cpp"
+      "${DAF_ROOT_DIR}/dgl/src/ResourcesBold.cpp")
   else()
     target_compile_definitions(dgl-vulkan PUBLIC "DGL_NO_SHARED_RESOURCES")
   endif()

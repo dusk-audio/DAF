@@ -45,6 +45,7 @@ OBJS_common = \
 	$(BUILD_DIR)/dgl/ImageBaseWidgets.cpp.o \
 	$(BUILD_DIR)/dgl/Layout.cpp.o \
 	$(BUILD_DIR)/dgl/Resources.cpp.o \
+	$(BUILD_DIR)/dgl/ResourcesBold.cpp.o \
 	$(BUILD_DIR)/dgl/SubWidget.cpp.o \
 	$(BUILD_DIR)/dgl/SubWidgetPrivateData.cpp.o \
 	$(BUILD_DIR)/dgl/TopLevelWidget.cpp.o \

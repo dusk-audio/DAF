@@ -196,6 +196,14 @@ struct Fonts {
     ImFont* value = nullptr;     // numeric readouts
     ImFont* valueLarge = nullptr; // the primary readout of a view
     ImFont* textEntry = nullptr; // anything a user types into
+
+    // The bold cut of the roles a console sets bold. Without a bold TTF each one is the
+    // regular face of its role, so a caller can always draw with it.
+    ImFont* captionBold = nullptr;
+    ImFont* labelBold = nullptr;
+    ImFont* pillBold = nullptr;
+    ImFont* titleBold = nullptr;
+    ImFont* valueBold = nullptr;
 };
 
 struct FontSizes {
@@ -207,6 +215,12 @@ struct FontSizes {
     float value = 11.0f;
     float valueLarge = 14.0f;
     float textEntry = 13.0f;
+
+    float captionBold = 8.0f;
+    float labelBold = 9.0f;
+    float pillBold = 10.5f;
+    float titleBold = 13.0f;
+    float valueBold = 11.0f;
 };
 
 /**
@@ -231,6 +245,15 @@ const ImWchar* textEntryGlyphRanges() noexcept;
    outlive the atlas. Call before ImFontAtlas::Build().
  */
 Fonts buildFonts(ImFontAtlas& atlas, const void* ttfData, int ttfDataSize,
+                 float scale, const FontSizes& sizes = FontSizes());
+
+/**
+   The same faces, and the bold roles baked from `boldTtfData` with the console glyphs.
+   They come after the regular console faces and before the text entry face, which stays
+   the last face added. Null bold data bakes exactly what the overload above does.
+ */
+Fonts buildFonts(ImFontAtlas& atlas, const void* ttfData, int ttfDataSize,
+                 const void* boldTtfData, int boldTtfDataSize,
                  float scale, const FontSizes& sizes = FontSizes());
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -624,6 +647,7 @@ struct NeedleMeterStyle {
     // and sublegend and keeps its ticks, so a narrow strip's meter does not print
     // numbers over each other. 0 always prints them.
     float labelMinWidth = 0.0f;
+    ImFont* legendFont = nullptr; // the legend and sublegend; null takes `font`
 };
 
 /**
@@ -686,6 +710,7 @@ struct PillStyle {
     float headerHeight = 16.0f; // PillMeter::below: the LED and label row
     ImU32 onText = 0;  // 0 takes Theme::textBright
     ImU32 offText = 0; // 0 takes Theme::textBypassed framed, Theme::pillTextBare bare
+    ImFont* font = nullptr; // the label's face; null takes Fonts::pill
 };
 
 struct PillResult {
@@ -836,6 +861,9 @@ struct ValueEntryStyle {
     float fontSize = 11.0f;
     ImU32 colour = 0;       // 0 takes Theme::textValue
     Align align = Align::centre;
+    // Under 1, a readout wider than its box is set smaller to fit, down to this share of
+    // fontSize. 1 always sets it at fontSize.
+    float minFit = 1.0f;
 };
 
 struct ValueEntryResult {
