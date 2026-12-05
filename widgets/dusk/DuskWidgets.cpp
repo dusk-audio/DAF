@@ -285,6 +285,7 @@ const ImWchar* consoleGlyphRanges() noexcept
         0x2022, 0x2022, // bullet
         0x2026, 0x2026, // ellipsis
         0x2190, 0x2193, // arrows
+        0x2212, 0x2212, // minus sign, an AUX send's off caption
         0x221e, 0x221e, // infinity, the fader's floor mark
         0x2264, 0x2265, // not greater / not less
         0x25b2, 0x25c4, // triangles, for transport and disclosure marks
