@@ -41,9 +41,40 @@ static PuglStatus testRealize(PuglView* const view)
 }
 END_NAMESPACE_DGL
 
+#ifdef DGL_USE_WEB_VIEW
+// macOS dispatches a configure from the hide of an embedded view, which resizes the window's web view;
+// the hide here does the same on every platform, and the web view is a handle that is only counted.
+START_NAMESPACE_DGL
+static std::function<void(PuglView*)> configureOnHide;
+static WebViewHandle destroyedWebView = nullptr;
+static bool resizedAfterDestroy = false;
+static PuglStatus testHide(PuglView* const view)
+{
+    if (configureOnHide)
+        configureOnHide(view);
+    return puglHide(view);
+}
+static void testWebViewDestroy(const WebViewHandle handle)
+{
+    destroyedWebView = handle;
+}
+static void testWebViewResize(const WebViewHandle handle, uint, uint, double)
+{
+    if (handle != nullptr && handle == destroyedWebView)
+        resizedAfterDestroy = true;
+}
+END_NAMESPACE_DGL
+# define puglHide testHide
+# define webViewDestroy testWebViewDestroy
+# define webViewResize testWebViewResize
+#endif
+
 #define puglRealize testRealize
 #include "dgl/src/WindowPrivateData.cpp"
 #undef puglRealize
+#undef puglHide
+#undef webViewDestroy
+#undef webViewResize
 
 #ifdef DGL_OPENGL
 // ScopedGraphicsContext creates the renderer's drawing state, which lives with the renderers this test does
@@ -102,6 +133,23 @@ public:
         : Window(app, 0, width, height, scaleFactor, true),
           scaleFactorChanges(0),
           lastScaleFactor(0.0) {}
+
+    PluginWindow(DGL_NAMESPACE::Application& app, const uintptr_t parent, const uint width, const uint height,
+                 const double scaleFactor, const bool resizable)
+        : Window(app, parent, width, height, scaleFactor, resizable),
+          scaleFactorChanges(0),
+          lastScaleFactor(0.0) {}
+
+   #ifdef DGL_USE_WEB_VIEW
+    void installWebView(const DGL_NAMESPACE::WebViewHandle handle)
+    {
+        USE_NAMESPACE_DGL;
+        pData->webViewHandle = handle;
+        configureOnHide = [](PuglView* const view) {
+            static_cast<Window::PrivateData*>(puglGetHandle(view))->onPuglConfigure(200, 200);
+        };
+    }
+   #endif
 
     void installNativeDrag(const std::shared_ptr<TestNativeDrag>& drag)
     {
@@ -366,6 +414,29 @@ int main()
         DAF_ASSERT_EQUAL(raw->sendFileDrag(W::kDrop, 5, 5), true, "the answer of a window that deleted itself stands");
         DAF_ASSERT_EQUAL(win.get(), nullptr, "the window really went");
     }
+
+   #ifdef DGL_USE_WEB_VIEW
+    // An embedded window destroys its web view before it hides, and nothing the hide sets off reaches it. A
+    // Wayland host embeds through an Application of its own on the shared display (see RuntimeBackendWindow),
+    // so the destructor is covered where a child can share its parent's Application.
+    {
+        Application app(true);
+        DAF_NAMESPACE::PluginWindow parent(app, 200, 200, 1.0);
+        std::unique_ptr<DAF_NAMESPACE::PluginWindow> child;
+        if (app.getWindowSystem() != Application::kWindowSystemWayland && parent.getNativeWindowHandle() != 0)
+            child.reset(new DAF_NAMESPACE::PluginWindow(app, parent.getNativeWindowHandle(), 200, 200, 1.0, false));
+        if (child != nullptr && child->getNativeWindowHandle() != 0)
+        {
+            static char webView;
+            const DGL_NAMESPACE::WebViewHandle handle = reinterpret_cast<DGL_NAMESPACE::WebViewHandle>(&webView);
+            child->installWebView(handle);
+            child.reset();
+            DGL_NAMESPACE::configureOnHide = nullptr;
+            DAF_ASSERT_EQUAL(DGL_NAMESPACE::destroyedWebView == handle, true, "an embedded window destroys its web view");
+            DAF_ASSERT_EQUAL(DGL_NAMESPACE::resizedAfterDestroy, false, "and the configure its hide sends does not resize it");
+        }
+    }
+   #endif
 
     // creating and destroying simple window
     {

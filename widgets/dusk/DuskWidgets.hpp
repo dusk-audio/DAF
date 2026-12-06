@@ -91,8 +91,10 @@ struct Range {
     float toNorm(float value) const noexcept;
     // Continuous: the value at a travel, before any snapping.
     float fromNorm(float norm) const noexcept;
-    // The nearest value the range allows: on the interval, and between its ends. A
-    // range without an interval only clamps.
+    // The nearest value the range allows: on the interval, and between its ends. Past
+    // the last step inside the range a value rests on that step, so the upper end is
+    // reachable only when the interval divides the span. A range without an interval
+    // only clamps.
     float snap(float value) const noexcept;
 };
 
@@ -340,6 +342,7 @@ struct EntryState {
     ImGuiID editing = 0;
     int lastFrame = -1;  // the ImGui frame the field was last drawn in
     bool focus = false;  // the field asks for the keyboard on its next frame
+    bool edited = false; // something has been typed since the field opened
     char text[64] = {};
 };
 
@@ -352,6 +355,8 @@ struct Context {
     const Theme* theme = nullptr;
     const Fonts* fonts = nullptr;
     const KnobAtlas* knobAtlas = nullptr; // null falls back to the vector dome
+    // Null leaves a knob the wheel and the reset, and a fader following the pointer while it
+    // is held, with no fine drag and no bubble.
     DragState* drag = nullptr;
     EntryState* entry = nullptr; // null leaves valueEntry() a plain readout
     float scale = 1.0f;
@@ -408,9 +413,10 @@ struct KnobStyle {
     const char* caption = nullptr;
     const char* value = nullptr;
     // Travel in design pixels for a full sweep. Shift, Ctrl or Cmd held turns the drag
-    // fine: a full sweep then takes four times as far.
+    // fine: a full sweep then takes four times as far. On macOS Dear ImGui turns a
+    // Ctrl+click into a right-click, so a drag there goes fine with Shift or Cmd.
     float dragTravel = 140.0f;
-    // Travel per wheel notch. On a range with an interval a notch moves at least one step.
+    // Travel per wheel notch. On a range with an interval each notch moves at least one step.
     float wheelStep = 0.02f;
     bool bubble = true; // float the value beside the pointer while dragging
 };
@@ -427,7 +433,7 @@ struct KnobResult {
     bool dragging = false;
     bool hovered = false;
     bool reset = false;
-    bool rightClicked = false; // released over the knob, for a menu such as MIDI learn
+    bool rightClicked = false; // pressed and let go over the knob, for a menu such as MIDI learn
 };
 
 KnobResult knob(Context& ctx, const char* id, ImVec2 centre, float radius, float value,
@@ -716,7 +722,7 @@ struct PillStyle {
 struct PillResult {
     bool toggled = false;      // the LED half was clicked
     bool labelClicked = false; // the label half was clicked
-    bool rightClicked = false; // released anywhere over the pill, for the section's menu
+    bool rightClicked = false; // pressed and let go anywhere over the pill, for the section's menu
     bool hovered = false;
     ImVec2 labelAt {};         // where a menu opened by the label half belongs
     // The meter slot PillStyle asked for; empty, both corners at the pill's top left,
@@ -726,7 +732,8 @@ struct PillResult {
 };
 
 // The module header: an LED that engages the section, and a label that opens its menu.
-// An accent of 0 lights the LED in Theme::lampOn.
+// A click is pressed and let go on the same half. An accent of 0 lights the LED in
+// Theme::lampOn.
 PillResult modulePill(Context& ctx, const char* id, ImVec2 tl, ImVec2 br, const char* label,
                       bool engaged, ImU32 accent, const PillStyle& style = PillStyle());
 
@@ -741,6 +748,8 @@ struct ButtonStyle {
     bool border = true;
 };
 
+// A click, either button, is pressed and let go over the same control, so a press that
+// began on another control and was dragged here is not one.
 struct ButtonResult {
     bool clicked = false;
     bool rightClicked = false;
@@ -829,8 +838,9 @@ ButtonBankResult buttonBank(Context& ctx, const char* id, ImVec2 tl, ImVec2 br,
 // cannot cover it.
 void valueBubble(const Context& ctx, ImVec2 anchor, const char* str);
 
-// Draws the bubble the frame's live drag asked for, if any. Call once, after the last
-// widget of the frame.
+// Draws the bubble the frame's live drag asked for, if any, and ends a drag whose control
+// Dear ImGui no longer holds, such as one that stopped being drawn while it was held. Call
+// once per frame, after the last widget.
 void drawDragBubble(Context& ctx);
 
 struct TextFieldResult {
@@ -869,7 +879,7 @@ struct ValueEntryStyle {
 struct ValueEntryResult {
     float value = 0.0f;
     bool changed = false;   // committed to a value other than the one passed in
-    bool committed = false; // Enter, or focus left the field, with text that parsed
+    bool committed = false; // Enter, or focus left the field, with typed text that parsed
     bool cancelled = false; // Escape, or the field went undrawn for a frame
     bool editing = false;   // the field is open this frame
     bool hovered = false;
@@ -878,7 +888,9 @@ struct ValueEntryResult {
 /**
    A readout that turns into a text field when clicked. Enter commits what was typed,
    through the codec's parser; text that does not parse leaves the value as it was;
-   Escape cancels. The field opens holding the readout, all of it selected.
+   Escape cancels. The field opens holding the readout, all of it selected, and closes
+   without a commit when nothing was typed, so a readout rounded for display does not
+   round the value.
 
    `readout` is the text to show, which a caller that caches its value text passes so
    that nothing is formatted per frame; null formats `value` through the codec. Editing

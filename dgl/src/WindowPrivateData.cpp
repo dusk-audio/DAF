@@ -292,11 +292,18 @@ Window::PrivateData::~PrivateData()
     {
        #ifdef DGL_USE_FILE_BROWSER
         if (fileBrowserHandle != nullptr)
+        {
             fileBrowserClose(fileBrowserHandle);
+            fileBrowserHandle = nullptr;
+        }
        #endif
        #ifdef DGL_USE_WEB_VIEW
+        // An embedded view's hide dispatches a configure on macOS, which resizes the web view.
         if (webViewHandle != nullptr)
+        {
             webViewDestroy(webViewHandle);
+            webViewHandle = nullptr;
+        }
        #endif
         puglHide(view);
         appData->oneWindowClosed();
@@ -707,7 +714,10 @@ bool Window::PrivateData::removeIdleCallback(IdleCallback* const callback)
 bool Window::PrivateData::openFileBrowser(const FileBrowserOptions& options)
 {
     if (fileBrowserHandle != nullptr)
+    {
         fileBrowserClose(fileBrowserHandle);
+        fileBrowserHandle = nullptr;
+    }
 
     FileBrowserOptions options2 = options;
 
@@ -736,7 +746,10 @@ bool Window::PrivateData::openFileBrowser(const FileBrowserOptions& options)
 bool Window::PrivateData::createWebView(const char* const url, const DGL_NAMESPACE::WebViewOptions& options)
 {
     if (webViewHandle != nullptr)
+    {
         webViewDestroy(webViewHandle);
+        webViewHandle = nullptr;
+    }
 
    #ifdef DGL_RUNTIME_BACKEND
     // The Linux web view is an X11 window reparented into the view, which a Wayland view cannot host,

@@ -21,6 +21,7 @@
 #include <DearImGui/imgui_internal.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -203,14 +204,22 @@ float Range::fromNorm(const float norm) const noexcept
 
 // An interval of 0.1 is not 0.1 in binary, so 958 steps of it come to 95.8000014 rather
 // than the 95.8 the readout shows; dividing by ten lands on the float nearest 95.8,
-// which is what a user who typed it would compare against.
-static double snapOffset(const double offset, const double step) noexcept
+// which is what a user who typed it would compare against. Only an interval that is the
+// float of 1/n takes that path, so 0.10005 keeps a grid of its own.
+//
+// The index stops at the last step inside the span, so a value past it rests on a grid
+// point rather than on an end the grid does not reach. `slack` lets a span the interval
+// divides keep its end, which the floats of the ends and the interval can put a hair short
+// of a whole number of steps; it is no wider than that rounding, so an end that is off the
+// grid by more stays off it.
+static double snapOffset(const double offset, const double step, const double span, const double slack) noexcept
 {
-    const double perUnit = 1.0 / step;
-    const double whole = std::floor(perUnit + 0.5);
-    if (whole >= 1.0 && std::fabs(perUnit - whole) < 1.0e-3 * whole)
-        return std::floor(offset * whole + 0.5) / whole;
-    return std::floor(offset / step + 0.5) * step;
+    const double whole = std::floor(1.0 / step + 0.5);
+    const bool reciprocal = whole >= 1.0 && ! differs((float) (1.0 / whole), (float) step);
+    const double units = reciprocal ? offset * whole : offset / step;
+    const double last = std::floor(reciprocal ? (span + slack) * whole : (span + slack) / step);
+    const double index = std::min(last, std::max(0.0, std::floor(units + 0.5)));
+    return reciprocal ? index / whole : index * step;
 }
 
 float Range::snap(const float value) const noexcept
@@ -219,7 +228,13 @@ float Range::snap(const float value) const noexcept
     const float hi = std::max(start, end);
     float v = value;
     if (interval > 0.0f)
-        v = (float) ((double) lo + snapOffset((double) v - (double) lo, (double) interval));
+    {
+        // Each end is within half a float step of the value it stands for, and the interval
+        // within half of one of its own, which over the span comes to no more than this.
+        const double slack = 2.0 * FLT_EPSILON * (std::fabs((double) lo) + std::fabs((double) hi));
+        v = (float) ((double) lo + snapOffset((double) v - (double) lo, (double) interval, (double) hi - (double) lo,
+                                              slack));
+    }
     // max first, so a NaN, for which both comparisons are false, comes out as `lo`.
     return std::min(hi, std::max(lo, v));
 }
@@ -637,12 +652,57 @@ void drawKnobDome(const Context& ctx, const ImVec2 centre, const float radius,
 
 // --------------------------------------------------------------------------------------------------------------------
 
-bool hitArea(Context& ctx, const char* const id, const ImVec2 tl, const ImVec2 br)
+// hitArea(), and whether the item was clicked: pressed on it and let go over it, so a
+// press that began on another control and was dragged here is no click on this one.
+static bool hitItem(Context& ctx, const char* const id, const ImVec2 tl, const ImVec2 br, bool& clicked)
 {
     ++ctx.widgets;
     ImGui::SetCursorScreenPos(tl);
-    ImGui::InvisibleButton(id, ImVec2(std::max(1.0f, br.x - tl.x), std::max(1.0f, br.y - tl.y)));
+    const bool pressed = ImGui::InvisibleButton(id, ImVec2(std::max(1.0f, br.x - tl.x), std::max(1.0f, br.y - tl.y)));
+    // A pointer release only: keyboard navigation presses an item too, and Space must not
+    // toggle the switch that was clicked last.
+    clicked = pressed && ImGui::IsMouseReleased(ImGuiMouseButton_Left);
     return ImGui::IsItemHovered();
+}
+
+bool hitArea(Context& ctx, const char* const id, const ImVec2 tl, const ImVec2 br)
+{
+    bool clicked = false;
+    return hitItem(ctx, id, tl, br, clicked);
+}
+
+// A right button let go over the item just submitted, after the latest right press landed on
+// it. The right button does not activate an item, so the window's storage keeps the item a
+// right press landed on, with the time of that press: a control drawn in its place, or a
+// press that landed on nothing, does not take another control's press.
+static bool rightClickedOn(const bool hovered)
+{
+    static const ImGuiID kItemKey = ImHashStr("dusk.rightPress.item");
+    static const ImGuiID kTimeKey = ImHashStr("dusk.rightPress.time");
+    ImGuiStorage* const storage = ImGui::GetStateStorage();
+    const ImGuiID id = ImGui::GetItemID();
+    const float pressedAt = (float) ImGui::GetIO().MouseClickedTime[ImGuiMouseButton_Right];
+    if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+    {
+        storage->SetInt(kItemKey, (int) id);
+        storage->SetFloat(kTimeKey, pressedAt);
+    }
+    return hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right) && (ImGuiID) storage->GetInt(kItemKey, 0) == id
+        && !differs(storage->GetFloat(kTimeKey, -1.0f), pressedAt);
+}
+
+// Without a DragState there is no gesture to say a press was a reset, so the window's storage
+// keeps that under the item's id until the item lets go, and the rest of a reset press leaves
+// the value at its default.
+static bool resetHeldWithoutDrag(const bool resetNow)
+{
+    ImGuiStorage* const storage = ImGui::GetStateStorage();
+    const ImGuiID id = ImGui::GetItemID();
+    if (resetNow)
+        storage->SetBool(id, true);
+    else if (storage->GetBool(id, false) && (ImGui::IsItemActivated() || !ImGui::IsItemActive()))
+        storage->SetBool(id, false);
+    return storage->GetBool(id, false);
 }
 
 void valueBubble(const Context& ctx, const ImVec2 anchor, const char* const str)
@@ -672,6 +732,10 @@ void drawDragBubble(Context& ctx)
 {
     if (ctx.drag == nullptr)
         return;
+    // A control that stops being drawn while it is held never sees its release; Dear ImGui
+    // drops it as the active item a frame later, and the gesture ends with it.
+    if (ctx.drag->active != 0 && ImGui::GetActiveID() != ctx.drag->active)
+        ctx.drag->active = 0;
     if (ctx.drag->bubbleText[0] != 0)
         valueBubble(ctx, ctx.drag->bubbleAt, ctx.drag->bubbleText);
     ctx.drag->bubbleText[0] = 0;
@@ -692,8 +756,9 @@ static bool resetClickHeld(const ImGuiIO& io) noexcept
 
 // Starts the gesture of the item just submitted when it was pressed this frame, and
 // says whether the press was a reset. A reset owns the rest of its gesture, as in a
-// JUCE slider, so a double-click held and moved does not drag the value back.
-static bool beginGesture(DragState& drag, const float value, const Range& range)
+// JUCE slider, so a double-click held and moved does not drag the value back. Without
+// a DragState there is no gesture to start, but the press can still be a reset.
+static bool beginGesture(DragState* const drag, const float value, const Range& range)
 {
     // A pointer press only: keyboard navigation activates an item too, and a key held
     // down must not turn the pointer's movement into a drag.
@@ -701,29 +766,32 @@ static bool beginGesture(DragState& drag, const float value, const Range& range)
     if (!ImGui::IsItemActivated() || !io.MouseDown[ImGuiMouseButton_Left])
         return false;
 
-    drag.active = ImGui::GetItemID();
-    drag.startValue = value;
-    drag.travel = range.toNorm(value);
-    drag.moved = false;
-    drag.relative = false;
-    drag.resetOnly = resetClickHeld(io) || ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
-    return drag.resetOnly;
+    const bool reset = resetClickHeld(io) || ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+    if (drag != nullptr)
+    {
+        drag->active = ImGui::GetItemID();
+        drag->startValue = value;
+        drag->travel = range.toNorm(value);
+        drag->moved = false;
+        drag->relative = false;
+        drag->resetOnly = reset;
+    }
+    return reset;
 }
 
 // True while the item just submitted is being dragged by a gesture that is not a reset.
 // Clears the gesture once the item lets go.
-static bool continueGesture(DragState& drag)
+static bool continueGesture(DragState* const drag)
 {
-    const ImGuiID itemId = ImGui::GetItemID();
-    if (drag.active != itemId)
+    if (drag == nullptr || drag->active != ImGui::GetItemID())
         return false;
 
     if (!ImGui::IsItemActive() || !ImGui::GetIO().MouseDown[ImGuiMouseButton_Left])
     {
-        drag.active = 0;
+        drag->active = 0;
         return false;
     }
-    return !drag.resetOnly;
+    return !drag->resetOnly;
 }
 
 KnobResult knob(Context& ctx, const char* const id, const ImVec2 centre, const float radius,
@@ -732,14 +800,14 @@ KnobResult knob(Context& ctx, const char* const id, const ImVec2 centre, const f
 {
     const Theme& theme = *ctx.theme;
     const ImGuiIO& io = ImGui::GetIO();
-    DragState& drag = *ctx.drag;
+    DragState* const drag = ctx.drag;
     KnobResult result;
     result.value = value;
 
     const ImVec2 tl(centre.x - radius, centre.y - radius);
     const ImVec2 br(centre.x + radius, centre.y + radius);
     result.hovered = hitArea(ctx, id, tl, br);
-    result.rightClicked = result.hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right);
+    result.rightClicked = rightClickedOn(result.hovered);
 
     if (beginGesture(drag, value, range))
     {
@@ -752,25 +820,32 @@ KnobResult knob(Context& ctx, const char* const id, const ImVec2 centre, const f
         if (!ImGui::IsItemActivated() && differs(io.MouseDelta.y, 0.0f))
         {
             const float fine = fineDragHeld(io) ? 0.25f : 1.0f;
-            drag.travel -= io.MouseDelta.y / ctx.s(style.dragTravel) * fine;
-            drag.moved = true;
+            drag->travel -= io.MouseDelta.y / ctx.s(style.dragTravel) * fine;
+            drag->moved = true;
         }
         // Until the pointer moves, a press leaves the value alone: snapping it, or the
         // round trip through the travel law, would change it with nothing turned.
-        if (drag.moved)
-            result.value = range.snap(range.fromNorm(drag.travel));
+        if (drag->moved)
+            result.value = range.snap(range.fromNorm(drag->travel));
         result.dragging = true;
     }
 
     if (result.hovered && !result.reset && differs(io.MouseWheel, 0.0f))
     {
-        // At least one interval per notch, as a JUCE slider moves, or a notch smaller than
-        // a step would snap back to where it started and a stepped knob would not turn.
+        // At least one interval per whole notch, as a JUCE slider moves, or a notch smaller
+        // than a step would snap back to where it started and a stepped knob would not turn.
         const float target = range.fromNorm(range.toNorm(result.value) + io.MouseWheel * style.wheelStep);
         const float delta = target - result.value;
         if (differs(delta, 0.0f))
-            result.value = range.snap(result.value + std::max(range.interval, std::fabs(delta))
+        {
+            const float notches = std::max(1.0f, std::floor(std::fabs(io.MouseWheel)));
+            result.value = range.snap(result.value + std::max(range.interval * notches, std::fabs(delta))
                                                          * (delta < 0.0f ? -1.0f : 1.0f));
+            // A notch while the knob is held moves the drag with it, or the next frame of
+            // the drag would put the value back.
+            if (result.dragging)
+                drag->travel = range.toNorm(result.value);
+        }
     }
 
     result.changed = differs(result.value, value);
@@ -792,7 +867,7 @@ KnobResult knob(Context& ctx, const char* const id, const ImVec2 centre, const f
              ImVec2(centre.x - ctx.s(28.0f), centre.y + radius + ctx.s(1.0f)), ctx.s(56.0f),
              theme.textValue, style.value);
 
-        if (result.dragging && style.bubble)
+        if (result.dragging && style.bubble && ctx.drag != nullptr)
         {
             std::snprintf(ctx.drag->bubbleText, sizeof(ctx.drag->bubbleText), "%s", style.value);
             ctx.drag->bubbleAt = ImVec2(br.x, centre.y);
@@ -809,9 +884,8 @@ ButtonResult textButton(Context& ctx, const char* const id, const ImVec2 tl, con
 {
     const Theme& theme = *ctx.theme;
     ButtonResult result;
-    result.hovered = hitArea(ctx, id, tl, br);
-    result.clicked = result.hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left);
-    result.rightClicked = result.hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right);
+    result.hovered = hitItem(ctx, id, tl, br, result.clicked);
+    result.rightClicked = rightClickedOn(result.hovered);
 
     const ImU32 offFill = style.offFill != 0 ? style.offFill : theme.buttonOff;
     const ImU32 onFill = style.onFill != 0 ? style.onFill : theme.textBright;
@@ -840,13 +914,14 @@ ButtonResult togglePlate(Context& ctx, const char* const id, const ImVec2 tl, co
     const Theme& theme = *ctx.theme;
     ImDrawList* const dl = ctx.dl;
     ButtonResult result;
-    result.hovered = hitArea(ctx, id, tl, br);
-    result.clicked = result.hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left);
-    result.rightClicked = result.hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right);
 
+    // Too small to draw is too small to click: nothing invisible toggles a setting.
     const float px = ctx.s(1.0f);
     if (br.x - tl.x < px * 6.0f || br.y - tl.y < px * 6.0f)
         return result;
+
+    result.hovered = hitItem(ctx, id, tl, br, result.clicked);
+    result.rightClicked = rightClickedOn(result.hovered);
 
     const ImU32 cap = on ? (style.lit != 0 ? style.lit : theme.lampOn)
                          : (style.face != 0 ? style.face : theme.plateFace);
@@ -971,7 +1046,8 @@ ButtonBankResult buttonBank(Context& ctx, const char* const id, const ImVec2 tl,
         // The id stack rather than a composed string, so a long caller id cannot truncate
         // two buttons down to the same ImGui id.
         ImGui::PushID(index);
-        const bool hovered = hitArea(ctx, id != nullptr ? id : "##bank", buttonTl, buttonBr);
+        bool clicked = false;
+        const bool hovered = hitItem(ctx, id != nullptr ? id : "##bank", buttonTl, buttonBr, clicked);
         const bool held = hovered && ImGui::IsItemActive();
         ImGui::PopID();
 
@@ -979,7 +1055,7 @@ ButtonBankResult buttonBank(Context& ctx, const char* const id, const ImVec2 tl,
 
         if (hovered)
             result.hovered = index;
-        if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left))
+        if (clicked)
         {
             result.clicked = index;
             result.changed = !active;
@@ -1073,18 +1149,22 @@ PillResult modulePill(Context& ctx, const char* const id, const ImVec2 tl, const
     const bool below = style.meter == PillMeter::below;
 
     PillResult result;
-    result.hovered = hitArea(ctx, id, tl, br);
+    bool clicked = false;
+    result.hovered = hitItem(ctx, id, tl, br, clicked);
     result.labelAt = ImVec2(dividerX, br.y);
     result.meterTl = result.meterBr = tl;
 
-    if (result.hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left))
+    // A half's click is pressed and let go on that half.
+    const ImGuiIO& io = ImGui::GetIO();
+    const bool onLed = io.MousePos.x < dividerX;
+    if (clicked && onLed == (io.MouseClickedPos[ImGuiMouseButton_Left].x < dividerX))
     {
-        if (ImGui::GetIO().MousePos.x < dividerX)
+        if (onLed)
             result.toggled = true;
         else
             result.labelClicked = true;
     }
-    result.rightClicked = result.hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right);
+    result.rightClicked = rightClickedOn(result.hovered);
 
     if (style.framed)
     {
@@ -1141,11 +1221,31 @@ PillResult modulePill(Context& ctx, const char* const id, const ImVec2 tl, const
                         : (style.framed ? theme.textBypassed : theme.pillTextBare);
     const ImU32 onText = style.onText != 0 ? style.onText : theme.textBright;
 
-    // A narrow stacked pill sets its label smaller, as the JUCE pill does under 40 px.
-    const float size = ctx.s(below && width < ctx.s(40.0f) ? 8.0f : 10.5f);
-    text(ctx, style.font != nullptr ? style.font : ctx.fonts->pill, size,
-         ImVec2(dividerX, tl.y + (rowHeight - size) * 0.5f - ctx.s(1.0f)),
-         labelRight - dividerX, engaged ? onText : offText, label);
+    // A narrow stacked pill sets its label smaller, as the JUCE pill does under 40 px. A
+    // label wider than its room is set smaller to fit and clipped at the meter slot, and one
+    // with no room is left out.
+    ImFont* const font = style.font != nullptr ? style.font : ctx.fonts->pill;
+    float size = ctx.s(below && width < ctx.s(40.0f) ? 8.0f : 10.5f);
+    const float room = labelRight - dividerX;
+    if (font != nullptr && label != nullptr && *label != 0 && room >= ctx.s(4.0f))
+    {
+        const ImU32 ink = engaged ? onText : offText;
+        const float natural = font->CalcTextSizeA(size, FLT_MAX, 0.0f, label).x;
+        if (natural <= room)
+        {
+            text(ctx, font, size, ImVec2(dividerX, tl.y + (rowHeight - size) * 0.5f - ctx.s(1.0f)), room, ink,
+                 label);
+        }
+        else
+        {
+            size *= std::max(0.7f, room / natural);
+            const float fitted = font->CalcTextSizeA(size, FLT_MAX, 0.0f, label).x;
+            const ImVec2 at(std::round(fitted <= room ? dividerX + (room - fitted) * 0.5f : dividerX),
+                            std::round(tl.y + (rowHeight - size) * 0.5f - ctx.s(1.0f)));
+            const ImVec4 clip(dividerX, tl.y, labelRight, br.y);
+            ctx.dl->AddText(font, size, at, ink, label, nullptr, 0.0f, &clip);
+        }
+    }
 
     return result;
 }
@@ -2009,9 +2109,13 @@ static void consoleNeedleMeter(const Context& ctx, const ImVec2 tl, const ImVec2
     const float byWidth = ((safeBr.x - safeTl.x) * 0.5f - margin) / std::max(0.001f, std::sin(halfSweep));
     const float byHeight = std::max(ctx.s(1.0f), safeBr.y - safeTl.y - ctx.s(14.0f));
 
+    // A dial smaller than this has no room for its ticks inside the face; the face is drawn
+    // bare rather than the dial forced out over whatever is beside the meter.
+    const bool dialFits = !(std::min(byWidth, byHeight) < ctx.s(10.0f));
+
     Dial dial;
     dial.pivot = ImVec2((safeTl.x + safeBr.x) * 0.5f, safeBr.y - ctx.s(4.0f));
-    dial.radius = std::max(ctx.s(10.0f), std::min(byWidth, byHeight));
+    dial.radius = std::max(ctx.s(1.0f), std::min(byWidth, byHeight));
     dial.stretch = 1.0f;
     dial.start = style.startAngle * kDegToRad;
     dial.end = style.endAngle * kDegToRad;
@@ -2039,6 +2143,9 @@ static void consoleNeedleMeter(const Context& ctx, const ImVec2 tl, const ImVec2
     const ImU32 shadow = withAlpha(IM_COL32(0x12, 0x0d, 0x09, 0xff), 0.45f);
     dl->AddRectFilledMultiColor(faceTl, ImVec2(faceBr.x, std::min(faceBr.y, faceTl.y + radius * 0.18f)),
                                 shadow, shadow, IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0));
+
+    if (!dialFits)
+        return;
 
     // Ticks rise from a baseline arc and the numbers stand over them.
     const float baseline = radius * 0.78f;
@@ -2324,11 +2431,13 @@ FaderResult fader(Context& ctx, const char* const id, const ImVec2 tl, const ImV
     const float centreX = (tl.x + br.x) * 0.5f;
 
     const ImGuiIO& io = ImGui::GetIO();
-    DragState& drag = *ctx.drag;
+    DragState* const drag = ctx.drag;
     result.hovered = hitArea(ctx, id, tl, br);
-    result.rightClicked = result.hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right);
+    result.rightClicked = rightClickedOn(result.hovered);
 
-    if (beginGesture(drag, value, range))
+    const bool reset = beginGesture(drag, value, range);
+    const bool resetHeld = drag == nullptr && resetHeldWithoutDrag(reset);
+    if (reset)
     {
         result.value = defaultValue;
         result.reset = true;
@@ -2336,29 +2445,35 @@ FaderResult fader(Context& ctx, const char* const id, const ImVec2 tl, const ImV
     else if (continueGesture(drag))
     {
         const bool fine = fineDragHeld(io);
-        if (fine && !drag.relative)
+        if (fine && !drag->relative)
         {
             // From wherever the cap is now, so going fine part way does not jump it.
-            drag.relative = true;
-            drag.travel = clamp01(drag.travel);
+            drag->relative = true;
+            drag->travel = clamp01(drag->travel);
         }
 
-        if (drag.relative)
+        if (drag->relative)
         {
             if (!ImGui::IsItemActivated() && differs(io.MouseDelta.y, 0.0f))
             {
-                drag.travel -= io.MouseDelta.y / trackHeight * (fine ? 0.25f : 1.0f);
-                drag.moved = true;
+                drag->travel -= io.MouseDelta.y / trackHeight * (fine ? 0.25f : 1.0f);
+                drag->moved = true;
             }
         }
         else
         {
-            drag.travel = clamp01((trackBottom - io.MousePos.y) / trackHeight);
-            drag.moved = true;
+            drag->travel = clamp01((trackBottom - io.MousePos.y) / trackHeight);
+            drag->moved = true;
         }
 
-        if (drag.moved)
-            result.value = range.snap(range.fromNorm(drag.travel));
+        if (drag->moved)
+            result.value = range.snap(range.fromNorm(drag->travel));
+        result.dragging = true;
+    }
+    else if (drag == nullptr && !resetHeld && ImGui::IsItemActive() && io.MouseDown[ImGuiMouseButton_Left])
+    {
+        // No DragState to hold a gesture in: the cap follows the pointer while it is held.
+        result.value = range.snap(range.fromNorm(clamp01((trackBottom - io.MousePos.y) / trackHeight)));
         result.dragging = true;
     }
     result.changed = differs(result.value, value);
@@ -2441,7 +2556,7 @@ FaderResult fader(Context& ctx, const char* const id, const ImVec2 tl, const ImV
                         IM_COL32(255, 255, 255, 0x35), ctx.s(0.9f));
     }
 
-    if (result.dragging && style.bubble)
+    if (result.dragging && style.bubble && ctx.drag != nullptr)
     {
         if (style.valueText != nullptr)
             std::snprintf(ctx.drag->bubbleText, sizeof(ctx.drag->bubbleText), "%s",
@@ -2502,6 +2617,7 @@ static void closeEntry(EntryState& entry) noexcept
 {
     entry.editing = 0;
     entry.focus = false;
+    entry.edited = false;
     entry.text[0] = 0;
 }
 
@@ -2533,14 +2649,17 @@ ValueEntryResult valueEntry(Context& ctx, const char* const id, const ImVec2 tl,
             const TextFieldResult field = textField(ctx, "##edit", tl, br, entry->text,
                                                     sizeof(entry->text), entry->focus);
             result.hovered = ImGui::IsItemHovered();
+            entry->edited = entry->edited || ImGui::IsItemEdited();
             entry->focus = false;
             entry->lastFrame = frame;
             result.editing = true;
 
             if (field.committed)
             {
+                // Untouched, the field still holds the readout, which may be rounded for
+                // display: parsing it would move the value with nothing typed.
                 float parsed = value;
-                if (codec.parse(entry->text, parsed, codec.user))
+                if (entry->edited && codec.parse(entry->text, parsed, codec.user))
                 {
                     result.value = parsed;
                     result.committed = true;
@@ -2581,6 +2700,7 @@ ValueEntryResult valueEntry(Context& ctx, const char* const id, const ImVec2 tl,
     {
         entry->editing = fieldId;
         entry->focus = true;
+        entry->edited = false;
         entry->lastFrame = frame;
         std::snprintf(entry->text, sizeof(entry->text), "%s", shown);
         result.editing = true;

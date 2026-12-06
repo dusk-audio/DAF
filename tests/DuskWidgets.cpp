@@ -101,7 +101,7 @@ public:
         ctx.theme = &theme;
         ctx.fonts = &fonts;
         ctx.knobAtlas = &knobs;
-        ctx.drag = &drag;
+        ctx.drag = withDrag ? &drag : nullptr;
         ctx.entry = withEntry ? &entry : nullptr;
         ctx.scale = 1.0f;
 
@@ -140,6 +140,23 @@ public:
         return count;
     }
 
+    // Text vertices, as glyphVertices() counts them, between two x positions.
+    bool glyphsBetween(const float left, const float right) const
+    {
+        const ImVec2 white = ImGui::GetFontTexUvWhitePixel();
+        for (size_t i = 0; i < vertices.size(); ++i)
+        {
+            if (vertices[i].uv.x == white.x && vertices[i].uv.y == white.y)
+                continue;
+            if (!(vertices[i].pos.x >= left - 0.5f && vertices[i].pos.x <= right + 0.5f))
+            {
+                d_stderr2("glyph vertex outside its room: %f", (double) vertices[i].pos.x);
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool allInside(const ImVec2 tl, const ImVec2 br, const float slack) const
     {
         for (size_t i = 0; i < vertices.size(); ++i)
@@ -160,6 +177,7 @@ public:
     dw::KnobAtlas knobs;
     dw::DragState drag;
     dw::EntryState entry;
+    bool withDrag = true;
     bool withEntry = true;
     bool textFieldOpen = false;
     bool shortcuts = true;
@@ -282,6 +300,26 @@ static int testRangeInterval()
     const dw::Range thirds = dw::Range(0.0f, 1.0f).withInterval(0.3f);
     DAF_ASSERT_EQUAL(approx(thirds.snap(0.5f), 0.6f, 1.0e-6f) && approx(thirds.snap(0.95f), 0.9f, 1.0e-6f), true,
                      "an interval that is not a fraction of one snaps by multiples");
+    DAF_ASSERT_EQUAL(approx(thirds.snap(1.2f), 0.9f, 1.0e-6f) && approx(thirds.snap(1.0f), 0.9f, 1.0e-6f), true,
+                     "past the last step inside the range, a value rests on that step, not on the end");
+    for (int i = -20; i <= 140; ++i)
+    {
+        const float once = thirds.snap((float) i * 0.01f);
+        DAF_ASSERT_EQUAL(approx(thirds.snap(once), once, 0.0f), true, "a snapped value snaps to itself");
+    }
+    const dw::Range dividing = dw::Range(0.0f, 0.9f).withInterval(0.3f);
+    DAF_ASSERT_EQUAL(dividing.snap(1.0f) == 0.9f && dividing.snap(0.9f) == 0.9f, true,
+                     "an interval that divides the span keeps the end exactly");
+    const dw::Range farFromZero = dw::Range(1000.0f, 1000.3f).withInterval(0.1f);
+    DAF_ASSERT_EQUAL(farFromZero.snap(1000.3f) == 1000.3f && farFromZero.snap(1001.0f) == 1000.3f, true,
+                     "so does an end far from zero, whose float is further from the grid");
+    const dw::Range shortOfOne = dw::Range(0.0f, 0.99995f).withInterval(1.0f);
+    DAF_ASSERT_EQUAL(shortOfOne.snap(1.0f) == 0.0f && shortOfOne.snap(0.7f) == 0.0f, true,
+                     "an end short of a step by more than rounding is not on the grid");
+
+    const dw::Range nearTenth = dw::Range(0.0f, 20.0f).withInterval(0.10005f);
+    DAF_ASSERT_EQUAL(approx(nearTenth.snap(10.005f), 10.005f, 1.0e-4f), true,
+                     "an interval near a tenth keeps its own grid");
 
     const dw::Range none = dw::Range(0.0f, 1.0f).withInterval(-1.0f);
     DAF_ASSERT_EQUAL(none.interval == 0.0f && approx(none.snap(0.123f), 0.123f, 0.0f), true,
@@ -519,6 +557,292 @@ static int testKnobRightClickAndWheel()
         knob.step();
         DAF_ASSERT_EQUAL(approx(knob.value, 0.52f), true, "a continuous knob moves by its wheel step");
     }
+    {
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 5.0f).withInterval(1.0f), 1.0f, 0.0f);
+        knob.moveTo(100.0f, 100.0f);
+        gui.wheel(2.0f);
+        knob.step();
+        DAF_ASSERT_EQUAL(approx(knob.value, 3.0f, 0.0f), true, "two notches at once move two steps");
+    }
+    {
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.5f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        knob.press();
+        knob.moveTo(100.0f, 86.0f);
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.6f), true, "dragged to 0.6");
+        gui.wheel(1.0f);
+        knob.step();
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.62f), true, "a notch while held turns it");
+        knob.step();
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.62f), true, "and the drag does not take it back");
+        knob.moveTo(100.0f, 72.0f);
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.72f), true, "the drag goes on from where the wheel left it");
+        knob.release();
+    }
+    return 0;
+}
+
+// The two ways a press can leave a control: dragged onto another control drawn later in the
+// frame, or released over it after a right-press elsewhere. Neither is a click on the second.
+static int testClicksNeedTheirPress()
+{
+    Harness gui;
+    float faderValue = 0.0f;
+    float knobValue = 0.5f;
+    dw::ButtonResult button, plate;
+    dw::PillResult pill;
+    dw::ButtonBankResult bank;
+    dw::KnobResult knob;
+    bool anyClick = false;
+    bool anyRight = false;
+    static const char* const labels[] = { "A", "B", "C" };
+
+    const auto draw = [&](dw::Context& ctx) {
+        knob = dw::knob(ctx, "##knob", ImVec2(300.0f, 100.0f), 20.0f, knobValue, dw::Range(0.0f, 1.0f), 0.5f);
+        const dw::FaderResult f = dw::fader(ctx, "##fader", ImVec2(50.0f, 50.0f), ImVec2(90.0f, 350.0f), faderValue,
+                                            dw::Range(-90.0f, 6.0f), 0.0f);
+        if (f.changed)
+            faderValue = f.value;
+        button = dw::textButton(ctx, "##arm", ImVec2(100.0f, 100.0f), ImVec2(160.0f, 120.0f), "ARM", false);
+        plate = dw::togglePlate(ctx, "##hp", ImVec2(100.0f, 130.0f), ImVec2(160.0f, 150.0f), "HP", false);
+        pill = dw::modulePill(ctx, "##pill", ImVec2(100.0f, 160.0f), ImVec2(220.0f, 180.0f), "COMP", false, 0);
+        dw::ButtonBankStyle style;
+        style.orientation = dw::BankOrientation::horizontal;
+        style.labelSide = dw::BankLabelSide::inside;
+        bank = dw::buttonBank(ctx, "##bank", ImVec2(100.0f, 200.0f), ImVec2(220.0f, 220.0f), labels, 3, 0, style);
+        anyClick = anyClick || button.clicked || plate.clicked || pill.toggled || pill.labelClicked
+                || bank.clicked >= 0;
+        anyRight = anyRight || button.rightClicked || plate.rightClicked || pill.rightClicked;
+    };
+
+    const ImVec2 targets[] = { ImVec2(130.0f, 110.0f), ImVec2(130.0f, 140.0f), ImVec2(110.0f, 170.0f),
+                               ImVec2(180.0f, 170.0f), ImVec2(160.0f, 210.0f) };
+    for (const ImVec2 target : targets)
+    {
+        anyClick = false;
+        gui.move(70.0f, 200.0f);
+        gui.frames(2, draw);
+        gui.button(ImGuiMouseButton_Left, true);
+        gui.frame(draw);
+        gui.move(target.x, target.y);
+        gui.frames(2, draw);
+        gui.button(ImGuiMouseButton_Left, false);
+        gui.frames(2, draw);
+        DAF_ASSERT_EQUAL(anyClick, false, "a fader press released over a control does not click it");
+    }
+    for (const ImVec2 target : targets)
+    {
+        anyRight = false;
+        gui.move(300.0f, 100.0f);
+        gui.frames(2, draw);
+        gui.button(ImGuiMouseButton_Right, true);
+        gui.frame(draw);
+        gui.move(target.x, target.y);
+        gui.frames(2, draw);
+        gui.button(ImGuiMouseButton_Right, false);
+        gui.frames(2, draw);
+        DAF_ASSERT_EQUAL(anyRight, false, "a right-press on a knob released over a control is not its right-click");
+    }
+    {
+        bool knobRight = false;
+        gui.move(130.0f, 140.0f);
+        gui.frames(2, draw);
+        gui.button(ImGuiMouseButton_Right, true);
+        gui.frame(draw);
+        gui.move(300.0f, 100.0f);
+        gui.frame(draw);
+        knobRight = knob.rightClicked;
+        gui.button(ImGuiMouseButton_Right, false);
+        gui.frame(draw);
+        knobRight = knobRight || knob.rightClicked;
+        DAF_ASSERT_EQUAL(knobRight, false, "nor the other way round");
+    }
+    {
+        anyClick = false;
+        gui.move(110.0f, 170.0f);
+        gui.frames(2, draw);
+        gui.button(ImGuiMouseButton_Left, true);
+        gui.frame(draw);
+        gui.move(180.0f, 170.0f);
+        gui.frame(draw);
+        gui.button(ImGuiMouseButton_Left, false);
+        gui.frame(draw);
+        DAF_ASSERT_EQUAL(anyClick, false, "a press on the pill's LED released on its label clicks neither");
+    }
+
+    // Each still takes a click of its own.
+    struct Target { ImVec2 at; int which; };
+    const Target own[] = { { targets[0], 0 }, { targets[1], 1 }, { targets[2], 2 }, { targets[3], 3 },
+                           { targets[4], 4 } };
+    for (const Target& t : own)
+    {
+        bool hit = false;
+        gui.move(t.at.x, t.at.y);
+        gui.frames(2, draw);
+        gui.button(ImGuiMouseButton_Left, true);
+        gui.frame(draw);
+        gui.button(ImGuiMouseButton_Left, false);
+        gui.frame(draw);
+        switch (t.which)
+        {
+        case 0: hit = button.clicked; break;
+        case 1: hit = plate.clicked; break;
+        case 2: hit = pill.toggled; break;
+        case 3: hit = pill.labelClicked; break;
+        default: hit = bank.clicked == 1; break;
+        }
+        DAF_ASSERT_EQUAL(hit, true, "a click on a control is still its click");
+        gui.frames(20, draw); // past the double-click time, so the next press is a click of its own
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        bool hit = false;
+        gui.move(targets[i].x, targets[i].y);
+        gui.frames(2, draw);
+        gui.button(ImGuiMouseButton_Right, true);
+        gui.frame(draw);
+        gui.button(ImGuiMouseButton_Right, false);
+        gui.frame(draw);
+        hit = i == 0 ? button.rightClicked : (i == 1 ? plate.rightClicked : pill.rightClicked);
+        DAF_ASSERT_EQUAL(hit, true, "and a right-click of its own");
+    }
+    {
+        int clicks = 0;
+        gui.move(targets[0].x, targets[0].y);
+        gui.frames(20, draw);
+        for (int i = 0; i < 2; ++i)
+        {
+            gui.button(ImGuiMouseButton_Left, true);
+            gui.frame(draw);
+            gui.button(ImGuiMouseButton_Left, false);
+            gui.frame(draw);
+            clicks += button.clicked ? 1 : 0;
+        }
+        DAF_ASSERT_EQUAL(clicks, 2, "two quick clicks on a button are two clicks");
+    }
+    return 0;
+}
+
+// A right-click belongs to the control the right press landed on: not to one drawn in its
+// place while the button was down, and not to one a press beside it was dragged onto.
+static int testRightClickNeedsItsPress()
+{
+    Harness gui;
+    bool swapped = false;
+    dw::ButtonResult first, second;
+    const auto draw = [&](dw::Context& ctx) {
+        first = second = dw::ButtonResult();
+        if (swapped)
+            second = dw::textButton(ctx, "##second", ImVec2(100.0f, 100.0f), ImVec2(160.0f, 120.0f), "B", false);
+        else
+            first = dw::textButton(ctx, "##first", ImVec2(100.0f, 100.0f), ImVec2(160.0f, 120.0f), "A", false);
+    };
+
+    gui.move(130.0f, 110.0f);
+    gui.frames(2, draw);
+    gui.button(ImGuiMouseButton_Right, true);
+    gui.frame(draw);
+    swapped = true;
+    gui.frames(2, draw);
+    gui.button(ImGuiMouseButton_Right, false);
+    gui.frame(draw);
+    DAF_ASSERT_EQUAL(second.rightClicked, false, "a control drawn in the pressed one's place takes no right-click");
+
+    gui.frames(20, draw);
+    gui.button(ImGuiMouseButton_Right, true);
+    gui.frame(draw);
+    gui.button(ImGuiMouseButton_Right, false);
+    gui.frame(draw);
+    DAF_ASSERT_EQUAL(second.rightClicked, true, "it takes a right-click of its own");
+
+    gui.move(300.0f, 300.0f);
+    gui.frames(20, draw);
+    gui.button(ImGuiMouseButton_Right, true);
+    gui.frame(draw);
+    gui.move(130.0f, 110.0f);
+    gui.frames(2, draw);
+    gui.button(ImGuiMouseButton_Right, false);
+    gui.frame(draw);
+    DAF_ASSERT_EQUAL(second.rightClicked, false, "a right press beside it, let go over it, is not its right-click");
+    return 0;
+}
+
+// A drag whose control stops being drawn while it is held, under a page that turned, ends
+// when the button goes up, so a view that redraws while a drag is live goes idle again.
+static int testDragEndsUndrawn()
+{
+    Harness gui;
+    bool drawFader = true;
+    float value = 0.0f;
+    const auto draw = [&](dw::Context& ctx) {
+        if (drawFader)
+        {
+            const dw::FaderResult r = dw::fader(ctx, "##fader", ImVec2(50.0f, 50.0f), ImVec2(90.0f, 350.0f), value,
+                                                dw::Range(-90.0f, 6.0f), 0.0f);
+            if (r.changed)
+                value = r.value;
+        }
+        dw::drawDragBubble(ctx);
+    };
+    gui.move(70.0f, 200.0f);
+    gui.frames(2, draw);
+    gui.button(ImGuiMouseButton_Left, true);
+    gui.frame(draw);
+    DAF_ASSERT_EQUAL(gui.drag.active != 0, true, "a press starts a drag");
+    drawFader = false;
+    gui.frames(2, draw);
+    gui.button(ImGuiMouseButton_Left, false);
+    gui.frames(2, draw);
+    DAF_ASSERT_EQUAL(gui.drag.active, (ImGuiID) 0, "the drag ends with its control gone and the button up");
+
+    drawFader = true;
+    gui.frames(20, draw); // past the double-click time, so the next press is a drag and not a reset
+    gui.button(ImGuiMouseButton_Left, true);
+    gui.frame(draw);
+    gui.frames(3, draw);
+    DAF_ASSERT_EQUAL(gui.drag.active != 0 && !gui.drag.resetOnly, true, "a drag still held stays live");
+    gui.button(ImGuiMouseButton_Left, false);
+    gui.frame(draw);
+    return 0;
+}
+
+// Dear ImGui's macOS behaviour turns a Ctrl+click into a right-click before the kit sees it,
+// so a one-button trackpad reaches the menu, and Cmd, which it reports as Ctrl, drags fine.
+static int testMacCtrlClick()
+{
+    {
+        Harness gui;
+        ImGui::GetIO().ConfigMacOSXBehaviors = true;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.5f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        knob.step();
+        // The physical Ctrl key, which the framework reports as Ctrl.
+        gui.key(ImGuiMod_Ctrl, true);
+        knob.press();
+        DAF_ASSERT_EQUAL(knob.last.dragging, false, "a Ctrl+press does not start a drag");
+        knob.moveTo(100.0f, 86.0f);
+        knob.release();
+        DAF_ASSERT_EQUAL(knob.everRight, true, "it is the knob's right-click");
+        DAF_ASSERT_EQUAL(knob.everChanged, false, "and turns nothing");
+        gui.key(ImGuiMod_Ctrl, false);
+        knob.step();
+    }
+    {
+        Harness gui;
+        ImGui::GetIO().ConfigMacOSXBehaviors = true;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.5f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        knob.step();
+        gui.key(ImGuiMod_Super, true);
+        knob.press();
+        knob.moveTo(100.0f, 86.0f);
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.525f), true, "Cmd drags fine");
+        knob.release();
+        gui.key(ImGuiMod_Super, false);
+        knob.step();
+    }
     return 0;
 }
 
@@ -636,10 +960,98 @@ static int testFader()
     {
         Harness gui;
         FaderRig fader(gui, dw::Range(-100.0f, 12.0f).withInterval(0.1f), 0.0f, 0.0f);
-        fader.moveTo(123.4f);
+        fader.moveTo(199.0f);
+        fader.step();
         fader.press();
-        DAF_ASSERT_EQUAL(fader.value == fader.range.snap(fader.value), true, "a fader with an interval snaps");
+        // 133 of 264 px up a 112 dB track is -43.5758 dB.
+        DAF_ASSERT_EQUAL(fader.last.changed, true, "a press on a stepped fader moves it");
+        DAF_ASSERT_EQUAL(approx(fader.value, -43.6f, 1.0e-4f), true, "to the step nearest the pointer");
+        DAF_ASSERT_EQUAL(fader.value == fader.range.snap(fader.value), true, "exactly on the grid");
         fader.release();
+    }
+    return 0;
+}
+
+// A view with no DragState: a fader still follows the pointer and a knob still takes the
+// wheel, as they did before the gestures needed one.
+static int testWithoutDragState()
+{
+    {
+        Harness gui;
+        gui.withDrag = false;
+        float value = 0.2f;
+        dw::FaderResult last;
+        dw::FaderStyle style;
+        style.bubble = false;
+        const auto draw = [&](dw::Context& ctx) {
+            last = dw::fader(ctx, "##fader", ImVec2(50.0f, 50.0f), ImVec2(90.0f, 350.0f), value, dw::Range(0.0f, 1.0f),
+                             0.75f, style);
+            if (last.changed)
+                value = last.value;
+            dw::drawDragBubble(ctx);
+        };
+        gui.move(70.0f, 200.0f);
+        gui.frames(2, draw);
+        gui.button(ImGuiMouseButton_Left, true);
+        gui.frame(draw);
+        DAF_ASSERT_EQUAL(approx(value, 0.5f) && last.dragging, true, "a press puts the cap under the pointer");
+        gui.move(70.0f, 134.0f);
+        gui.frame(draw);
+        DAF_ASSERT_EQUAL(approx(value, 0.75f), true, "and it follows the pointer");
+        gui.button(ImGuiMouseButton_Left, false);
+        gui.frame(draw);
+        DAF_ASSERT_EQUAL(last.dragging, false, "until the release");
+
+        gui.move(70.0f, 200.0f);
+        gui.frames(20, draw);
+        gui.button(ImGuiMouseButton_Left, true);
+        gui.frame(draw);
+        gui.button(ImGuiMouseButton_Left, false);
+        gui.frame(draw);
+        gui.button(ImGuiMouseButton_Left, true);
+        gui.frame(draw);
+        DAF_ASSERT_EQUAL(last.reset && approx(value, 0.75f, 0.0f), true, "a double-click resets");
+        gui.move(70.0f, 300.0f);
+        gui.frames(2, draw);
+        DAF_ASSERT_EQUAL(approx(value, 0.75f, 0.0f) && !last.dragging, true,
+                         "and the rest of that press leaves the default");
+        gui.button(ImGuiMouseButton_Left, false);
+        gui.frame(draw);
+
+        value = 0.2f;
+        gui.frames(20, draw);
+        gui.key(ImGuiMod_Alt, true);
+        gui.button(ImGuiMouseButton_Left, true);
+        gui.frame(draw);
+        DAF_ASSERT_EQUAL(last.reset && approx(value, 0.75f, 0.0f), true, "an Alt-click resets");
+        gui.key(ImGuiMod_Alt, false);
+        gui.move(70.0f, 120.0f);
+        gui.frames(2, draw);
+        DAF_ASSERT_EQUAL(approx(value, 0.75f, 0.0f) && !last.dragging, true,
+                         "and owns its press after Alt goes up");
+        gui.button(ImGuiMouseButton_Left, false);
+        gui.frame(draw);
+
+        gui.frames(20, draw);
+        gui.move(70.0f, 200.0f);
+        gui.frame(draw);
+        gui.button(ImGuiMouseButton_Left, true);
+        gui.frame(draw);
+        DAF_ASSERT_EQUAL(approx(value, 0.5f) && last.dragging, true, "a plain press after a reset follows again");
+        gui.button(ImGuiMouseButton_Left, false);
+        gui.frame(draw);
+    }
+    {
+        Harness gui;
+        gui.withDrag = false;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.5f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        knob.press();
+        knob.moveTo(100.0f, 86.0f);
+        knob.release();
+        gui.wheel(1.0f);
+        knob.step();
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.52f), true, "a knob takes the wheel");
     }
     return 0;
 }
@@ -830,6 +1242,53 @@ static int testValueEntry()
         DAF_ASSERT_EQUAL(std::strcmp(gui.entry.text, "-12.2") == 0 || std::strcmp(gui.entry.text, "-12.3") == 0,
                          true, "without a readout the codec formats it");
     }
+    {
+        Harness gui;
+        EntryRig entry(gui, -12.25f);
+        entry.readout = "-12.2";
+        bool committed = false;
+        entry.click();
+        entry.step();
+        entry.step();
+        gui.move(300.0f, 300.0f);
+        entry.step();
+        gui.button(ImGuiMouseButton_Left, true);
+        entry.step();
+        committed = entry.last.committed;
+        gui.button(ImGuiMouseButton_Left, false);
+        entry.step();
+        DAF_ASSERT_EQUAL(gui.entry.editing, (ImGuiID) 0, "clicking away closes an untouched field");
+        DAF_ASSERT_EQUAL(committed || !approx(entry.value, -12.25f, 0.0f), false,
+                         "and leaves the value, not the rounded readout it opened with");
+    }
+    {
+        Harness gui;
+        EntryRig entry(gui, -12.25f);
+        entry.readout = "-12.2";
+        entry.click();
+        entry.step();
+        entry.step();
+        entry.tap(ImGuiKey_Enter);
+        DAF_ASSERT_EQUAL(approx(entry.value, -12.25f, 0.0f) && gui.entry.editing == 0, true,
+                         "Enter on an untouched field closes it and leaves the value");
+    }
+    {
+        Harness gui;
+        EntryRig entry(gui, -12.25f);
+        entry.readout = "-12.2";
+        entry.click();
+        entry.step();
+        entry.step();
+        gui.type("-6");
+        entry.step();
+        gui.move(300.0f, 300.0f);
+        entry.step();
+        gui.button(ImGuiMouseButton_Left, true);
+        entry.step();
+        gui.button(ImGuiMouseButton_Left, false);
+        entry.step();
+        DAF_ASSERT_EQUAL(approx(entry.value, -6.0f, 0.0f), true, "clicking away commits what was typed");
+    }
     return 0;
 }
 
@@ -919,6 +1378,27 @@ static int testModulePill()
                          "a slot below sits under the header row");
         DAF_ASSERT_EQUAL(pill.meterBr.x - pill.meterTl.x > 36.0f, true, "across the pill");
         DAF_ASSERT_EQUAL(gui.allInside(tl, tallBr, 1.5f), true, "and the stacked pill stays in its box");
+    }
+    {
+        // 60 px with a 47 px slot leaves the label nothing: it is left out, not drawn over the slot.
+        Harness gui;
+        gui.move(500.0f, 500.0f);
+        dw::PillResult pill;
+        dw::PillStyle right;
+        right.meter = dw::PillMeter::right;
+        right.meterWidth = 47.0f;
+        const ImVec2 narrowBr(80.0f, 40.0f);
+        const auto draw = [&](dw::Context& ctx) {
+            pill = dw::modulePill(ctx, "##pill", tl, narrowBr, "COMPRESSOR", true, 0, right);
+        };
+        gui.frame(draw);
+        DAF_ASSERT_EQUAL(gui.glyphVertices(), 0, "a label with no room is left out");
+
+        right.meterWidth = 20.0f;
+        gui.frame(draw);
+        const float dividerX = tl.x + (narrowBr.x - tl.x) * 0.20f;
+        DAF_ASSERT_EQUAL(gui.glyphVertices() > 0, true, "with some room it is drawn");
+        DAF_ASSERT_EQUAL(gui.glyphsBetween(dividerX, pill.meterTl.x), true, "inside the room it has");
     }
     return 0;
 }
@@ -1056,6 +1536,18 @@ static int testNeedleMeter()
         });
         DAF_ASSERT_EQUAL(gui.glyphVertices() > 0, true, "and keeps it without one");
     }
+
+    // A console face too small for its dial keeps to its box.
+    {
+        const ImVec2 tl(200.0f, 200.0f);
+        const ImVec2 br(216.0f, 212.0f);
+        dw::NeedleReading reading;
+        reading.deflection = 0.6f;
+        reading.peak = true;
+        gui.frame([&](dw::Context& ctx) { dw::needleMeter(ctx, tl, br, reading, dw::consoleVuScale(), dw::consoleVuStyle()); });
+        DAF_ASSERT_EQUAL(gui.vertices.empty(), false, "a tiny console face still draws");
+        DAF_ASSERT_EQUAL(gui.allInside(tl, br, 1.0f), true, "inside its box");
+    }
     return 0;
 }
 
@@ -1109,6 +1601,28 @@ static int testTogglePlate()
     gui.button(ImGuiMouseButton_Right, false);
     gui.frame(draw);
     DAF_ASSERT_EQUAL(rightClicked, true, "and a right-click");
+    return 0;
+}
+
+// Too small to draw, so too small to click: nothing invisible toggles a setting.
+static int testTogglePlateTooSmall()
+{
+    {
+        Harness small;
+        bool any = false;
+        const auto tiny = [&](dw::Context& ctx) {
+            const dw::ButtonResult r = dw::togglePlate(ctx, "##tiny", ImVec2(20.0f, 20.0f), ImVec2(25.0f, 40.0f),
+                                                       "HP", false);
+            any = any || r.clicked || r.rightClicked || r.hovered;
+        };
+        small.move(22.0f, 30.0f);
+        small.frames(2, tiny);
+        small.button(ImGuiMouseButton_Left, true);
+        small.frame(tiny);
+        small.button(ImGuiMouseButton_Left, false);
+        small.frame(tiny);
+        DAF_ASSERT_EQUAL(any || !small.vertices.empty(), false, "an undersized plate draws nothing and takes no click");
+    }
     return 0;
 }
 
@@ -1168,13 +1682,19 @@ int main()
     failures += testKnobDrag();
     failures += testKnobReset();
     failures += testKnobRightClickAndWheel();
+    failures += testClicksNeedTheirPress();
+    failures += testRightClickNeedsItsPress();
+    failures += testDragEndsUndrawn();
+    failures += testMacCtrlClick();
     failures += testFader();
     failures += testValueEntry();
     failures += testModulePill();
     failures += testNeedleScales();
     failures += testNeedleMeter();
     failures += testTogglePlate();
+    failures += testTogglePlateTooSmall();
     failures += testBuildFonts();
+    failures += testWithoutDragState();
 
     if (failures != 0)
     {

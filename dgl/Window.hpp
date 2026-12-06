@@ -296,7 +296,9 @@ public:
       On Wayland the new order takes effect when the host next commits the parent. A Wayland
       client cannot see the stacking order, so the child is ordered among the siblings this
       window's Application created on the same parent: the top is over those, and the bottom is
-      right over the parent, under every sibling.
+      right over the parent, under every sibling. A move to the bottom names the parent's surface,
+      which the client cannot check is still alive, so the parent must exist when this is called
+      and outlive every child stacked on it.
 
       Returns false for a toplevel, a window with no native child, or a platform without
       embedding.
