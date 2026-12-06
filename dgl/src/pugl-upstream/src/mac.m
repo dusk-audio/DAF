@@ -221,7 +221,10 @@ getCurrentViewStyleFlags(PuglView* const view)
   const bool isResizing = view->resizing;
 
   if (!view->impl->window) {
-    return (isResizing ? PUGL_VIEW_STYLE_RESIZING : 0U);
+    NSView* const wrapper = view->impl->wrapperView;
+    const bool mapped = [wrapper window] && ![wrapper isHiddenOrHasHiddenAncestor];
+    return (mapped ? PUGL_VIEW_STYLE_MAPPED : 0U) |
+           (isResizing ? PUGL_VIEW_STYLE_RESIZING : 0U);
   }
 
   const NSWindowStyleMask styleMask = [view->impl->window styleMask];
@@ -1656,8 +1659,13 @@ puglShow(PuglView* view, const PuglShowCommand command)
     return st;
   }
 
+  if (view->parent) {
+    [impl->wrapperView setHidden:NO];
+    [impl->drawView setNeedsDisplay:YES];
+  }
+
   NSWindow* const window = [impl->wrapperView window];
-  if (![window isVisible]) {
+  if ((!view->parent || command != PUGL_SHOW_PASSIVE) && ![window isVisible]) {
     [window setIsVisible:YES];
     [impl->drawView setNeedsDisplay:YES];
   }
@@ -1673,12 +1681,28 @@ puglShow(PuglView* view, const PuglShowCommand command)
     break;
   }
 
-  return PUGL_SUCCESS;
+  return view->parent ? dispatchCurrentChildViewConfiguration(view)
+                      : PUGL_SUCCESS;
 }
 
 PuglStatus
 puglHide(PuglView* view)
 {
+  NSView* const wrapper = view->impl->wrapperView;
+  if (view->parent && wrapper) {
+    NSWindow* const window = [wrapper window];
+    NSResponder* const responder = [window firstResponder];
+    if ([responder isKindOfClass:[NSView class]] &&
+        [(NSView*)responder isDescendantOf:wrapper]) {
+      if (![window makeFirstResponder:[wrapper superview]]) {
+        [window makeFirstResponder:nil];
+      }
+    }
+
+    [wrapper setHidden:YES];
+    return dispatchCurrentChildViewConfiguration(view);
+  }
+
   [view->impl->window setIsVisible:NO];
   return PUGL_SUCCESS;
 }
