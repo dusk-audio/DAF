@@ -313,6 +313,10 @@ static int testRangeInterval()
     const dw::Range farFromZero = dw::Range(1000.0f, 1000.3f).withInterval(0.1f);
     DAF_ASSERT_EQUAL(farFromZero.snap(1000.3f) == 1000.3f && farFromZero.snap(1001.0f) == 1000.3f, true,
                      "so does an end far from zero, whose float is further from the grid");
+    const dw::Range shortOfTenth = dw::Range(1000.0f, 1000.09985f).withInterval(0.1f);
+    const dw::Range tenthFarFromZero = dw::Range(1000.0f, 1000.1f).withInterval(0.1f);
+    DAF_ASSERT_EQUAL(shortOfTenth.snap(1001.0f) == 1000.0f && tenthFarFromZero.snap(1001.0f) == 1000.1f, true,
+                     "an end two float steps short of a step is off the grid, one a hair short is on it");
     const dw::Range shortOfOne = dw::Range(0.0f, 0.99995f).withInterval(1.0f);
     DAF_ASSERT_EQUAL(shortOfOne.snap(1.0f) == 0.0f && shortOfOne.snap(0.7f) == 0.0f, true,
                      "an end short of a step by more than rounding is not on the grid");
@@ -474,6 +478,23 @@ static int testKnobReset()
                          "an Alt-click does not drag");
         knob.release();
         gui.key(ImGuiMod_Alt, false);
+    }
+    for (const bool withDrag : { true, false })
+    {
+        Harness gui;
+        gui.withDrag = withDrag;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.8f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        gui.key(ImGuiMod_Alt, true);
+        knob.press();
+        gui.key(ImGuiMod_Alt, false);
+        gui.wheel(1.0f);
+        knob.step();
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.25f, 0.0f), true, "the wheel does not turn a knob a reset still holds");
+        knob.release();
+        gui.wheel(1.0f);
+        knob.step();
+        DAF_ASSERT_EQUAL(knob.value > 0.25f, true, "and turns it once the reset lets go");
     }
     {
         Harness gui;
@@ -770,7 +791,8 @@ static int testRightClickNeedsItsPress()
 }
 
 // A drag whose control stops being drawn while it is held, under a page that turned, ends
-// when the button goes up, so a view that redraws while a drag is live goes idle again.
+// when Dear ImGui lets go of the control a frame later, so a view that redraws while a drag
+// is live goes idle again.
 static int testDragEndsUndrawn()
 {
     Harness gui;
@@ -793,9 +815,10 @@ static int testDragEndsUndrawn()
     DAF_ASSERT_EQUAL(gui.drag.active != 0, true, "a press starts a drag");
     drawFader = false;
     gui.frames(2, draw);
+    DAF_ASSERT_EQUAL(gui.drag.active, (ImGuiID) 0, "the drag ends with its control gone, the button still down");
     gui.button(ImGuiMouseButton_Left, false);
     gui.frames(2, draw);
-    DAF_ASSERT_EQUAL(gui.drag.active, (ImGuiID) 0, "the drag ends with its control gone and the button up");
+    DAF_ASSERT_EQUAL(gui.drag.active, (ImGuiID) 0, "and stays ended after the release");
 
     drawFader = true;
     gui.frames(20, draw); // past the double-click time, so the next press is a drag and not a reset
@@ -1074,6 +1097,12 @@ static bool parseDecibels(const char* const text, float& value, void*)
     return true;
 }
 
+static bool parseAnything(const char* const text, float& value, void*)
+{
+    value = std::strtof(text, nullptr);
+    return true;
+}
+
 static void formatDecibelsForEntry(const float value, char* const out, const std::size_t size, void*)
 {
     std::snprintf(out, size, "%.1f", (double) value);
@@ -1215,6 +1244,20 @@ static int testValueEntry()
     {
         Harness gui;
         EntryRig entry(gui, -3.0f);
+        entry.codec.parse = parseAnything;
+        entry.click();
+        entry.step();
+        entry.step();
+        entry.tap(ImGuiKey_Backspace);
+        DAF_ASSERT_EQUAL(gui.entry.text[0] == 0 && gui.entry.editing != 0, true, "Backspace empties the readout");
+        entry.tap(ImGuiKey_Enter);
+        DAF_ASSERT_EQUAL(approx(entry.value, -3.0f, 0.0f), true,
+                         "an emptied field commits nothing, whatever the codec makes of nothing");
+        DAF_ASSERT_EQUAL(gui.entry.editing, (ImGuiID) 0, "and the field closes");
+    }
+    {
+        Harness gui;
+        EntryRig entry(gui, -3.0f);
         entry.click();
         entry.step();
         entry.drawn = false;
@@ -1297,6 +1340,26 @@ static int testValueEntry()
 
 static int testModulePill()
 {
+    {
+        // A pill that changes size while it is held keeps the half the press landed on.
+        Harness gui;
+        float right = 300.0f;
+        bool anyClick = false;
+        const auto draw = [&](dw::Context& ctx) {
+            const dw::PillResult pill = dw::modulePill(ctx, "##resized", ImVec2(100.0f, 160.0f),
+                                                       ImVec2(right, 180.0f), "COMP", false, 0);
+            anyClick = anyClick || pill.toggled || pill.labelClicked;
+        };
+        gui.move(135.0f, 170.0f); // on the LED, which takes the first 40 px of a 200 px pill
+        gui.frames(2, draw);
+        gui.button(ImGuiMouseButton_Left, true);
+        gui.frame(draw);
+        right = 200.0f; // 20 px of LED now, and the pointer is over the label
+        gui.frames(2, draw);
+        gui.button(ImGuiMouseButton_Left, false);
+        gui.frame(draw);
+        DAF_ASSERT_EQUAL(anyClick, false, "a press on the LED let go over the label of the shrunk pill clicks neither");
+    }
     const ImVec2 tl(20.0f, 20.0f);
     const ImVec2 br(220.0f, 40.0f);
     {

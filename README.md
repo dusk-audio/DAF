@@ -104,7 +104,8 @@ the clipboard and file dialogs, on native windowing for X11, Wayland, macOS and 
   windows embedded in it can move them (`Window::setEmbeddedOffset()`), show and hide them without
   destroying them (`setEmbeddedVisible()`), and put one under or over its siblings
   (`setEmbeddedStacking()`) on X11, Wayland, macOS and Windows. On Wayland the children are
-  subsurfaces, and these take effect when the host commits the parent.
+  subsurfaces, and these take effect when the host commits the parent; there the top is over the
+  siblings the same `Application` created, not over subsurfaces the host made some other way.
 - **Linux**: X11 and native Wayland, as separate builds or in one binary that picks at runtime; see
   [below](#linux-x11-wayland-or-both).
 

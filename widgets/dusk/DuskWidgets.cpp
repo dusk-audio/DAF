@@ -212,6 +212,12 @@ float Range::fromNorm(const float norm) const noexcept
 // divides keep its end, which the floats of the ends and the interval can put a hair short
 // of a whole number of steps; it is no wider than that rounding, so an end that is off the
 // grid by more stays off it.
+static double halfFloatStep(const float x) noexcept
+{
+    const float a = std::fabs(x);
+    return 0.5 * ((double) std::nextafter(a, FLT_MAX) - (double) a);
+}
+
 static double snapOffset(const double offset, const double step, const double span, const double slack) noexcept
 {
     const double whole = std::floor(1.0 / step + 0.5);
@@ -229,11 +235,11 @@ float Range::snap(const float value) const noexcept
     float v = value;
     if (interval > 0.0f)
     {
-        // Each end is within half a float step of the value it stands for, and the interval
-        // within half of one of its own, which over the span comes to no more than this.
-        const double slack = 2.0 * FLT_EPSILON * (std::fabs((double) lo) + std::fabs((double) hi));
-        v = (float) ((double) lo + snapOffset((double) v - (double) lo, (double) interval, (double) hi - (double) lo,
-                                              slack));
+        // Each end is within half a float step of the value it stands for, and so is the
+        // interval, whose error the span counts once per step.
+        const double span = (double) hi - (double) lo;
+        const double slack = halfFloatStep(lo) + halfFloatStep(hi) + span / (double) interval * halfFloatStep(interval);
+        v = (float) ((double) lo + snapOffset((double) v - (double) lo, (double) interval, span, slack));
     }
     // max first, so a NaN, for which both comparisons are false, comes out as `lo`.
     return std::min(hi, std::max(lo, v));
@@ -809,7 +815,11 @@ KnobResult knob(Context& ctx, const char* const id, const ImVec2 centre, const f
     result.hovered = hitArea(ctx, id, tl, br);
     result.rightClicked = rightClickedOn(result.hovered);
 
-    if (beginGesture(drag, value, range))
+    const bool reset = beginGesture(drag, value, range);
+    // A reset owns the rest of its press, the wheel included.
+    const bool resetHeld = drag != nullptr ? drag->active == ImGui::GetItemID() && drag->resetOnly
+                                           : resetHeldWithoutDrag(reset);
+    if (reset)
     {
         result.value = defaultValue;
         result.reset = true;
@@ -830,7 +840,7 @@ KnobResult knob(Context& ctx, const char* const id, const ImVec2 centre, const f
         result.dragging = true;
     }
 
-    if (result.hovered && !result.reset && differs(io.MouseWheel, 0.0f))
+    if (result.hovered && !resetHeld && differs(io.MouseWheel, 0.0f))
     {
         // At least one interval per whole notch, as a JUCE slider moves, or a notch smaller
         // than a step would snap back to where it started and a stepped knob would not turn.
@@ -1154,10 +1164,15 @@ PillResult modulePill(Context& ctx, const char* const id, const ImVec2 tl, const
     result.labelAt = ImVec2(dividerX, br.y);
     result.meterTl = result.meterBr = tl;
 
-    // A half's click is pressed and let go on that half.
+    // A half's click is pressed and let go on that half. The half the press landed on is
+    // kept with the item, so a pill that changes size while it is held still knows it.
     const ImGuiIO& io = ImGui::GetIO();
     const bool onLed = io.MousePos.x < dividerX;
-    if (clicked && onLed == (io.MouseClickedPos[ImGuiMouseButton_Left].x < dividerX))
+    ImGuiStorage* const storage = ImGui::GetStateStorage();
+    const ImGuiID pressedOnLed = ImHashStr("dusk.pill.pressedOnLed", 0, ImGui::GetItemID());
+    if (ImGui::IsItemActivated())
+        storage->SetBool(pressedOnLed, onLed);
+    if (clicked && onLed == storage->GetBool(pressedOnLed, onLed))
     {
         if (onLed)
             result.toggled = true;
@@ -2657,9 +2672,10 @@ ValueEntryResult valueEntry(Context& ctx, const char* const id, const ImVec2 tl,
             if (field.committed)
             {
                 // Untouched, the field still holds the readout, which may be rounded for
-                // display: parsing it would move the value with nothing typed.
+                // display: parsing it would move the value with nothing typed. Emptied, it
+                // holds no value, whatever a codec would make of an empty string.
                 float parsed = value;
-                if (entry->edited && codec.parse(entry->text, parsed, codec.user))
+                if (entry->edited && entry->text[0] != 0 && codec.parse(entry->text, parsed, codec.user))
                 {
                     result.value = parsed;
                     result.committed = true;

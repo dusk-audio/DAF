@@ -459,7 +459,7 @@ private:
         drawMiniMeter(ctx, narrow.meterTl, narrow.meterBr, compEngaged ? reduction : 0.0f);
 
         dw::text(ctx, fonts.caption, 8.0f, ImVec2(left, 370.0f), 310.0f, theme.textDim,
-                 "right-click a knob or the EQ header for its menu; click the fader readout to type",
+                 "right-click a top-row knob or the EQ header for its menu; click the fader readout to type",
                  dw::Align::left);
         dw::text(ctx, fonts.label, 9.0f, ImVec2(left, height - 24.0f), 310.0f, theme.textValue, status,
                  dw::Align::left);

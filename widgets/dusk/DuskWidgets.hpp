@@ -69,7 +69,9 @@ struct Range {
     // A travel law given as a table, which takes over from `skew` when it holds two
     // anchors or more: anchors[i] is the value at travel i / (anchorCount - 1), and the
     // value is linear in travel between two anchors. The table must rise or fall all
-    // the way and stays the caller's: the range keeps the pointer.
+    // the way, with no two neighbours alike: a flat stretch is travel the value cannot
+    // tell apart, so a knob could not find its way out of it. It stays the caller's:
+    // the range keeps the pointer.
     const float* anchors;
     int anchorCount;
     // Reads the table from its far end, so travel 0 is anchors[anchorCount - 1]: a Q
