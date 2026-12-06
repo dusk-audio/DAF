@@ -20,6 +20,11 @@ The following tests are present:
  A full window with widgets to verify that contents are being drawn correctly, window can be resized and events work.
  Can be used in both Cairo and OpenGL modes, the Vulkan variant does not work right now.
 
+ - DuskWidgets
+ Drives the Dusk widget kit headless, with no window: ranges, knobs, faders, buttons and button banks, the click-to-type
+ readout, module pills, needle meters and toggle plates, fed pointer and key events frame by frame and checked by what
+ they return and draw.
+
  - Line
  TODO
 

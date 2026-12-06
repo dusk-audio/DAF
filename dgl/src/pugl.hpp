@@ -97,6 +97,11 @@ void puglSetMatchingBackendForCurrentBuild(PuglView* view);
 // bring view window into the foreground, aka "raise" window
 void puglRaiseWindow(PuglView* view);
 
+// DGL specific, put an embedded view under all of its siblings, still over its parent, or over them all
+// PUGL_UNSUPPORTED for a view that is not embedded. On Wayland the view is ordered among the subsurfaces
+// its own world made on the same parent, and the order takes effect when the parent is next committed.
+PuglStatus puglSetEmbeddedStacking(PuglView* view, bool top);
+
 // combined puglSetSizeHint using PUGL_MIN_SIZE, PUGL_MIN_ASPECT and PUGL_MAX_ASPECT
 PuglStatus puglSetGeometryConstraints(PuglView* view, uint width, uint height, bool aspect);
 

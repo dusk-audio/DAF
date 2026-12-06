@@ -275,6 +275,37 @@ public:
     bool setEmbeddedVisible(bool visible);
 
    /**
+      Where setEmbeddedStacking() puts an embedded child among the other children of its parent.
+    */
+    enum EmbeddedStacking {
+        /** Under all of its siblings, and still over the parent itself. */
+        kEmbeddedStackingBottom,
+        /** Over all of its siblings. */
+        kEmbeddedStackingTop
+    };
+
+   /**
+      Put a host-owned embedded child at the bottom or the top of its parent's children, the order
+      that decides which of two overlapping children shows: XLowerWindow or XRaiseWindow on X11,
+      HWND_BOTTOM or HWND_TOP on Windows, the order of the parent's subviews on macOS, and the
+      subsurface order on Wayland.
+
+      Platforms differ in where a new child goes, so a host that wants a child at the bottom or
+      the top says so after creating it, and again whenever it creates it anew.
+
+      On Wayland the new order takes effect when the host next commits the parent. A Wayland
+      client cannot see the stacking order, so the child is ordered among the siblings this
+      window's Application created on the same parent: the top is over those, and the bottom is
+      right over the parent, under every sibling. A move to the bottom names the parent's surface,
+      which the client cannot check is still alive, so the parent must exist when this is called
+      and outlive every child stacked on it.
+
+      Returns false for a toplevel, a window with no native child, or a platform without
+      embedding.
+    */
+    bool setEmbeddedStacking(EmbeddedStacking stacking);
+
+   /**
       Set a Wayland child's rectangle in integer parent-surface coordinates.
 
       Buffer dimensions follow the native scale; getScaleFactor() follows native scale

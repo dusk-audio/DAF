@@ -84,7 +84,8 @@ the clipboard and file dialogs, on native windowing for X11, Wayland, macOS and 
   be a web view, which on Linux needs X11 (XWayland included), or a window another toolkit or
   process draws.
 - **Widgets**: Dear ImGui inside DGL widgets, and the Dusk widget kit of knobs, faders, meters,
-  button banks and text fields drawn with Dear ImGui; see [widgets/README.md](widgets/README.md).
+  needle meters, button banks, toggle plates, text fields and click-to-type readouts drawn with
+  Dear ImGui; see [widgets/README.md](widgets/README.md).
 - **High-DPI**: windows know their scale factor and can scale their content automatically. Host
   scale changes reach the UI, including in AU hosts that resize the view or move it between a
   standard and a Retina display.
@@ -99,6 +100,12 @@ the clipboard and file dialogs, on native windowing for X11, Wayland, macOS and 
   hand it back; on X11, editors do not steal it, and their X errors stay out of the host's error
   handler. Widgets are told of focus changes (`Widget::onFocusChanged()`), and the pointer can be
   hidden for drag gestures (`kMouseCursorNone`).
+- **Windows a host embeds itself**: an application that owns both a parent window and the DGL
+  windows embedded in it can move them (`Window::setEmbeddedOffset()`), show and hide them without
+  destroying them (`setEmbeddedVisible()`), and put one under or over its siblings
+  (`setEmbeddedStacking()`) on X11, Wayland, macOS and Windows. On Wayland the children are
+  subsurfaces, and these take effect when the host commits the parent; there the top is over the
+  siblings the same `Application` created, not over subsurfaces the host made some other way.
 - **Linux**: X11 and native Wayland, as separate builds or in one binary that picks at runtime; see
   [below](#linux-x11-wayland-or-both).
 

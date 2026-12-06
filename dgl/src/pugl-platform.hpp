@@ -234,6 +234,60 @@ void puglRaiseWindow(PuglView* const view)
 }
 
 // --------------------------------------------------------------------------------------------------------------------
+// DGL specific, put an embedded view under all of its siblings, still over its parent, or over them all
+
+PuglStatus puglSetEmbeddedStacking(PuglView* const view, const bool top)
+{
+    if (!view->parent)
+        return PUGL_UNSUPPORTED;
+
+   #if defined(DAF_OS_HAIKU)
+    (void)top;
+    return PUGL_UNSUPPORTED;
+   #elif defined(DAF_OS_MAC)
+    NSView* const child = view->impl->wrapperView;
+    NSView* const parent = child != nil ? [child superview] : nil;
+    if (parent == nil)
+        return PUGL_FAILURE;
+
+    // setSubviews: moves the subviews it keeps rather than removing and adding them again, which would
+    // take the view out of the responder chain on the way.
+    NSMutableArray* const order = [[parent subviews] mutableCopy];
+    [order removeObject:child];
+    if (top)
+        [order addObject:child];
+    else
+        [order insertObject:child atIndex:0];
+    [parent setSubviews:order];
+    [order release];
+    return PUGL_SUCCESS;
+   #elif defined(DAF_OS_WASM)
+    (void)top;
+    return PUGL_UNSUPPORTED;
+   #elif defined(DAF_OS_WINDOWS)
+    if (!view->impl->hwnd)
+        return PUGL_FAILURE;
+
+    return SetWindowPos(view->impl->hwnd, top ? HWND_TOP : HWND_BOTTOM, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
+         ? PUGL_SUCCESS : PUGL_FAILURE;
+   #elif defined(DGL_PUGL_X11)
+    if (!view->impl->win)
+        return PUGL_FAILURE;
+
+    Display* const display = view->world->impl->display;
+    if (top)
+        XRaiseWindow(display, view->impl->win);
+    else
+        XLowerWindow(display, view->impl->win);
+    XFlush(display);
+    return PUGL_SUCCESS;
+   #elif defined(DGL_PUGL_WAYLAND)
+    return puglWaylandSetEmbeddedStacking(view, top);
+   #endif
+}
+
+// --------------------------------------------------------------------------------------------------------------------
 // Combined puglSetSizeHint using PUGL_MIN_SIZE and PUGL_FIXED_ASPECT
 
 PuglStatus puglSetGeometryConstraints(PuglView* const view, const uint width, const uint height, const bool aspect)

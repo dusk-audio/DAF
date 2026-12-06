@@ -21,6 +21,7 @@
 #include <DearImGui/imgui_internal.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -120,8 +121,65 @@ static float asFraction(const float v) noexcept
     return (v >= 0.0f && v <= 1.0f) ? v : 0.0f;
 }
 
+Range Range::withAnchors(const float* const table, const int count, const bool reverse) noexcept
+{
+    Range r;
+    r.anchors = table;
+    r.anchorCount = count;
+    r.reversed = reverse;
+    if (table != nullptr && count >= 2)
+    {
+        r.start = reverse ? table[count - 1] : table[0];
+        r.end = reverse ? table[0] : table[count - 1];
+    }
+    return r;
+}
+
+Range Range::withInterval(const float step) const noexcept
+{
+    Range r = *this;
+    r.interval = step > 0.0f ? step : 0.0f;
+    return r;
+}
+
+// Where a value falls along the table, as a fractional anchor index. A value past either
+// end rests on that end, the way a knob shows a value its travel does not reach.
+static float anchorPosition(const float* const a, const int count, const float value) noexcept
+{
+    const int last = count - 1;
+    // Flipping a falling table's sign turns every comparison into a rising one.
+    const float sign = a[last] > a[0] ? 1.0f : -1.0f;
+    const float u = sign * value;
+
+    if (!(u > sign * a[0]))
+        return 0.0f;
+    if (!(u < sign * a[last]))
+        return (float) last;
+
+    // sign*a[lo] < u <= sign*a[hi] throughout, so the two anchors bracketing the value
+    // differ and the first of a run of equal anchors wins.
+    int lo = 0;
+    int hi = last;
+    while (hi - lo > 1)
+    {
+        const int mid = lo + (hi - lo) / 2;
+        if (sign * a[mid] < u)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return (float) lo + (value - a[lo]) / (a[hi] - a[lo]);
+}
+
 float Range::toNorm(const float value) const noexcept
 {
+    if (anchors != nullptr && anchorCount >= 2)
+    {
+        const float last = (float) (anchorCount - 1);
+        const float x = anchorPosition(anchors, anchorCount, value);
+        return asFraction((reversed ? last - x : x) / last);
+    }
+
     const float span = end - start;
     const float raw = (span < 0.0f || span > 0.0f) ? (value - start) / span : 0.0f;
     const float c = clamp01(raw);
@@ -130,9 +188,61 @@ float Range::toNorm(const float value) const noexcept
 
 float Range::fromNorm(const float norm) const noexcept
 {
+    if (anchors != nullptr && anchorCount >= 2)
+    {
+        const int last = anchorCount - 1;
+        const float turned = asFraction(clamp01(norm)) * (float) last;
+        const float x = reversed ? (float) last - turned : turned;
+        const int i = std::min(std::max((int) x, 0), last - 1);
+        return anchors[i] + (x - (float) i) * (anchors[i + 1] - anchors[i]);
+    }
+
     const float c = clamp01(norm);
     const float t = isUnity(skew) ? c : std::pow(c, 1.0f / skew);
     return start + (end - start) * asFraction(t);
+}
+
+// An interval of 0.1 is not 0.1 in binary, so 958 steps of it come to 95.8000014 rather
+// than the 95.8 the readout shows; dividing by ten lands on the float nearest 95.8,
+// which is what a user who typed it would compare against. Only an interval that is the
+// float of 1/n takes that path, so 0.10005 keeps a grid of its own.
+//
+// The index stops at the last step inside the span, so a value past it rests on a grid
+// point rather than on an end the grid does not reach. `slack` lets a span the interval
+// divides keep its end, which the floats of the ends and the interval can put a hair short
+// of a whole number of steps; it is no wider than that rounding, so an end that is off the
+// grid by more stays off it.
+static double halfFloatStep(const float x) noexcept
+{
+    const float a = std::fabs(x);
+    return 0.5 * ((double) std::nextafter(a, FLT_MAX) - (double) a);
+}
+
+static double snapOffset(const double offset, const double step, const double span, const double slack) noexcept
+{
+    const double whole = std::floor(1.0 / step + 0.5);
+    const bool reciprocal = whole >= 1.0 && ! differs((float) (1.0 / whole), (float) step);
+    const double units = reciprocal ? offset * whole : offset / step;
+    const double last = std::floor(reciprocal ? (span + slack) * whole : (span + slack) / step);
+    const double index = std::min(last, std::max(0.0, std::floor(units + 0.5)));
+    return reciprocal ? index / whole : index * step;
+}
+
+float Range::snap(const float value) const noexcept
+{
+    const float lo = std::min(start, end);
+    const float hi = std::max(start, end);
+    float v = value;
+    if (interval > 0.0f)
+    {
+        // Each end is within half a float step of the value it stands for, and so is the
+        // interval, whose error the span counts once per step.
+        const double span = (double) hi - (double) lo;
+        const double slack = halfFloatStep(lo) + halfFloatStep(hi) + span / (double) interval * halfFloatStep(interval);
+        v = (float) ((double) lo + snapOffset((double) v - (double) lo, (double) interval, span, slack));
+    }
+    // max first, so a NaN, for which both comparisons are false, comes out as `lo`.
+    return std::min(hi, std::max(lo, v));
 }
 
 static const Range& defaultFaderRange()
@@ -196,6 +306,7 @@ const ImWchar* consoleGlyphRanges() noexcept
         0x2022, 0x2022, // bullet
         0x2026, 0x2026, // ellipsis
         0x2190, 0x2193, // arrows
+        0x2212, 0x2212, // minus sign, an AUX send's off caption
         0x221e, 0x221e, // infinity, the fader's floor mark
         0x2264, 0x2265, // not greater / not less
         0x25b2, 0x25c4, // triangles, for transport and disclosure marks
@@ -225,6 +336,13 @@ const ImWchar* textEntryGlyphRanges() noexcept
 Fonts buildFonts(ImFontAtlas& atlas, const void* const ttfData, const int ttfDataSize,
                  const float scale, const FontSizes& sizes)
 {
+    return buildFonts(atlas, ttfData, ttfDataSize, nullptr, 0, scale, sizes);
+}
+
+Fonts buildFonts(ImFontAtlas& atlas, const void* const ttfData, const int ttfDataSize,
+                 const void* const boldTtfData, const int boldTtfDataSize,
+                 const float scale, const FontSizes& sizes)
+{
     Fonts fonts;
     if (ttfData == nullptr || ttfDataSize <= 0)
         return fonts;
@@ -235,9 +353,12 @@ Fonts buildFonts(ImFontAtlas& atlas, const void* const ttfData, const int ttfDat
     config.OversampleV = 2;
     config.PixelSnapH = false;
 
+    const auto addFrom = [&](const void* const data, const int dataSize, const float size,
+                             const ImWchar* const ranges) {
+        return atlas.AddFontFromMemoryTTF(const_cast<void*>(data), dataSize, size * scale, &config, ranges);
+    };
     const auto add = [&](const float size, const ImWchar* const ranges) {
-        return atlas.AddFontFromMemoryTTF(const_cast<void*>(ttfData), ttfDataSize,
-                                          size * scale, &config, ranges);
+        return addFrom(ttfData, ttfDataSize, size, ranges);
     };
 
     const ImWchar* const console = consoleGlyphRanges();
@@ -248,6 +369,27 @@ Fonts buildFonts(ImFontAtlas& atlas, const void* const ttfData, const int ttfDat
     fonts.title = add(sizes.title, console);
     fonts.value = add(sizes.value, console);
     fonts.valueLarge = add(sizes.valueLarge, console);
+
+    if (boldTtfData != nullptr && boldTtfDataSize > 0)
+    {
+        const auto bold = [&](const float size) {
+            return addFrom(boldTtfData, boldTtfDataSize, size, console);
+        };
+        fonts.captionBold = bold(sizes.captionBold);
+        fonts.labelBold = bold(sizes.labelBold);
+        fonts.pillBold = bold(sizes.pillBold);
+        fonts.titleBold = bold(sizes.titleBold);
+        fonts.valueBold = bold(sizes.valueBold);
+    }
+    else
+    {
+        fonts.captionBold = fonts.caption;
+        fonts.labelBold = fonts.label;
+        fonts.pillBold = fonts.pill;
+        fonts.titleBold = fonts.title;
+        fonts.valueBold = fonts.value;
+    }
+
     fonts.textEntry = add(sizes.textEntry, textEntryGlyphRanges());
     return fonts;
 }
@@ -516,12 +658,57 @@ void drawKnobDome(const Context& ctx, const ImVec2 centre, const float radius,
 
 // --------------------------------------------------------------------------------------------------------------------
 
-bool hitArea(Context& ctx, const char* const id, const ImVec2 tl, const ImVec2 br)
+// hitArea(), and whether the item was clicked: pressed on it and let go over it, so a
+// press that began on another control and was dragged here is no click on this one.
+static bool hitItem(Context& ctx, const char* const id, const ImVec2 tl, const ImVec2 br, bool& clicked)
 {
     ++ctx.widgets;
     ImGui::SetCursorScreenPos(tl);
-    ImGui::InvisibleButton(id, ImVec2(std::max(1.0f, br.x - tl.x), std::max(1.0f, br.y - tl.y)));
+    const bool pressed = ImGui::InvisibleButton(id, ImVec2(std::max(1.0f, br.x - tl.x), std::max(1.0f, br.y - tl.y)));
+    // A pointer release only: keyboard navigation presses an item too, and Space must not
+    // toggle the switch that was clicked last.
+    clicked = pressed && ImGui::IsMouseReleased(ImGuiMouseButton_Left);
     return ImGui::IsItemHovered();
+}
+
+bool hitArea(Context& ctx, const char* const id, const ImVec2 tl, const ImVec2 br)
+{
+    bool clicked = false;
+    return hitItem(ctx, id, tl, br, clicked);
+}
+
+// A right button let go over the item just submitted, after the latest right press landed on
+// it. The right button does not activate an item, so the window's storage keeps the item a
+// right press landed on, with the time of that press: a control drawn in its place, or a
+// press that landed on nothing, does not take another control's press.
+static bool rightClickedOn(const bool hovered)
+{
+    static const ImGuiID kItemKey = ImHashStr("dusk.rightPress.item");
+    static const ImGuiID kTimeKey = ImHashStr("dusk.rightPress.time");
+    ImGuiStorage* const storage = ImGui::GetStateStorage();
+    const ImGuiID id = ImGui::GetItemID();
+    const float pressedAt = (float) ImGui::GetIO().MouseClickedTime[ImGuiMouseButton_Right];
+    if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+    {
+        storage->SetInt(kItemKey, (int) id);
+        storage->SetFloat(kTimeKey, pressedAt);
+    }
+    return hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right) && (ImGuiID) storage->GetInt(kItemKey, 0) == id
+        && !differs(storage->GetFloat(kTimeKey, -1.0f), pressedAt);
+}
+
+// Without a DragState there is no gesture to say a press was a reset, so the window's storage
+// keeps that under the item's id until the item lets go, and the rest of a reset press leaves
+// the value at its default.
+static bool resetHeldWithoutDrag(const bool resetNow)
+{
+    ImGuiStorage* const storage = ImGui::GetStateStorage();
+    const ImGuiID id = ImGui::GetItemID();
+    if (resetNow)
+        storage->SetBool(id, true);
+    else if (storage->GetBool(id, false) && (ImGui::IsItemActivated() || !ImGui::IsItemActive()))
+        storage->SetBool(id, false);
+    return storage->GetBool(id, false);
 }
 
 void valueBubble(const Context& ctx, const ImVec2 anchor, const char* const str)
@@ -551,9 +738,66 @@ void drawDragBubble(Context& ctx)
 {
     if (ctx.drag == nullptr)
         return;
+    // A control that stops being drawn while it is held never sees its release; Dear ImGui
+    // drops it as the active item a frame later, and the gesture ends with it.
+    if (ctx.drag->active != 0 && ImGui::GetActiveID() != ctx.drag->active)
+        ctx.drag->active = 0;
     if (ctx.drag->bubbleText[0] != 0)
         valueBubble(ctx, ctx.drag->bubbleAt, ctx.drag->bubbleText);
     ctx.drag->bubbleText[0] = 0;
+}
+
+// Shift, or Ctrl or Cmd. ImGui reports Cmd as Ctrl where it swaps the two for macOS and
+// as Super where it does not, so both count.
+static bool fineDragHeld(const ImGuiIO& io) noexcept
+{
+    return io.KeyShift || io.KeyCtrl || io.KeySuper;
+}
+
+// Alt and nothing else, the click a JUCE slider resets on.
+static bool resetClickHeld(const ImGuiIO& io) noexcept
+{
+    return io.KeyAlt && !io.KeyShift && !io.KeyCtrl && !io.KeySuper;
+}
+
+// Starts the gesture of the item just submitted when it was pressed this frame, and
+// says whether the press was a reset. A reset owns the rest of its gesture, as in a
+// JUCE slider, so a double-click held and moved does not drag the value back. Without
+// a DragState there is no gesture to start, but the press can still be a reset.
+static bool beginGesture(DragState* const drag, const float value, const Range& range)
+{
+    // A pointer press only: keyboard navigation activates an item too, and a key held
+    // down must not turn the pointer's movement into a drag.
+    const ImGuiIO& io = ImGui::GetIO();
+    if (!ImGui::IsItemActivated() || !io.MouseDown[ImGuiMouseButton_Left])
+        return false;
+
+    const bool reset = resetClickHeld(io) || ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+    if (drag != nullptr)
+    {
+        drag->active = ImGui::GetItemID();
+        drag->startValue = value;
+        drag->travel = range.toNorm(value);
+        drag->moved = false;
+        drag->relative = false;
+        drag->resetOnly = reset;
+    }
+    return reset;
+}
+
+// True while the item just submitted is being dragged by a gesture that is not a reset.
+// Clears the gesture once the item lets go.
+static bool continueGesture(DragState* const drag)
+{
+    if (drag == nullptr || drag->active != ImGui::GetItemID())
+        return false;
+
+    if (!ImGui::IsItemActive() || !ImGui::GetIO().MouseDown[ImGuiMouseButton_Left])
+    {
+        drag->active = 0;
+        return false;
+    }
+    return !drag->resetOnly;
 }
 
 KnobResult knob(Context& ctx, const char* const id, const ImVec2 centre, const float radius,
@@ -561,40 +805,58 @@ KnobResult knob(Context& ctx, const char* const id, const ImVec2 centre, const f
                 const KnobStyle& style)
 {
     const Theme& theme = *ctx.theme;
+    const ImGuiIO& io = ImGui::GetIO();
+    DragState* const drag = ctx.drag;
     KnobResult result;
     result.value = value;
 
     const ImVec2 tl(centre.x - radius, centre.y - radius);
     const ImVec2 br(centre.x + radius, centre.y + radius);
     result.hovered = hitArea(ctx, id, tl, br);
-    const ImGuiID itemId = ImGui::GetItemID();
+    result.rightClicked = rightClickedOn(result.hovered);
 
-    if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f))
+    const bool reset = beginGesture(drag, value, range);
+    // A reset owns the rest of its press, the wheel included.
+    const bool resetHeld = drag != nullptr ? drag->active == ImGui::GetItemID() && drag->resetOnly
+                                           : resetHeldWithoutDrag(reset);
+    if (reset)
     {
-        if (ctx.drag->active != itemId)
+        result.value = defaultValue;
+        result.reset = true;
+    }
+    else if (continueGesture(drag))
+    {
+        // The press frame's delta is the pointer arriving, not the drag.
+        if (!ImGui::IsItemActivated() && differs(io.MouseDelta.y, 0.0f))
         {
-            ctx.drag->active = itemId;
-            ctx.drag->startValue = value;
+            const float fine = fineDragHeld(io) ? 0.25f : 1.0f;
+            drag->travel -= io.MouseDelta.y / ctx.s(style.dragTravel) * fine;
+            drag->moved = true;
         }
-
-        const float travel = ctx.s(style.dragTravel);
-        const float fine = ImGui::GetIO().KeyShift ? 0.25f : 1.0f;
-        const float dy = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left, 0.0f).y;
-        const float norm = range.toNorm(ctx.drag->startValue) - (dy / travel) * fine;
-        result.value = range.fromNorm(norm);
+        // Until the pointer moves, a press leaves the value alone: snapping it, or the
+        // round trip through the travel law, would change it with nothing turned.
+        if (drag->moved)
+            result.value = range.snap(range.fromNorm(drag->travel));
         result.dragging = true;
     }
-    else if (ctx.drag->active == itemId && !ImGui::IsItemActive())
+
+    if (result.hovered && !resetHeld && differs(io.MouseWheel, 0.0f))
     {
-        ctx.drag->active = 0;
+        // At least one interval per whole notch, as a JUCE slider moves, or a notch smaller
+        // than a step would snap back to where it started and a stepped knob would not turn.
+        const float target = range.fromNorm(range.toNorm(result.value) + io.MouseWheel * style.wheelStep);
+        const float delta = target - result.value;
+        if (differs(delta, 0.0f))
+        {
+            const float notches = std::max(1.0f, std::floor(std::fabs(io.MouseWheel)));
+            result.value = range.snap(result.value + std::max(range.interval * notches, std::fabs(delta))
+                                                         * (delta < 0.0f ? -1.0f : 1.0f));
+            // A notch while the knob is held moves the drag with it, or the next frame of
+            // the drag would put the value back.
+            if (result.dragging)
+                drag->travel = range.toNorm(result.value);
+        }
     }
-
-    if (result.hovered && differs(ImGui::GetIO().MouseWheel, 0.0f))
-        result.value = range.fromNorm(range.toNorm(result.value)
-                                      + ImGui::GetIO().MouseWheel * style.wheelStep);
-
-    if (result.hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
-        result.value = defaultValue;
 
     result.changed = differs(result.value, value);
 
@@ -615,7 +877,7 @@ KnobResult knob(Context& ctx, const char* const id, const ImVec2 centre, const f
              ImVec2(centre.x - ctx.s(28.0f), centre.y + radius + ctx.s(1.0f)), ctx.s(56.0f),
              theme.textValue, style.value);
 
-        if (result.dragging && style.bubble)
+        if (result.dragging && style.bubble && ctx.drag != nullptr)
         {
             std::snprintf(ctx.drag->bubbleText, sizeof(ctx.drag->bubbleText), "%s", style.value);
             ctx.drag->bubbleAt = ImVec2(br.x, centre.y);
@@ -632,9 +894,8 @@ ButtonResult textButton(Context& ctx, const char* const id, const ImVec2 tl, con
 {
     const Theme& theme = *ctx.theme;
     ButtonResult result;
-    result.hovered = hitArea(ctx, id, tl, br);
-    result.clicked = result.hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left);
-    result.rightClicked = result.hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right);
+    result.hovered = hitItem(ctx, id, tl, br, result.clicked);
+    result.rightClicked = rightClickedOn(result.hovered);
 
     const ImU32 offFill = style.offFill != 0 ? style.offFill : theme.buttonOff;
     const ImU32 onFill = style.onFill != 0 ? style.onFill : theme.textBright;
@@ -652,6 +913,66 @@ ButtonResult textButton(Context& ctx, const char* const id, const ImVec2 tl, con
          ImVec2(tl.x, tl.y + (br.y - tl.y - size) * 0.5f - ctx.s(1.0f)), br.x - tl.x,
          on ? (style.onText != 0 ? style.onText : theme.textOn)
             : (style.offText != 0 ? style.offText : theme.textDim),
+         label);
+
+    return result;
+}
+
+ButtonResult togglePlate(Context& ctx, const char* const id, const ImVec2 tl, const ImVec2 br,
+                         const char* const label, const bool on, const TogglePlateStyle& style)
+{
+    const Theme& theme = *ctx.theme;
+    ImDrawList* const dl = ctx.dl;
+    ButtonResult result;
+
+    // Too small to draw is too small to click: nothing invisible toggles a setting.
+    const float px = ctx.s(1.0f);
+    if (br.x - tl.x < px * 6.0f || br.y - tl.y < px * 6.0f)
+        return result;
+
+    result.hovered = hitItem(ctx, id, tl, br, result.clicked);
+    result.rightClicked = rightClickedOn(result.hovered);
+
+    const ImU32 cap = on ? (style.lit != 0 ? style.lit : theme.lampOn)
+                         : (style.face != 0 ? style.face : theme.plateFace);
+    const float r = ctx.s(style.rounding);
+    const auto inset = [&](const float left, const float top, const float right, const float bottom,
+                           const ImU32 colour, const float rounding) {
+        dl->AddRectFilled(ImVec2(tl.x + left, tl.y + top), ImVec2(br.x - right, br.y - bottom), colour,
+                          std::max(0.0f, rounding));
+    };
+
+    // Nested fills rather than bevel lines, so the edges stay one pixel wide and square
+    // at any scale. Raised: lit along the top and left, the cap's side dark along the
+    // right and deep along the bottom. Recessed: the bezel's shadow across the top and
+    // left, and the lit cap catching light along the bottom and right.
+    inset(0.0f, 0.0f, 0.0f, 0.0f, theme.ledRing, r);
+    if (on)
+    {
+        inset(px, px, px, px, darker(cap, 1.1f), r - px);
+        inset(px * 2.0f, px * 2.0f, px, px, brighter(cap, 0.5f), r - px * 2.0f);
+        inset(px * 2.0f, px * 3.0f, px * 2.0f, px * 2.0f, cap, r - px * 2.0f);
+    }
+    else
+    {
+        inset(px, px, px, px, brighter(cap, 1.0f), r - px);
+        inset(px * 2.0f, px * 2.0f, px, px, darker(cap, 0.73f), r - px * 2.0f);
+        inset(px * 2.0f, px * 2.0f, px * 2.0f, px * 4.0f, cap, r - px * 2.0f);
+    }
+
+    if (result.hovered)
+        dl->AddRectFilled(ImVec2(tl.x + px * 2.0f, tl.y + px * 2.0f), ImVec2(br.x - px * 2.0f, br.y - px * 2.0f),
+                          IM_COL32(255, 255, 255, ImGui::IsItemActive() ? 30 : 16), std::max(0.0f, r - px * 2.0f));
+
+    // The legend rides with the cap: up a pixel raised, down a pixel pressed in.
+    const float size = ctx.s(style.fontSize);
+    const float faceTop = tl.y + px * 2.0f;
+    const float faceBottom = br.y - px * (on ? 2.0f : 4.0f);
+    text(ctx, style.font != nullptr ? style.font : ctx.fonts->pill, size,
+         ImVec2(tl.x + px * 2.0f, (faceTop + faceBottom - size) * 0.5f + (on ? px : 0.0f)),
+         br.x - tl.x - px * 4.0f,
+         on ? (style.onText != 0 ? style.onText : theme.textOn)
+            : (style.offText != 0 ? style.offText : theme.textValue),
          label);
 
     return result;
@@ -735,7 +1056,8 @@ ButtonBankResult buttonBank(Context& ctx, const char* const id, const ImVec2 tl,
         // The id stack rather than a composed string, so a long caller id cannot truncate
         // two buttons down to the same ImGui id.
         ImGui::PushID(index);
-        const bool hovered = hitArea(ctx, id != nullptr ? id : "##bank", buttonTl, buttonBr);
+        bool clicked = false;
+        const bool hovered = hitItem(ctx, id != nullptr ? id : "##bank", buttonTl, buttonBr, clicked);
         const bool held = hovered && ImGui::IsItemActive();
         ImGui::PopID();
 
@@ -743,7 +1065,7 @@ ButtonBankResult buttonBank(Context& ctx, const char* const id, const ImVec2 tl,
 
         if (hovered)
             result.hovered = index;
-        if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left))
+        if (clicked)
         {
             result.clicked = index;
             result.changed = !active;
@@ -827,48 +1149,118 @@ ButtonBankResult buttonBank(Context& ctx, const char* const id, const ImVec2 tl,
 }
 
 PillResult modulePill(Context& ctx, const char* const id, const ImVec2 tl, const ImVec2 br,
-                      const char* const label, const bool engaged, const ImU32 accent)
+                      const char* const label, const bool engaged, const ImU32 accent,
+                      const PillStyle& style)
 {
     const Theme& theme = *ctx.theme;
     const float width = br.x - tl.x;
     const float height = br.y - tl.y;
     const float dividerX = tl.x + width * 0.20f;
+    const bool below = style.meter == PillMeter::below;
 
     PillResult result;
-    result.hovered = hitArea(ctx, id, tl, br);
+    bool clicked = false;
+    result.hovered = hitItem(ctx, id, tl, br, clicked);
     result.labelAt = ImVec2(dividerX, br.y);
+    result.meterTl = result.meterBr = tl;
 
-    if (result.hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left))
+    // A half's click is pressed and let go on that half. The half the press landed on is
+    // kept with the item, so a pill that changes size while it is held still knows it.
+    const ImGuiIO& io = ImGui::GetIO();
+    const bool onLed = io.MousePos.x < dividerX;
+    ImGuiStorage* const storage = ImGui::GetStateStorage();
+    const ImGuiID pressedOnLed = ImHashStr("dusk.pill.pressedOnLed", 0, ImGui::GetItemID());
+    if (ImGui::IsItemActivated())
+        storage->SetBool(pressedOnLed, onLed);
+    if (clicked && onLed == storage->GetBool(pressedOnLed, onLed))
     {
-        if (ImGui::GetIO().MousePos.x < dividerX)
+        if (onLed)
             result.toggled = true;
         else
             result.labelClicked = true;
     }
+    result.rightClicked = rightClickedOn(result.hovered);
 
-    ctx.dl->AddRectFilled(tl, br, withAlpha(theme.pillFill, 0.92f), ctx.s(4.0f));
-    ctx.dl->AddRect(tl, br, theme.pillBorder, ctx.s(4.0f), 0, ctx.s(0.9f));
+    if (style.framed)
+    {
+        ctx.dl->AddRectFilled(tl, br, withAlpha(theme.pillFill, 0.92f), ctx.s(4.0f));
+        ctx.dl->AddRect(tl, br, theme.pillBorder, ctx.s(4.0f), 0, ctx.s(0.9f));
+    }
     if (result.hovered)
         ctx.dl->AddRectFilled(tl, br, IM_COL32(255, 255, 255, ImGui::IsItemActive() ? 46 : 23),
                               ctx.s(4.0f));
 
-    ctx.dl->AddLine(ImVec2(dividerX, tl.y + ctx.s(2.0f)), ImVec2(dividerX, br.y - ctx.s(2.0f)),
-                    withAlpha(theme.pillDivider, 0.55f), ctx.s(1.0f));
+    // With the meter below, the LED and the label share a header row and the meter
+    // takes the rest; the halves still split the whole pill for clicks.
+    const float rowHeight = below ? std::min(height, ctx.s(style.headerHeight)) : height;
 
-    const float ledRadius = std::min(std::max(std::min(width - ctx.s(8.0f), height - ctx.s(6.0f)),
-                                              ctx.s(5.0f)),
-                                     ctx.s(9.0f))
-                          * 0.5f;
-    const ImVec2 ledCentre(tl.x + width * 0.10f, tl.y + height * 0.5f);
+    if (style.framed)
+        ctx.dl->AddLine(ImVec2(dividerX, tl.y + ctx.s(2.0f)),
+                        ImVec2(dividerX, (below ? tl.y + rowHeight : br.y) - ctx.s(2.0f)),
+                        withAlpha(theme.pillDivider, 0.55f), ctx.s(1.0f));
+
+    float ledRadius = std::min(std::max(std::min(width - ctx.s(8.0f), rowHeight - ctx.s(6.0f)),
+                                        ctx.s(5.0f)),
+                               ctx.s(9.0f))
+                    * 0.5f;
+    if (below)
+        ledRadius = std::min(ledRadius, std::max(0.5f, (dividerX - tl.x - ctx.s(2.0f)) * 0.5f));
+    const ImVec2 ledCentre(tl.x + width * 0.10f, tl.y + rowHeight * 0.5f);
+    const ImU32 lamp = accent != 0 ? accent : theme.lampOn;
     ctx.dl->AddCircleFilled(ledCentre, ledRadius + ctx.s(1.0f), theme.ledRing, 16);
-    ctx.dl->AddCircleFilled(ledCentre, ledRadius, engaged ? accent : theme.ledOff, 16);
+    ctx.dl->AddCircleFilled(ledCentre, ledRadius, engaged ? lamp : theme.ledOff, 16);
     if (engaged)
         ctx.dl->AddCircleFilled(ImVec2(ledCentre.x, ledCentre.y - ledRadius * 0.3f),
-                                ledRadius * 0.45f, withAlpha(brighter(accent, 0.8f), 0.55f), 12);
+                                ledRadius * 0.45f, withAlpha(brighter(lamp, 0.8f), 0.55f), 12);
 
-    const float size = ctx.s(10.5f);
-    text(ctx, ctx.fonts->pill, size, ImVec2(dividerX, tl.y + (height - size) * 0.5f - ctx.s(1.0f)),
-         br.x - dividerX, engaged ? theme.textBright : theme.textBypassed, label);
+    float labelRight = br.x;
+
+    if (style.meter == PillMeter::right)
+    {
+        const float meterWidth = style.meterWidth > 0.0f
+                               ? ctx.s(style.meterWidth)
+                               : std::min(std::max(width * 0.295f, ctx.s(25.0f)), ctx.s(47.0f));
+        const float right = br.x - ctx.s(3.0f);
+        const float left = std::max(dividerX + ctx.s(1.0f), right - meterWidth);
+        result.meterTl = ImVec2(left, tl.y + ctx.s(2.0f));
+        result.meterBr = ImVec2(right, br.y - ctx.s(2.0f));
+        labelRight = std::max(dividerX, left - ctx.s(3.0f));
+    }
+    else if (below)
+    {
+        result.meterTl = ImVec2(tl.x + ctx.s(1.25f), tl.y + rowHeight + ctx.s(0.35f));
+        result.meterBr = ImVec2(br.x - ctx.s(1.25f), std::max(result.meterTl.y, br.y - ctx.s(0.35f)));
+    }
+
+    const ImU32 offText = style.offText != 0 ? style.offText
+                        : (style.framed ? theme.textBypassed : theme.pillTextBare);
+    const ImU32 onText = style.onText != 0 ? style.onText : theme.textBright;
+
+    // A narrow stacked pill sets its label smaller, as the JUCE pill does under 40 px. A
+    // label wider than its room is set smaller to fit and clipped at the meter slot, and one
+    // with no room is left out.
+    ImFont* const font = style.font != nullptr ? style.font : ctx.fonts->pill;
+    float size = ctx.s(below && width < ctx.s(40.0f) ? 8.0f : 10.5f);
+    const float room = labelRight - dividerX;
+    if (font != nullptr && label != nullptr && *label != 0 && room >= ctx.s(4.0f))
+    {
+        const ImU32 ink = engaged ? onText : offText;
+        const float natural = font->CalcTextSizeA(size, FLT_MAX, 0.0f, label).x;
+        if (natural <= room)
+        {
+            text(ctx, font, size, ImVec2(dividerX, tl.y + (rowHeight - size) * 0.5f - ctx.s(1.0f)), room, ink,
+                 label);
+        }
+        else
+        {
+            size *= std::max(0.7f, room / natural);
+            const float fitted = font->CalcTextSizeA(size, FLT_MAX, 0.0f, label).x;
+            const ImVec2 at(std::round(fitted <= room ? dividerX + (room - fitted) * 0.5f : dividerX),
+                            std::round(tl.y + (rowHeight - size) * 0.5f - ctx.s(1.0f)));
+            const ImVec4 clip(dividerX, tl.y, labelRight, br.y);
+            ctx.dl->AddText(font, size, at, ink, label, nullptr, 0.0f, &clip);
+        }
+    }
 
     return result;
 }
@@ -1134,17 +1526,414 @@ const NeedleScale& gainReductionScale() noexcept
     return scale;
 }
 
-void needleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 br, const float deflection,
-                 const NeedleScale& scale, const NeedleMeterStyle& style)
+// Where the console's VU prints each value along its sweep, as the face it was matched
+// to does: wide below -10, tight from -3 to 0, the red zone across the right third.
+static float consoleVuLaw(const float value, const NeedleScale&)
+{
+    static const float vu[] = { -20.0f, -10.0f, -7.0f, -5.0f, -3.0f, 0.0f, 3.0f };
+    static const float deflection[] = { 0.0f, 0.22f, 0.31f, 0.385f, 0.46f, 0.605f, 1.0f };
+    static constexpr int kLast = (int) (sizeof(vu) / sizeof(vu[0])) - 1;
+
+    if (!(value > vu[0]))
+        return 0.0f;
+    if (!(value < vu[kLast]))
+        return 1.0f;
+
+    int i = 1;
+    while (i < kLast && value > vu[i])
+        ++i;
+    const float t = (value - vu[i - 1]) / (vu[i] - vu[i - 1]);
+    return deflection[i - 1] + t * (deflection[i] - deflection[i - 1]);
+}
+
+const NeedleScale& consoleVuScale() noexcept
+{
+    // Numbered marks and the sub-ticks between them; 0 is numbered in black and the red
+    // zone still starts there.
+    static const NeedleTick ticks[] = {
+        { -20.0f, "-20", true },
+        { -15.0f, nullptr, false },
+        { -12.0f, nullptr, false },
+        { -10.0f, "10", true },
+        {  -8.5f, nullptr, false },
+        {  -7.0f, "7", true },
+        {  -6.0f, nullptr, false },
+        {  -5.0f, "5", true },
+        {  -4.0f, nullptr, false },
+        {  -3.0f, "3", true },
+        {  -2.0f, nullptr, false },
+        {  -1.0f, nullptr, false },
+        {   0.0f, "0", true },
+        {   1.0f, nullptr, false },
+        {   2.0f, nullptr, false },
+        {   3.0f, "+3", true },
+    };
+
+    static const NeedleScale scale = [] {
+        NeedleScale s;
+        s.ticks = ticks;
+        s.tickCount = (int) (sizeof(ticks) / sizeof(ticks[0]));
+        s.minValue = -20.0f;
+        s.maxValue = 3.0f;
+        s.redFrom = 0.0f;
+        s.red = true;
+        s.customLaw = consoleVuLaw;
+        return s;
+    }();
+
+    return scale;
+}
+
+NeedleMeterStyle consoleVuStyle() noexcept
+{
+    NeedleMeterStyle s;
+    s.kind = NeedleFace::console;
+    s.hub = NeedleHub::chrome;
+    s.face = IM_COL32(0xf6, 0xf1, 0xe3, 0xff);
+    s.faceShade = IM_COL32(0xe6, 0xdc, 0xc4, 0xff);
+    s.ink = IM_COL32(0x00, 0x00, 0x00, 0xff);
+    s.accent = IM_COL32(0xff, 0x00, 0x00, 0xff);
+    s.needle = IM_COL32(0x14, 0x14, 0x18, 0xff);
+    s.secondNeedle = IM_COL32(0x8a, 0x28, 0x28, 0xff);
+    s.bezel = IM_COL32(0x1a, 0x14, 0x10, 0xff);
+    s.bezelInner = IM_COL32(0x2a, 0x22, 0x18, 0xff);
+    s.innerInk = IM_COL32(0x5a, 0x5a, 0x60, 0xff);
+    s.legend = "VU";
+    s.sublegend = "OUTPUT LEVEL";
+    s.startAngle = -55.0f;
+    s.endAngle = 55.0f;
+    s.bezelInset = 2.0f;
+    s.rounding = 3.0f;
+    s.peakLed = true;
+    s.labelMinWidth = 88.0f;
+    return s;
+}
+
+const NeedleScale& tapeMachineVuScale() noexcept
+{
+    // Only the numbers that still read in a shallow window; -7, -5 and -1 keep their ticks.
+    static const NeedleTick ticks[] = {
+        { -20.0f, "20", true },
+        { -10.0f, "10", true },
+        {  -7.0f, nullptr, true },
+        {  -5.0f, nullptr, true },
+        {  -3.0f, "3", true },
+        {  -2.0f, nullptr, false },
+        {  -1.0f, nullptr, true },
+        {   0.0f, "0", true },
+        {   1.0f, "1", true },
+        {   2.0f, nullptr, false },
+        {   3.0f, "3", true },
+    };
+
+    static const NeedleScale scale = [] {
+        NeedleScale s;
+        s.ticks = ticks;
+        s.tickCount = (int) (sizeof(ticks) / sizeof(ticks[0]));
+        s.minValue = -20.0f;
+        s.maxValue = 3.0f;
+        s.redFrom = 0.0f;
+        s.red = true;
+        s.law = NeedleLaw::amplitude;
+        return s;
+    }();
+
+    return scale;
+}
+
+NeedleMeterStyle tapeMachineVuStyle() noexcept
+{
+    NeedleMeterStyle s;
+    s.kind = NeedleFace::tapeMachine;
+    s.hub = NeedleHub::pin;
+    s.face = IM_COL32(0xf6, 0xee, 0xd6, 0xff);
+    s.faceShade = IM_COL32(0xe0, 0xd4, 0xb6, 0xff);
+    s.ink = IM_COL32(0x26, 0x20, 0x18, 0xff);
+    s.accent = IM_COL32(0xc4, 0x2a, 0x22, 0xff);
+    s.needle = IM_COL32(0x1c, 0x18, 0x12, 0xff);
+    s.secondNeedle = IM_COL32(0x8a, 0x28, 0x28, 0xff);
+    s.bezel = IM_COL32(0x5c, 0x48, 0x2c, 0xff);
+    s.bezelInner = IM_COL32(0x38, 0x2c, 0x1e, 0xff);
+    s.legend = "VU";
+    s.leftMark = "-";
+    s.rightMark = "+";
+    // The donor meter's sweep, which leans a hair to the right of straight up.
+    s.startAngle = -64.70f;
+    s.endAngle = 64.79f;
+    s.bezelInset = 2.5f;
+    s.rounding = 2.0f;
+    s.arc = false;
+    s.glass = false;
+    return s;
+}
+
+// The needle, its shadow and its hub, as each face draws them. The console face's numbers
+// are matched to the face Dusk Studio's console validated; its chrome and lamp colours
+// belong to that face rather than to a theme.
+static constexpr float kDegToRad = 0.01745329252f;
+static constexpr float kPi = 3.14159265359f;
+
+static constexpr ImU32 kChromeHigh = IM_COL32(0xe8, 0xe8, 0xee, 0xff);
+static constexpr ImU32 kChromeMid = IM_COL32(0x8e, 0x8e, 0x96, 0xff);
+static constexpr ImU32 kChromeLow = IM_COL32(0x2a, 0x2a, 0x30, 0xff);
+static constexpr ImU32 kPeakWell = IM_COL32(0x90, 0x90, 0x94, 0xff);
+static constexpr ImU32 kPeakOff = IM_COL32(0x5a, 0x1a, 0x1a, 0xff);
+static constexpr ImU32 kPeakRim = IM_COL32(0x20, 0x10, 0x10, 0xff);
+static constexpr ImU32 kPeakOn = IM_COL32(0xff, 0x30, 0x30, 0xff);
+static constexpr ImU32 kBladeShadow = IM_COL32(0x00, 0x00, 0x00, 0x33);
+
+namespace {
+
+// What a needle swings over: where it pivots, how far it reaches, and how much wider than
+// tall its arc is drawn, since a tape window is wider than the circle that fits its height.
+struct Dial {
+    ImVec2 pivot;
+    float radius;
+    float stretch;
+    float start; // radians from straight up
+    float end;
+};
+
+struct NeedleColours {
+    ImU32 face, faceShade, ink, accent, needle, second, innerInk, bezelInner;
+};
+
+} // namespace
+
+static float dialAngle(const Dial& dial, const float deflection) noexcept
+{
+    return dial.start + clamp01(deflection) * (dial.end - dial.start);
+}
+
+static ImVec2 dialPoint(const Dial& dial, const float r, const float angle) noexcept
+{
+    return ImVec2(dial.pivot.x + std::sin(angle) * r * dial.stretch, dial.pivot.y - std::cos(angle) * r);
+}
+
+static float pointDistance(const ImVec2 a, const ImVec2 b) noexcept
+{
+    const float dx = a.x - b.x;
+    const float dy = a.y - b.y;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+// `amount` of black laid over a colour, its own alpha kept.
+static ImU32 underShade(const ImU32 colour, const float amount) noexcept
+{
+    const float k = 1.0f - clamp01(amount);
+    return IM_COL32((int) ((float) channel(colour, IM_COL32_R_SHIFT) * k),
+                    (int) ((float) channel(colour, IM_COL32_G_SHIFT) * k),
+                    (int) ((float) channel(colour, IM_COL32_B_SHIFT) * k),
+                    channel(colour, IM_COL32_A_SHIFT));
+}
+
+static void centredText(ImDrawList* const dl, ImFont* const font, const float size, const ImVec2 centre,
+                        const ImU32 colour, const char* const str)
+{
+    if (font == nullptr || str == nullptr || *str == 0)
+        return;
+    const ImVec2 extent = font->CalcTextSizeA(size, FLT_MAX, 0.0f, str);
+    dl->AddText(font, size, ImVec2(std::round(centre.x - extent.x * 0.5f), std::round(centre.y - extent.y * 0.5f)),
+                colour, str);
+}
+
+static void strokeDialArc(ImDrawList* const dl, const Dial& dial, const float r, const float from,
+                          const float to, const ImU32 colour, const float thickness)
+{
+    const int segments = std::max(4, (int) (std::fabs(to - from) * 48.0f));
+    for (int i = 0; i <= segments; ++i)
+        dl->PathLineTo(dialPoint(dial, r, dialAngle(dial, from + (to - from) * ((float) i / (float) segments))));
+    dl->PathStroke(colour, 0, thickness);
+}
+
+// A blade tapering from the pivot to its tip, its shadow laid first.
+static void drawBlade(ImDrawList* const dl, const Dial& dial, const float angle, const float tipRadius,
+                      const float halfWidth, const ImU32 colour, const ImVec2 shadowOffset)
+{
+    const ImVec2 tip = dialPoint(dial, tipRadius, angle);
+    const ImVec2 across(std::cos(angle) * halfWidth * dial.stretch, std::sin(angle) * halfWidth);
+    const ImVec2 left(dial.pivot.x + across.x, dial.pivot.y + across.y);
+    const ImVec2 right(dial.pivot.x - across.x, dial.pivot.y - across.y);
+    dl->AddTriangleFilled(left + shadowOffset, tip + shadowOffset, right + shadowOffset, kBladeShadow);
+    dl->AddTriangleFilled(left, tip, right, colour);
+}
+
+// Gradients ImGui has no primitive for, shaded per vertex: linear interpolation between
+// grid points is close enough to a radial fill at the grid sizes used here.
+template <typename ColourAt>
+static void meshRect(ImDrawList* const dl, const ImVec2 tl, const ImVec2 br, const int columns,
+                     const int rows, const ColourAt& colourAt)
+{
+    dl->PrimReserve(columns * rows * 6, (columns + 1) * (rows + 1));
+    const unsigned int base = dl->_VtxCurrentIdx;
+    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+
+    for (int y = 0; y <= rows; ++y)
+        for (int x = 0; x <= columns; ++x)
+        {
+            const ImVec2 p(tl.x + (br.x - tl.x) * ((float) x / (float) columns),
+                           tl.y + (br.y - tl.y) * ((float) y / (float) rows));
+            dl->PrimWriteVtx(p, uv, colourAt(p));
+        }
+
+    for (int y = 0; y < rows; ++y)
+        for (int x = 0; x < columns; ++x)
+        {
+            const unsigned int a = base + (unsigned int) (y * (columns + 1) + x);
+            const unsigned int c = a + (unsigned int) (columns + 1);
+            dl->PrimWriteIdx((ImDrawIdx) a);
+            dl->PrimWriteIdx((ImDrawIdx) (a + 1));
+            dl->PrimWriteIdx((ImDrawIdx) (c + 1));
+            dl->PrimWriteIdx((ImDrawIdx) a);
+            dl->PrimWriteIdx((ImDrawIdx) (c + 1));
+            dl->PrimWriteIdx((ImDrawIdx) c);
+        }
+}
+
+// A disc, or the part of one between two angles, shaded per vertex on four rings.
+template <typename ColourAt>
+static void meshSector(ImDrawList* const dl, const ImVec2 centre, const float radius, const float from,
+                       const float to, const int segments, const ColourAt& colourAt)
+{
+    static constexpr int kRings = 4;
+    dl->PrimReserve(segments * 3 + (kRings - 1) * segments * 6, 1 + kRings * (segments + 1));
+    const unsigned int base = dl->_VtxCurrentIdx;
+    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+
+    dl->PrimWriteVtx(centre, uv, colourAt(centre));
+    for (int ring = 1; ring <= kRings; ++ring)
+        for (int i = 0; i <= segments; ++i)
+        {
+            const float angle = from + (to - from) * ((float) i / (float) segments);
+            const float r = radius * ((float) ring / (float) kRings);
+            const ImVec2 p(centre.x + std::cos(angle) * r, centre.y + std::sin(angle) * r);
+            dl->PrimWriteVtx(p, uv, colourAt(p));
+        }
+
+    const auto at = [&](const int ring, const int i) {
+        return (ImDrawIdx) (base + 1u + (unsigned int) ((ring - 1) * (segments + 1) + i));
+    };
+    for (int i = 0; i < segments; ++i)
+    {
+        dl->PrimWriteIdx((ImDrawIdx) base);
+        dl->PrimWriteIdx(at(1, i));
+        dl->PrimWriteIdx(at(1, i + 1));
+    }
+    for (int ring = 1; ring < kRings; ++ring)
+        for (int i = 0; i < segments; ++i)
+        {
+            dl->PrimWriteIdx(at(ring, i));
+            dl->PrimWriteIdx(at(ring + 1, i));
+            dl->PrimWriteIdx(at(ring + 1, i + 1));
+            dl->PrimWriteIdx(at(ring, i));
+            dl->PrimWriteIdx(at(ring + 1, i + 1));
+            dl->PrimWriteIdx(at(ring, i + 1));
+        }
+}
+
+static ImU32 chromeAt(const ImVec2 p, const ImVec2 light, const float span) noexcept
+{
+    const float t = clamp01(pointDistance(p, light) / std::max(1.0e-3f, span));
+    return t < 0.55f ? lerpColour(kChromeHigh, kChromeMid, t / 0.55f)
+                     : lerpColour(kChromeMid, kChromeLow, (t - 0.55f) / 0.45f);
+}
+
+// The dome the needles pivot on: the top half of a chrome disc, lit from the upper left.
+static void chromeDome(const Context& ctx, const ImVec2 pivot, const float radius)
+{
+    const ImVec2 light(pivot.x - radius * 0.4f, pivot.y - radius * 0.7f);
+    const float span = pointDistance(light, ImVec2(pivot.x + radius * 0.7f, pivot.y));
+    meshSector(ctx.dl, pivot, radius, kPi, kPi * 2.0f, 12,
+               [&](const ImVec2 p) { return chromeAt(p, light, span); });
+    ctx.dl->PathArcTo(pivot, radius, kPi, kPi * 2.0f, 16);
+    ctx.dl->PathStroke(kChromeLow, ImDrawFlags_Closed, ctx.s(0.8f));
+}
+
+static void drawHub(const Context& ctx, const NeedleHub hub, const ImVec2 pivot, const float dialRadius,
+                    const NeedleColours& colours)
 {
     ImDrawList* const dl = ctx.dl;
 
-    const ImU32 face = style.face != 0 ? style.face : IM_COL32(0xf0, 0xe7, 0xcd, 0xff);
-    const ImU32 faceShade = style.faceShade != 0 ? style.faceShade : darker(face, 0.12f);
-    const ImU32 ink = style.ink != 0 ? style.ink : IM_COL32(0x26, 0x20, 0x18, 0xff);
-    const ImU32 accent = style.accent != 0 ? style.accent : IM_COL32(0xc4, 0x2a, 0x22, 0xff);
-    const ImU32 needleColour = style.needle != 0 ? style.needle : ink;
-    const ImU32 innerInk = style.innerInk != 0 ? style.innerInk : withAlpha(ink, 0.62f);
+    switch (hub)
+    {
+    case NeedleHub::mound:
+        dl->AddCircleFilled(ImVec2(pivot.x, pivot.y + ctx.s(1.0f)), ctx.s(8.0f), withAlpha(colours.ink, 0.35f), 20);
+        dl->AddCircleFilled(pivot, ctx.s(4.6f), colours.needle, 18);
+        dl->AddCircleFilled(ImVec2(pivot.x - ctx.s(1.2f), pivot.y - ctx.s(1.4f)), ctx.s(1.5f),
+                            withAlpha(brighter(colours.face, 0.4f), 0.6f), 10);
+        break;
+
+    case NeedleHub::chrome:
+    {
+        // The cap over the needles' bases, the moving counterpart of the dome below them.
+        const float radius = std::max(ctx.s(3.0f), dialRadius * 0.085f);
+        const ImVec2 light(pivot.x - radius * 0.4f, pivot.y - radius * 0.5f);
+        const float span = pointDistance(light, ImVec2(pivot.x + radius * 0.5f, pivot.y));
+        meshSector(dl, pivot, radius, 0.0f, kPi * 2.0f, 20,
+                   [&](const ImVec2 p) { return chromeAt(p, light, span); });
+        dl->AddCircle(pivot, radius, kChromeLow, 0, ctx.s(0.7f));
+        dl->AddCircleFilled(ImVec2(pivot.x - radius * 0.1f, pivot.y - radius * 0.3f), radius * 0.25f,
+                            IM_COL32(0xff, 0xff, 0xff, 0x99), 10);
+        break;
+    }
+
+    case NeedleHub::pin:
+    {
+        const float radius = ctx.s(1.35f);
+        dl->AddCircleFilled(pivot, radius + ctx.s(0.6f), IM_COL32(0x28, 0x20, 0x16, 0x5a), 12);
+        dl->AddCircleFilled(pivot, radius, colours.needle, 12);
+        dl->AddCircleFilled(ImVec2(pivot.x - ctx.s(0.25f), pivot.y - ctx.s(0.25f)),
+                            std::max(0.3f, radius - ctx.s(0.9f)), IM_COL32(0x96, 0x8c, 0x78, 0x96), 8);
+        break;
+    }
+    }
+}
+
+// The PEAK lamp in the face's top-right corner: the well is printed with the face, the
+// light drawn over everything else, glass included.
+static ImVec2 peakLampCentre(const Context& ctx, const ImVec2 faceTl, const ImVec2 faceBr, const float dialRadius,
+                             float& radius)
+{
+    radius = std::max(ctx.s(2.0f), dialRadius * 0.05f);
+    const float margin = std::max(ctx.s(4.0f), dialRadius * 0.06f);
+    return ImVec2(faceBr.x - margin - radius, faceTl.y + margin + radius);
+}
+
+static void peakWell(const Context& ctx, const ImVec2 centre, const float radius)
+{
+    ctx.dl->AddCircleFilled(centre, radius + ctx.s(1.0f), kPeakWell, 16);
+    ctx.dl->AddCircleFilled(centre, radius, kPeakOff, 16);
+    ctx.dl->AddCircle(centre, radius, kPeakRim, 16, ctx.s(0.5f));
+}
+
+static void peakLight(const Context& ctx, const ImVec2 centre, const float radius)
+{
+    ctx.dl->AddCircleFilled(centre, radius, kPeakOn, 16);
+    ctx.dl->AddCircleFilled(centre, radius * 1.5f, withAlpha(kPeakOn, 0.35f), 20);
+}
+
+static void cornerMarks(const Context& ctx, ImFont* const font, const float size, const ImVec2 faceTl,
+                        const ImVec2 faceBr, const NeedleMeterStyle& style, const NeedleColours& colours,
+                        const float inset)
+{
+    if (style.leftMark != nullptr)
+        centredText(ctx.dl, font, size, ImVec2(faceTl.x + inset + ctx.s(4.0f), faceTl.y + ctx.s(1.0f) + size * 0.6f),
+                    colours.ink, style.leftMark);
+    if (style.rightMark != nullptr)
+        centredText(ctx.dl, font, size, ImVec2(faceBr.x - inset - ctx.s(4.0f), faceTl.y + ctx.s(1.0f) + size * 0.6f),
+                    colours.accent, style.rightMark);
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+
+static void plainNeedleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 br, const NeedleReading& reading,
+                             const NeedleScale& scale, const NeedleMeterStyle& style, const NeedleColours& colours,
+                             ImFont* const font, ImFont* const legendFont)
+{
+    ImDrawList* const dl = ctx.dl;
+    const ImU32 face = colours.face;
+    const ImU32 ink = colours.ink;
+    const ImU32 accent = colours.accent;
 
     // The housing, when one was asked for; the face keeps whatever is left.
     ImVec2 faceTl = tl;
@@ -1175,7 +1964,7 @@ void needleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 br, const flo
     const float rounding = ctx.s(style.rounding);
     dl->AddRectFilled(faceTl, faceBr, face, rounding);
     dl->AddRectFilledMultiColor(faceTl, faceBr, withAlpha(face, 0.0f), withAlpha(face, 0.0f),
-                                withAlpha(faceShade, 0.85f), withAlpha(faceShade, 0.85f));
+                                withAlpha(colours.faceShade, 0.85f), withAlpha(colours.faceShade, 0.85f));
     dl->AddRect(faceTl, faceBr, withAlpha(darker(face, 0.55f), 0.7f), rounding, 0, ctx.s(0.9f));
 
     // The pivot sits just below the face so the swing fills it, which is how a real meter
@@ -1184,6 +1973,7 @@ void needleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 br, const flo
     const float faceHeight = faceBr.y - faceTl.y;
     const ImVec2 pivot(faceTl.x + faceWidth * 0.5f, faceBr.y - ctx.s(5.0f));
     const float radius = std::min(faceWidth * 0.48f, faceHeight * 0.94f);
+    const bool showLabels = !(br.x - tl.x < ctx.s(style.labelMinWidth));
 
     const float startAngle = style.startAngle * 0.01745329f;
     const float endAngle = style.endAngle * 0.01745329f;
@@ -1193,20 +1983,6 @@ void needleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 br, const flo
     // Angles are measured from straight up so a face reads the way it is described.
     const auto pointAt = [&](const float r, const float angle) {
         return ImVec2(pivot.x + std::sin(angle) * r, pivot.y - std::cos(angle) * r);
-    };
-
-    ImFont* const font = style.font != nullptr ? style.font
-                       : (ctx.fonts != nullptr && ctx.fonts->caption != nullptr ? ctx.fonts->caption
-                                                                               : ImGui::GetFont());
-
-    const auto number = [&](const float r, const float angle, const char* const label,
-                            const ImU32 colour, const float size) {
-        if (label == nullptr || *label == 0 || font == nullptr)
-            return;
-        const ImVec2 extent = font->CalcTextSizeA(size, FLT_MAX, 0.0f, label);
-        const ImVec2 at = pointAt(r, angle);
-        dl->AddText(font, size, ImVec2(std::round(at.x - extent.x * 0.5f),
-                                       std::round(at.y - extent.y * 0.5f)), colour, label);
     };
 
     const float arcRadius = radius * 0.90f;
@@ -1245,22 +2021,24 @@ void needleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 br, const flo
                     pointAt(arcRadius + ctx.s(tick.major ? 6.0f : 4.0f), angle),
                     colour, ctx.s(tick.major ? 1.5f : 0.9f));
 
-        number(radius * 0.79f, angle, tick.label, colour, labelSize);
+        if (showLabels)
+            centredText(dl, font, labelSize, pointAt(radius * 0.79f, angle), colour, tick.label);
     }
 
     const float innerSize = ctx.s(style.innerLabelSize);
-    for (int i = 0; i < scale.innerTickCount; ++i)
-        number(radius * 0.59f, angleFor(scale.innerTicks[i].deflection),
-               scale.innerTicks[i].label, innerInk, innerSize);
+    if (showLabels)
+        for (int i = 0; i < scale.innerTickCount; ++i)
+            centredText(dl, font, innerSize, pointAt(radius * 0.59f, angleFor(scale.innerTicks[i].deflection)),
+                        colours.innerInk, scale.innerTicks[i].label);
 
     const float legendSize = ctx.s(style.legendSize);
-    if (style.legend != nullptr)
-        text(ctx, font, legendSize,
+    if (showLabels && style.legend != nullptr)
+        text(ctx, legendFont, legendSize,
              ImVec2(faceTl.x, pivot.y - radius * 0.46f - legendSize * 0.5f), faceWidth, ink,
              style.legend);
-    if (style.sublegend != nullptr)
-        text(ctx, font, innerSize,
-             ImVec2(faceTl.x, pivot.y - radius * 0.46f + legendSize * 0.6f), faceWidth, innerInk,
+    if (showLabels && style.sublegend != nullptr)
+        text(ctx, legendFont, innerSize,
+             ImVec2(faceTl.x, pivot.y - radius * 0.46f + legendSize * 0.6f), faceWidth, colours.innerInk,
              style.sublegend);
     if (style.leftMark != nullptr)
         text(ctx, font, legendSize, ImVec2(faceTl.x + ctx.s(6.0f), faceTl.y + ctx.s(2.0f)),
@@ -1270,29 +2048,37 @@ void needleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 br, const flo
              ImVec2(faceBr.x - ctx.s(22.0f), faceTl.y + ctx.s(2.0f)), ctx.s(16.0f), accent,
              style.rightMark);
 
-    // The needle: a shadow offset down-right, then a tapered blade, then the mound.
-    const float angle = angleFor(deflection);
-    const float bladeLength = radius * 0.94f;
-    const ImVec2 tip = pointAt(bladeLength, angle);
+    float lampRadius = 0.0f;
+    const ImVec2 lamp = peakLampCentre(ctx, faceTl, faceBr, radius, lampRadius);
+    if (style.peakLed)
+        peakWell(ctx, lamp, lampRadius);
 
-    dl->AddLine(ImVec2(pivot.x + ctx.s(2.0f), pivot.y + ctx.s(1.2f)),
-                ImVec2(tip.x + ctx.s(2.0f), tip.y + ctx.s(1.2f)),
-                withAlpha(ink, 0.28f), ctx.s(3.6f));
+    if (style.hub == NeedleHub::chrome)
+        chromeDome(ctx, pivot, std::max(ctx.s(4.0f), radius * 0.10f));
 
-    const float halfWidth = ctx.s(1.7f);
-    const float across = angle + 1.5707963f;
-    dl->AddTriangleFilled(ImVec2(pivot.x + std::sin(across) * halfWidth,
-                                 pivot.y - std::cos(across) * halfWidth),
-                          tip,
-                          ImVec2(pivot.x - std::sin(across) * halfWidth,
-                                 pivot.y + std::cos(across) * halfWidth),
-                          needleColour);
+    // The needle: a shadow offset down-right, then a tapered blade.
+    const auto needle = [&](const float deflection, const ImU32 colour) {
+        const float angle = angleFor(deflection);
+        const ImVec2 tip = pointAt(radius * 0.94f, angle);
 
-    dl->AddCircleFilled(ImVec2(pivot.x, pivot.y + ctx.s(1.0f)), ctx.s(8.0f),
-                        withAlpha(ink, 0.35f), 20);
-    dl->AddCircleFilled(pivot, ctx.s(4.6f), needleColour, 18);
-    dl->AddCircleFilled(ImVec2(pivot.x - ctx.s(1.2f), pivot.y - ctx.s(1.4f)), ctx.s(1.5f),
-                        withAlpha(brighter(face, 0.4f), 0.6f), 10);
+        dl->AddLine(ImVec2(pivot.x + ctx.s(2.0f), pivot.y + ctx.s(1.2f)),
+                    ImVec2(tip.x + ctx.s(2.0f), tip.y + ctx.s(1.2f)),
+                    withAlpha(ink, 0.28f), ctx.s(3.6f));
+
+        const float halfWidth = ctx.s(1.7f);
+        const float across = angle + 1.5707963f;
+        dl->AddTriangleFilled(ImVec2(pivot.x + std::sin(across) * halfWidth,
+                                     pivot.y - std::cos(across) * halfWidth),
+                              tip,
+                              ImVec2(pivot.x - std::sin(across) * halfWidth,
+                                     pivot.y + std::cos(across) * halfWidth),
+                              colour);
+    };
+
+    if (reading.hasSecond)
+        needle(reading.second, colours.second);
+    needle(reading.deflection, colours.needle);
+    drawHub(ctx, style.hub, pivot, radius, colours);
 
     if (style.glass)
         dl->AddRectFilledMultiColor(ImVec2(faceTl.x + ctx.s(3.0f), faceTl.y + ctx.s(2.0f)),
@@ -1300,6 +2086,337 @@ void needleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 br, const flo
                                            faceTl.y + faceHeight * 0.24f),
                                     IM_COL32(255, 255, 255, 34), IM_COL32(255, 255, 255, 34),
                                     IM_COL32(255, 255, 255, 0), IM_COL32(255, 255, 255, 0));
+
+    if (style.peakLed && reading.peak)
+        peakLight(ctx, lamp, lampRadius);
+}
+
+static void consoleNeedleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 br, const NeedleReading& reading,
+                               const NeedleScale& scale, const NeedleMeterStyle& style, const NeedleColours& colours,
+                               ImFont* const font, ImFont* const legendFont)
+{
+    ImDrawList* const dl = ctx.dl;
+    const float width = br.x - tl.x;
+    const float height = br.y - tl.y;
+    const float inset = ctx.s(style.bezelInset);
+    if (width < inset * 2.0f + 4.0f || height < inset * 2.0f + 4.0f)
+        return;
+
+    const bool showLabels = !(width < ctx.s(style.labelMinWidth));
+    const float corner = std::min(ctx.s(style.rounding), std::min(width, height) * 0.06f);
+    const ImVec2 faceTl(tl.x + inset, tl.y + inset);
+    const ImVec2 faceBr(br.x - inset, br.y - inset);
+
+    if (style.bezel != 0)
+    {
+        dl->AddRectFilled(tl, br, style.bezel, corner);
+        dl->AddRectFilled(ImVec2(tl.x + ctx.s(1.0f), tl.y + ctx.s(1.0f)), ImVec2(br.x - ctx.s(1.0f), br.y - ctx.s(1.0f)),
+                          colours.bezelInner, corner * 0.85f);
+    }
+
+    // The arc is fitted to the face: as wide as leaves room for the numbers past its
+    // ends, and low enough to leave a band above it for the numbers over its ticks.
+    // Without numbers it widens into the room they would have taken.
+    const float halfSweep = std::max(std::fabs(style.startAngle), std::fabs(style.endAngle)) * kDegToRad;
+    const ImVec2 safeTl(tl.x + ctx.s(6.0f), tl.y + ctx.s(4.0f));
+    const ImVec2 safeBr(br.x - ctx.s(6.0f), br.y - ctx.s(4.0f));
+    const float margin = showLabels ? ctx.s(14.0f) : ctx.s(2.0f);
+    const float byWidth = ((safeBr.x - safeTl.x) * 0.5f - margin) / std::max(0.001f, std::sin(halfSweep));
+    const float byHeight = std::max(ctx.s(1.0f), safeBr.y - safeTl.y - ctx.s(14.0f));
+
+    // A dial smaller than this has no room for its ticks inside the face; the face is drawn
+    // bare rather than the dial forced out over whatever is beside the meter.
+    const bool dialFits = !(std::min(byWidth, byHeight) < ctx.s(10.0f));
+
+    Dial dial;
+    dial.pivot = ImVec2((safeTl.x + safeBr.x) * 0.5f, safeBr.y - ctx.s(4.0f));
+    dial.radius = std::max(ctx.s(1.0f), std::min(byWidth, byHeight));
+    dial.stretch = 1.0f;
+    dial.start = style.startAngle * kDegToRad;
+    dial.end = style.endAngle * kDegToRad;
+    const float radius = dial.radius;
+
+    // Warm cream lit from just above the pivot out to an aged rim, the corners darkened
+    // by a vignette.
+    const ImVec2 glow(dial.pivot.x, dial.pivot.y - radius * 0.35f);
+    const float glowSpan = std::max(1.0f, pointDistance(glow, faceTl));
+    const ImVec2 faceCentre((faceTl.x + faceBr.x) * 0.5f, (faceTl.y + faceBr.y) * 0.5f);
+    const float vignetteSpan = std::max(1.0f, pointDistance(faceCentre, ImVec2(faceTl.x, faceBr.y)));
+    meshRect(dl, faceTl, faceBr, 16, 10, [&](const ImVec2 p) {
+        return underShade(lerpColour(colours.face, colours.faceShade, pointDistance(p, glow) / glowSpan),
+                          0.2f * clamp01(pointDistance(p, faceCentre) / vignetteSpan));
+    });
+
+    // The mesh is square-cornered; the lip of the bezel rounds it off.
+    const float faceRounding = corner * 0.7f;
+    if (style.bezel != 0)
+        dl->AddRect(ImVec2(faceTl.x - ctx.s(0.5f), faceTl.y - ctx.s(0.5f)),
+                    ImVec2(faceBr.x + ctx.s(0.5f), faceBr.y + ctx.s(0.5f)), colours.bezelInner,
+                    faceRounding + ctx.s(0.5f), 0, ctx.s(1.0f));
+
+    // The face set back behind the bezel: a shadow along its top.
+    const ImU32 shadow = withAlpha(IM_COL32(0x12, 0x0d, 0x09, 0xff), 0.45f);
+    dl->AddRectFilledMultiColor(faceTl, ImVec2(faceBr.x, std::min(faceBr.y, faceTl.y + radius * 0.18f)),
+                                shadow, shadow, IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0));
+
+    if (!dialFits)
+        return;
+
+    // Ticks rise from a baseline arc and the numbers stand over them.
+    const float baseline = radius * 0.78f;
+    const float majorLength = radius * 0.12f;
+    const float minorLength = radius * 0.06f;
+    const float stroke = std::max(ctx.s(1.0f), radius * 0.025f);
+
+    if (style.arc)
+        strokeDialArc(dl, dial, baseline, 0.0f, 1.0f, colours.ink, stroke);
+    if (scale.red)
+    {
+        const float redStart = needleDeflection(scale, scale.redFrom);
+        if (redStart < 0.999f)
+            strokeDialArc(dl, dial, baseline, redStart, 1.0f, colours.accent, stroke);
+    }
+
+    const float labelSize = std::min(std::max(radius * 0.13f, ctx.s(6.0f)), ctx.s(11.0f));
+    for (int i = 0; i < scale.tickCount; ++i)
+    {
+        const NeedleTick& tick = scale.ticks[i];
+        const float angle = dialAngle(dial, needleDeflection(scale, tick.value));
+        const bool hot = scale.red && ((scale.maxValue >= scale.minValue) ? tick.value > scale.redFrom
+                                                                         : tick.value < scale.redFrom);
+        const ImU32 colour = hot ? colours.accent : colours.ink;
+
+        dl->AddLine(dialPoint(dial, baseline, angle),
+                    dialPoint(dial, baseline + (tick.major ? majorLength : minorLength), angle), colour,
+                    ctx.s(tick.major ? 1.5f : 1.0f));
+
+        if (showLabels && tick.label != nullptr && font != nullptr)
+        {
+            const ImVec2 top = dialPoint(dial, baseline + majorLength, angle);
+            const ImVec2 extent = font->CalcTextSizeA(labelSize, FLT_MAX, 0.0f, tick.label);
+            dl->AddText(font, labelSize,
+                        ImVec2(std::round(top.x - extent.x * 0.5f), std::round(top.y - ctx.s(1.5f) - extent.y)),
+                        colour, tick.label);
+        }
+    }
+
+    if (showLabels)
+        for (int i = 0; i < scale.innerTickCount; ++i)
+            centredText(dl, font, labelSize * 0.8f,
+                        dialPoint(dial, baseline - labelSize, dialAngle(dial, scale.innerTicks[i].deflection)),
+                        colours.innerInk, scale.innerTicks[i].label);
+
+    const float domeRadius = std::max(ctx.s(4.0f), radius * 0.10f);
+    if (style.hub == NeedleHub::chrome)
+        chromeDome(ctx, dial.pivot, domeRadius);
+
+    float lampRadius = 0.0f;
+    const ImVec2 lamp = peakLampCentre(ctx, faceTl, faceBr, radius, lampRadius);
+    if (style.peakLed)
+        peakWell(ctx, lamp, lampRadius);
+
+    if (showLabels)
+    {
+        const float legendSize = std::min(std::max(radius * 0.18f, ctx.s(10.0f)), ctx.s(18.0f));
+        const float legendBox = legendSize * 1.15f;
+        const float legendY = dial.pivot.y - domeRadius - legendBox * 0.5f - radius * 0.04f;
+        centredText(dl, legendFont, legendSize, ImVec2(dial.pivot.x, legendY), colours.ink, style.legend);
+
+        const float sublegendSize = std::min(std::max(radius * 0.085f, ctx.s(5.0f)), ctx.s(9.0f));
+        centredText(dl, legendFont, sublegendSize,
+                    ImVec2(dial.pivot.x, legendY + legendBox * 0.5f + sublegendSize * 0.7f), colours.innerInk,
+                    style.sublegend);
+    }
+    cornerMarks(ctx, font, labelSize, faceTl, faceBr, style, colours, ctx.s(2.0f));
+
+    // Convex glass over the print: a sheen fading from the top-left corner towards the
+    // centre, and a meniscus along the top.
+    if (style.glass)
+    {
+        const float faceWidth = faceBr.x - faceTl.x;
+        const float faceHeight = faceBr.y - faceTl.y;
+        const ImVec2 axis(faceCentre.x - faceTl.x, faceCentre.y - faceTl.y);
+        const float axisLength = std::max(1.0f, axis.x * axis.x + axis.y * axis.y);
+        const auto sheen = [&](const ImVec2 p) {
+            const float t = clamp01(((p.x - faceTl.x) * axis.x + (p.y - faceTl.y) * axis.y) / axisLength);
+            return withAlpha(IM_COL32(0xff, 0xff, 0xff, 0xff), 0.18f * (1.0f - t));
+        };
+        const ImVec2 corners[3] = { faceTl, ImVec2(faceTl.x + faceWidth * 0.62f, faceTl.y),
+                                    ImVec2(faceTl.x, faceTl.y + faceHeight * 0.62f) };
+        const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+        dl->PrimReserve(3, 3);
+        const unsigned int base = dl->_VtxCurrentIdx;
+        for (int i = 0; i < 3; ++i)
+        {
+            dl->PrimWriteVtx(corners[i], uv, sheen(corners[i]));
+            dl->PrimWriteIdx((ImDrawIdx) (base + (unsigned int) i));
+        }
+        dl->AddLine(ImVec2(faceTl.x + corner, faceTl.y + ctx.s(1.2f)),
+                    ImVec2(faceBr.x - corner, faceTl.y + ctx.s(1.2f)), IM_COL32(0xff, 0xff, 0xff, 0x1f),
+                    ctx.s(1.0f));
+    }
+
+    const float tipRadius = baseline - radius * 0.02f;
+    const float halfWidth = std::max(ctx.s(1.1f), radius * 0.020f);
+    const ImVec2 shadowOffset(ctx.s(1.0f), ctx.s(1.5f));
+    if (reading.hasSecond)
+        drawBlade(dl, dial, dialAngle(dial, reading.second), tipRadius, halfWidth, colours.second, shadowOffset);
+    drawBlade(dl, dial, dialAngle(dial, reading.deflection), tipRadius, halfWidth, colours.needle, shadowOffset);
+    drawHub(ctx, style.hub, dial.pivot, radius, colours);
+
+    if (style.peakLed && reading.peak)
+        peakLight(ctx, lamp, lampRadius);
+}
+
+static void tapeMachineNeedleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 br,
+                                   const NeedleReading& reading, const NeedleScale& scale,
+                                   const NeedleMeterStyle& style, const NeedleColours& colours, ImFont* const font,
+                                   ImFont* const legendFont)
+{
+    ImDrawList* const dl = ctx.dl;
+    const float inset = ctx.s(style.bezelInset);
+    const ImVec2 faceTl(tl.x + inset, tl.y + inset);
+    const ImVec2 faceBr(br.x - inset, br.y - inset);
+
+    if (style.bezel != 0)
+    {
+        // A brass frame: its outer edge, a polished face lit from the top left, and the
+        // dark lip the window sits in.
+        const float rounding = ctx.s(style.rounding);
+        dl->AddRectFilled(tl, br, style.bezel, rounding);
+        const ImVec2 brassTl(tl.x + ctx.s(0.7f), tl.y + ctx.s(0.7f));
+        const ImVec2 brassBr(br.x - ctx.s(0.7f), br.y - ctx.s(0.7f));
+        const ImU32 lit = IM_COL32(0xaa, 0x8e, 0x64, 0xff);
+        const ImU32 dim = IM_COL32(0x78, 0x60, 0x3c, 0xff);
+        const float dx = brassBr.x - brassTl.x;
+        const float dy = brassBr.y - brassTl.y;
+        const float span = std::max(1.0e-3f, dx * dx + dy * dy);
+        dl->AddRectFilledMultiColor(brassTl, brassBr, lit, lerpColour(lit, dim, dx * dx / span), dim,
+                                    lerpColour(lit, dim, dy * dy / span));
+        dl->AddRectFilled(ImVec2(tl.x + ctx.s(1.5f), tl.y + ctx.s(1.5f)), ImVec2(br.x - ctx.s(1.5f), br.y - ctx.s(1.5f)),
+                          colours.bezelInner, rounding * 0.55f);
+    }
+
+    const float faceWidth = faceBr.x - faceTl.x;
+    const float faceHeight = faceBr.y - faceTl.y;
+    if (faceWidth < 4.0f || faceHeight < 4.0f)
+        return;
+
+    dl->AddRectFilledMultiColor(faceTl, faceBr, colours.face, colours.face, colours.faceShade, colours.faceShade);
+
+    // The window is wider than the circle that fits its height, so the arc is that circle
+    // stretched across it.
+    Dial dial;
+    dial.pivot = ImVec2(faceTl.x + faceWidth * 0.5f, faceBr.y - ctx.s(2.5f));
+    dial.radius = std::max(ctx.s(1.0f), faceHeight - ctx.s(5.5f));
+    dial.stretch = std::max(ctx.s(1.0f), faceWidth * 0.44f) / dial.radius;
+    dial.start = style.startAngle * kDegToRad;
+    dial.end = style.endAngle * kDegToRad;
+    const float radius = dial.radius;
+    const float baseline = radius * 0.90f;
+    const bool showLabels = !(br.x - tl.x < ctx.s(style.labelMinWidth));
+
+    if (style.arc)
+        strokeDialArc(dl, dial, baseline, 0.0f, 1.0f, withAlpha(colours.ink, 0.55f), ctx.s(0.9f));
+    if (scale.red)
+    {
+        const float redStart = needleDeflection(scale, scale.redFrom);
+        if (redStart < 0.999f)
+            strokeDialArc(dl, dial, baseline, redStart, 1.0f, colours.accent, ctx.s(1.35f));
+    }
+
+    const float labelSize = std::min(std::max(radius * 0.16f, ctx.s(4.8f)), ctx.s(6.5f));
+    for (int i = 0; i < scale.tickCount; ++i)
+    {
+        const NeedleTick& tick = scale.ticks[i];
+        const float angle = dialAngle(dial, needleDeflection(scale, tick.value));
+        const bool hot = scale.red && ((scale.maxValue >= scale.minValue) ? tick.value > scale.redFrom
+                                                                         : tick.value < scale.redFrom);
+        const ImU32 colour = hot ? colours.accent : colours.ink;
+
+        dl->AddLine(dialPoint(dial, baseline, angle),
+                    dialPoint(dial, baseline + ctx.s(tick.major ? 2.0f : 1.2f), angle), colour,
+                    ctx.s(tick.major ? 0.85f : 0.55f));
+        if (showLabels)
+            centredText(dl, font, labelSize, dialPoint(dial, radius * 0.73f, angle), colour, tick.label);
+    }
+
+    if (showLabels)
+    {
+        for (int i = 0; i < scale.innerTickCount; ++i)
+            centredText(dl, font, labelSize * 0.85f,
+                        dialPoint(dial, radius * 0.55f, dialAngle(dial, scale.innerTicks[i].deflection)),
+                        colours.innerInk, scale.innerTicks[i].label);
+        centredText(dl, legendFont, labelSize + ctx.s(0.5f), ImVec2(dial.pivot.x, dial.pivot.y - radius * 0.42f),
+                    colours.ink, style.legend);
+        centredText(dl, legendFont, labelSize, ImVec2(dial.pivot.x, dial.pivot.y - radius * 0.42f + labelSize * 1.1f),
+                    colours.innerInk, style.sublegend);
+    }
+    cornerMarks(ctx, font, labelSize + ctx.s(0.5f), faceTl, faceBr, style, colours, ctx.s(2.0f));
+
+    if (style.hub == NeedleHub::chrome)
+        chromeDome(ctx, dial.pivot, std::max(ctx.s(4.0f), radius * 0.10f));
+
+    float lampRadius = 0.0f;
+    const ImVec2 lamp = peakLampCentre(ctx, faceTl, faceBr, radius, lampRadius);
+    if (style.peakLed)
+        peakWell(ctx, lamp, lampRadius);
+
+    if (style.glass)
+        dl->AddRectFilledMultiColor(faceTl, ImVec2(faceBr.x, faceTl.y + faceHeight * 0.3f),
+                                    IM_COL32(255, 255, 255, 30), IM_COL32(255, 255, 255, 30),
+                                    IM_COL32(255, 255, 255, 0), IM_COL32(255, 255, 255, 0));
+
+    const float tipRadius = radius * 0.95f;
+    const float halfWidth = std::max(ctx.s(0.45f), radius * 0.015f);
+    const ImVec2 shadowOffset(ctx.s(0.65f), ctx.s(0.5f));
+    if (reading.hasSecond)
+        drawBlade(dl, dial, dialAngle(dial, reading.second), tipRadius, halfWidth, colours.second, shadowOffset);
+    drawBlade(dl, dial, dialAngle(dial, reading.deflection), tipRadius, halfWidth, colours.needle, shadowOffset);
+    drawHub(ctx, style.hub, dial.pivot, radius, colours);
+
+    if (style.peakLed && reading.peak)
+        peakLight(ctx, lamp, lampRadius);
+}
+
+void needleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 br, const float deflection,
+                 const NeedleScale& scale, const NeedleMeterStyle& style)
+{
+    NeedleReading reading;
+    reading.deflection = deflection;
+    needleMeter(ctx, tl, br, reading, scale, style);
+}
+
+void needleMeter(const Context& ctx, const ImVec2 tl, const ImVec2 br, const NeedleReading& reading,
+                 const NeedleScale& scale, const NeedleMeterStyle& style)
+{
+    NeedleColours colours;
+    colours.face = style.face != 0 ? style.face : IM_COL32(0xf0, 0xe7, 0xcd, 0xff);
+    colours.faceShade = style.faceShade != 0 ? style.faceShade : darker(colours.face, 0.12f);
+    colours.ink = style.ink != 0 ? style.ink : IM_COL32(0x26, 0x20, 0x18, 0xff);
+    colours.accent = style.accent != 0 ? style.accent : IM_COL32(0xc4, 0x2a, 0x22, 0xff);
+    colours.needle = style.needle != 0 ? style.needle : colours.ink;
+    colours.second = style.secondNeedle != 0 ? style.secondNeedle : IM_COL32(0x8a, 0x28, 0x28, 0xff);
+    colours.innerInk = style.innerInk != 0 ? style.innerInk : withAlpha(colours.ink, 0.62f);
+    colours.bezelInner = style.bezelInner != 0 ? style.bezelInner : brighter(style.bezel, 0.1f);
+
+    ImFont* const font = style.font != nullptr ? style.font
+                       : (ctx.fonts != nullptr && ctx.fonts->caption != nullptr ? ctx.fonts->caption
+                                                                               : ImGui::GetFont());
+    ImFont* const legendFont = style.legendFont != nullptr ? style.legendFont : font;
+
+    switch (style.kind)
+    {
+    case NeedleFace::plain:
+        plainNeedleMeter(ctx, tl, br, reading, scale, style, colours, font, legendFont);
+        break;
+    case NeedleFace::console:
+        consoleNeedleMeter(ctx, tl, br, reading, scale, style, colours, font, legendFont);
+        break;
+    case NeedleFace::tapeMachine:
+        tapeMachineNeedleMeter(ctx, tl, br, reading, scale, style, colours, font, legendFont);
+        break;
+    }
 }
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -1328,15 +2445,52 @@ FaderResult fader(Context& ctx, const char* const id, const ImVec2 tl, const ImV
     const float trackHeight = std::max(1.0f, trackBottom - trackTop);
     const float centreX = (tl.x + br.x) * 0.5f;
 
-    hitArea(ctx, id, tl, br);
-    if (ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left))
+    const ImGuiIO& io = ImGui::GetIO();
+    DragState* const drag = ctx.drag;
+    result.hovered = hitArea(ctx, id, tl, br);
+    result.rightClicked = rightClickedOn(result.hovered);
+
+    const bool reset = beginGesture(drag, value, range);
+    const bool resetHeld = drag == nullptr && resetHeldWithoutDrag(reset);
+    if (reset)
     {
-        const float norm = clamp01((trackBottom - ImGui::GetIO().MousePos.y) / trackHeight);
-        result.value = range.fromNorm(norm);
+        result.value = defaultValue;
+        result.reset = true;
+    }
+    else if (continueGesture(drag))
+    {
+        const bool fine = fineDragHeld(io);
+        if (fine && !drag->relative)
+        {
+            // From wherever the cap is now, so going fine part way does not jump it.
+            drag->relative = true;
+            drag->travel = clamp01(drag->travel);
+        }
+
+        if (drag->relative)
+        {
+            if (!ImGui::IsItemActivated() && differs(io.MouseDelta.y, 0.0f))
+            {
+                drag->travel -= io.MouseDelta.y / trackHeight * (fine ? 0.25f : 1.0f);
+                drag->moved = true;
+            }
+        }
+        else
+        {
+            drag->travel = clamp01((trackBottom - io.MousePos.y) / trackHeight);
+            drag->moved = true;
+        }
+
+        if (drag->moved)
+            result.value = range.snap(range.fromNorm(drag->travel));
         result.dragging = true;
     }
-    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
-        result.value = defaultValue;
+    else if (drag == nullptr && !resetHeld && ImGui::IsItemActive() && io.MouseDown[ImGuiMouseButton_Left])
+    {
+        // No DragState to hold a gesture in: the cap follows the pointer while it is held.
+        result.value = range.snap(range.fromNorm(clamp01((trackBottom - io.MousePos.y) / trackHeight)));
+        result.dragging = true;
+    }
     result.changed = differs(result.value, value);
 
     const float position = trackBottom - trackHeight * range.toNorm(result.value);
@@ -1417,7 +2571,7 @@ FaderResult fader(Context& ctx, const char* const id, const ImVec2 tl, const ImV
                         IM_COL32(255, 255, 255, 0x35), ctx.s(0.9f));
     }
 
-    if (result.dragging && style.bubble)
+    if (result.dragging && style.bubble && ctx.drag != nullptr)
     {
         if (style.valueText != nullptr)
             std::snprintf(ctx.drag->bubbleText, sizeof(ctx.drag->bubbleText), "%s",
@@ -1471,6 +2625,122 @@ TextFieldResult textField(Context& ctx, const char* const id, const ImVec2 tl, c
         ImGui::PopFont();
     ImGui::PopStyleColor(2);
     ImGui::PopItemWidth();
+    return result;
+}
+
+static void closeEntry(EntryState& entry) noexcept
+{
+    entry.editing = 0;
+    entry.focus = false;
+    entry.edited = false;
+    entry.text[0] = 0;
+}
+
+ValueEntryResult valueEntry(Context& ctx, const char* const id, const ImVec2 tl, const ImVec2 br,
+                            const float value, const char* const readout, const ValueCodec& codec,
+                            const ValueEntryStyle& style)
+{
+    const Theme& theme = *ctx.theme;
+    ValueEntryResult result;
+    result.value = value;
+
+    EntryState* const entry = codec.parse != nullptr ? ctx.entry : nullptr;
+    const int frame = ImGui::GetFrameCount();
+
+    ImGui::PushID(id);
+    const ImGuiID fieldId = ImGui::GetID("##edit");
+
+    if (entry != nullptr && entry->editing == fieldId)
+    {
+        // A field that went undrawn, under a page that turned while it was open, is
+        // abandoned: left open, it would hold the view's keyboard with nothing showing.
+        if (entry->lastFrame < frame - 1)
+        {
+            closeEntry(*entry);
+            result.cancelled = true;
+        }
+        else
+        {
+            const TextFieldResult field = textField(ctx, "##edit", tl, br, entry->text,
+                                                    sizeof(entry->text), entry->focus);
+            result.hovered = ImGui::IsItemHovered();
+            entry->edited = entry->edited || ImGui::IsItemEdited();
+            entry->focus = false;
+            entry->lastFrame = frame;
+            result.editing = true;
+
+            if (field.committed)
+            {
+                // Untouched, the field still holds the readout, which may be rounded for
+                // display: parsing it would move the value with nothing typed. Emptied, it
+                // holds no value, whatever a codec would make of an empty string.
+                float parsed = value;
+                if (entry->edited && entry->text[0] != 0 && codec.parse(entry->text, parsed, codec.user))
+                {
+                    result.value = parsed;
+                    result.committed = true;
+                    result.changed = differs(parsed, value);
+                }
+                closeEntry(*entry);
+                result.editing = false;
+            }
+            else if (field.cancelled)
+            {
+                closeEntry(*entry);
+                result.cancelled = true;
+                result.editing = false;
+            }
+
+            ImGui::PopID();
+            return result;
+        }
+    }
+
+    char formatted[64];
+    const char* shown = readout;
+    if (shown == nullptr)
+    {
+        formatted[0] = 0;
+        if (codec.format != nullptr)
+            codec.format(value, formatted, sizeof(formatted), codec.user);
+        shown = formatted;
+    }
+
+    ++ctx.widgets;
+    ImGui::SetCursorScreenPos(tl);
+    const bool clicked = ImGui::InvisibleButton("##readout", ImVec2(std::max(1.0f, br.x - tl.x),
+                                                                    std::max(1.0f, br.y - tl.y)));
+    result.hovered = ImGui::IsItemHovered();
+
+    if (entry != nullptr && clicked)
+    {
+        entry->editing = fieldId;
+        entry->focus = true;
+        entry->edited = false;
+        entry->lastFrame = frame;
+        std::snprintf(entry->text, sizeof(entry->text), "%s", shown);
+        result.editing = true;
+    }
+
+    if (entry != nullptr && result.hovered)
+        ctx.dl->AddRectFilled(tl, br, IM_COL32(255, 255, 255, ImGui::IsItemActive() ? 30 : 16),
+                              ctx.s(2.0f));
+
+    ImFont* const font = style.font != nullptr ? style.font
+                       : (ctx.fonts != nullptr && ctx.fonts->value != nullptr ? ctx.fonts->value
+                                                                             : ImGui::GetFont());
+    float size = ctx.s(style.fontSize);
+    if (style.minFit < 1.0f)
+    {
+        const float natural = font->CalcTextSizeA(size, FLT_MAX, 0.0f, shown).x;
+        const float room = br.x - tl.x;
+        if (natural > room && natural > 0.0f)
+            size *= std::max(style.minFit, room / natural);
+    }
+    text(ctx, font, size, ImVec2(tl.x, tl.y + (br.y - tl.y - size) * 0.5f), br.x - tl.x,
+         style.colour != 0 ? style.colour : theme.textValue, shown, style.align);
+
+    ImGui::PopID();
     return result;
 }
 

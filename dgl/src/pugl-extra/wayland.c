@@ -3759,6 +3759,8 @@ puglRealize(PuglView* const view)
       return PUGL_REALIZE_FAILED;
     }
     wl_subsurface_set_desync(impl->subsurface);
+    // A new subsurface goes over all of its siblings.
+    impl->stackOrder = ++wimpl->subsurfaceStackings;
     const PuglPoint position = view->positionHints[PUGL_DEFAULT_POSITION];
     if (puglIsValidPosition(position.x, position.y)) {
       impl->parentPosition = position;
@@ -4504,6 +4506,45 @@ puglWaylandSetEmbeddedGeometry(PuglView* const view,
   puglWaylandSetSize(view, impl->requestedLogicalSize);
   puglWaylandQueueConfigure(view);
   puglWaylandQueueFullExpose(view);
+  return PUGL_SUCCESS;
+}
+
+/* A client cannot read the order of a parent's subsurfaces, and wl_subsurface.place_above takes only the
+   parent or a sibling: any other surface is a protocol error that ends the connection. So a subsurface is
+   ordered among the ones this world made on the same parent, by the count of stackings at its last move,
+   negated for a move to the bottom. */
+static PuglStatus
+puglWaylandSetEmbeddedStacking(PuglView* const view, const bool top)
+{
+  PuglInternals* const impl = view->impl;
+  if (!impl->subsurface) {
+    return PUGL_UNSUPPORTED;
+  }
+
+  PuglWorld* const          world = view->world;
+  PuglWorldInternals* const wimpl = world->impl;
+  struct wl_surface*        above = (struct wl_surface*)(uintptr_t)view->parent;
+
+  if (top) {
+    const PuglView* highest = NULL;
+    for (size_t i = 0; i < world->numViews; ++i) {
+      const PuglView* const other = world->views[i];
+      if (other != view && other->parent == view->parent && other->impl->subsurface &&
+          (!highest || other->impl->stackOrder > highest->impl->stackOrder)) {
+        highest = other;
+      }
+    }
+    if (!highest || impl->stackOrder > highest->impl->stackOrder) {
+      return PUGL_SUCCESS;
+    }
+    above = highest->impl->wlSurface;
+    impl->stackOrder = ++wimpl->subsurfaceStackings;
+  } else {
+    impl->stackOrder = -(++wimpl->subsurfaceStackings);
+  }
+
+  wl_subsurface_place_above(impl->subsurface, above);
+  wl_display_flush(wimpl->display);
   return PUGL_SUCCESS;
 }
 

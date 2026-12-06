@@ -268,6 +268,13 @@ bool Window::setEmbeddedVisible(const bool visible)
     return true;
 }
 
+bool Window::setEmbeddedStacking(const EmbeddedStacking stacking)
+{
+    if (!pData->isEmbed || pData->view == nullptr)
+        return false;
+    return puglSetEmbeddedStacking(pData->view, stacking == kEmbeddedStackingTop) == PUGL_SUCCESS;
+}
+
 bool Window::setEmbeddedSurfaceGeometry(const int x, const int y, const uint width, const uint height,
                                        const double userScale)
 {

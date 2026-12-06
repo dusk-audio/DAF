@@ -272,6 +272,68 @@ static int checkEmbeddedGeometry(DGL_NAMESPACE::Application& hostApp, DAF_NAMESP
     return 0;
 }
 
+// A host restacks the children it embeds in its window: an X11 host reads the new order back from the server, and
+// a compositor takes the surfaces the restacking names without a protocol error once the host commits its own.
+static int checkEmbeddedStacking(DGL_NAMESPACE::Application& hostApp, DAF_NAMESPACE::PluginWindow& host)
+{
+    typedef DAF_NAMESPACE::PluginWindow Child;
+
+    DAF_ASSERT_EQUAL(host.setEmbeddedStacking(Child::kEmbeddedStackingBottom), false,
+                     "a toplevel has no siblings to be stacked among");
+
+    if (host.isX11())
+    {
+        Child first(hostApp, host.getNativeWindowHandle());
+        Child second(hostApp, host.getNativeWindowHandle());
+        Child third(hostApp, host.getNativeWindowHandle());
+        Display* const display = static_cast<Display*>(host.nativeDisplay());
+        const ::Window children[3] = { static_cast<::Window>(first.getNativeWindowHandle()),
+                                       static_cast<::Window>(second.getNativeWindowHandle()),
+                                       static_cast<::Window>(third.getNativeWindowHandle()) };
+
+        // the three children in the order the server stacks them, bottom first
+        const auto order = [&]() {
+            std::vector<int> stacked;
+            XSync(display, False);
+            ::Window root = None, parent = None, *tree = nullptr;
+            unsigned int count = 0;
+            if (XQueryTree(display, static_cast<::Window>(host.getNativeWindowHandle()), &root, &parent, &tree, &count))
+            {
+                for (unsigned int i = 0; i < count; ++i)
+                    for (int child = 0; child < 3; ++child)
+                        if (tree[i] == children[child])
+                            stacked.push_back(child);
+                XFree(tree);
+            }
+            return stacked;
+        };
+
+        DAF_ASSERT_EQUAL(order() == std::vector<int>({0, 1, 2}), true, "each new X11 child goes over its siblings");
+        DAF_ASSERT_EQUAL(third.setEmbeddedStacking(Child::kEmbeddedStackingBottom), true, "an X11 child goes to the bottom");
+        DAF_ASSERT_EQUAL(order() == std::vector<int>({2, 0, 1}), true, "the bottom is under every sibling");
+        DAF_ASSERT_EQUAL(first.setEmbeddedStacking(Child::kEmbeddedStackingTop), true, "an X11 child goes to the top");
+        DAF_ASSERT_EQUAL(order() == std::vector<int>({2, 1, 0}), true, "the top is over every sibling");
+        return 0;
+    }
+
+    DGL_NAMESPACE::Application app(DGL_NAMESPACE::Application::ExternalWaylandDisplay{host.nativeDisplay()});
+    Child first(app, host.getNativeWindowHandle());
+    Child second(app, host.getNativeWindowHandle());
+    Child third(app, host.getNativeWindowHandle());
+    DAF_ASSERT_NOT_EQUAL(third.getNativeWindowHandle(), uintptr_t(0), "the borrowed children realize");
+    DAF_ASSERT_EQUAL(third.setEmbeddedStacking(Child::kEmbeddedStackingBottom), true, "a subsurface goes to the bottom");
+    DAF_ASSERT_EQUAL(first.setEmbeddedStacking(Child::kEmbeddedStackingTop), true, "a subsurface goes to the top");
+
+    wl_display* const display = static_cast<wl_display*>(host.nativeDisplay());
+    wl_surface_commit(reinterpret_cast<wl_surface*>(host.getNativeWindowHandle()));
+    wl_event_queue* const fence = wl_display_create_queue(display);
+    DAF_ASSERT_NOT_EQUAL(fence, nullptr, "a queue of the test's own to wait on");
+    const int replies = wl_display_roundtrip_queue(display, fence);
+    wl_event_queue_destroy(fence);
+    DAF_ASSERT_EQUAL(replies >= 0, true, "the compositor takes the parent and the sibling the restacking names");
+    return 0;
+}
+
 #ifdef HAVE_DBUS
 // --------------------------------------------------------------------------------------------------------------------
 // A session bus of the test's own, and the desktop portal's FileChooser on it
@@ -652,6 +714,7 @@ int main()
     DAF_ASSERT_SAFE_EQUAL(win.getScaleFactor(), win.puglScaleFactor(), "the window has pugl's scale factor");
 
     if (checkEmbeddedGeometry(app, win)) return 1;
+    if (checkEmbeddedStacking(app, win)) return 1;
 
     // a portal is handed the window in its own backend's form, never an X11 id for a Wayland window
     const char* const parentHandle = win.getPortalParentHandle();

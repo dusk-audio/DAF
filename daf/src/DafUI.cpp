@@ -430,7 +430,10 @@ UI::~UI()
 {
    #if DAF_UI_USE_WEB_VIEW
     if (uiData->webview != nullptr)
+    {
         webViewDestroy(uiData->webview);
+        uiData->webview = nullptr;
+    }
    #endif
 }
 

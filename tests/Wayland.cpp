@@ -873,6 +873,94 @@ static void testSubsurfaceLifetime()
     }
 }
 
+// wl_subsurface.place_above accepts only the parent or a sibling, and any other surface is a protocol error
+// that ends the connection: restacking names the parent for the bottom and the highest sibling the world made
+// on the same parent for the top, and nothing at all for a view already over every sibling it knows.
+static void testSubsurfaceStacking()
+{
+    ConnectionServer server;
+    wl_display* const display = server.connect();
+    wl_registry* const registry = wl_display_get_registry(display);
+    wl_compositor* compositor = nullptr;
+    const wl_registry_listener listener = {hostGlobal, hostGlobalRemove};
+    assert(wl_registry_add_listener(registry, &listener, &compositor) == 0);
+    assert(wl_display_roundtrip(display) >= 0);
+    assert(compositor);
+    wl_surface* const parent = wl_compositor_create_surface(compositor);
+    wl_surface* const otherParent = wl_compositor_create_surface(compositor);
+    assert(parent && otherParent);
+
+    DGL_NAMESPACE::PuglWorld* const world = puglNewWorldWithWaylandDisplay(PUGL_MODULE, 0, display);
+    assert(world);
+    const auto newView = [world](wl_surface* const surface) {
+        auto* const view = static_cast<wl::PuglView*>(DGL_NAMESPACE::puglNewView(world));
+        assert(view);
+        wl::puglSetMatchingBackendForCurrentBuild(view);
+        if (surface)
+            assert(wl::puglSetParent(view, reinterpret_cast<PuglNativeView>(surface)) == PUGL_SUCCESS);
+        assert(wl::puglSetSizeHint(view, PUGL_DEFAULT_SIZE, 100, 50) == PUGL_SUCCESS);
+        assert(wl::puglSetEventFunc(view, [](DGL_NAMESPACE::PuglView*, const PuglEvent*) {
+            return PUGL_SUCCESS;
+        }) == PUGL_SUCCESS);
+        return view;
+    };
+    const auto embed = [&](wl_surface* const surface) {
+        wl::PuglView* const view = newView(surface);
+        assert(wl::puglRealize(view) == PUGL_SUCCESS && view->impl->subsurface);
+        return view;
+    };
+
+    wl::PuglView* const first = embed(parent);
+    wl::PuglView* const second = embed(parent);
+    wl::PuglView* const third = embed(parent);
+    wl::PuglView* const elsewhere = embed(otherParent);
+    wl::PuglView* const unrealized = newView(parent);
+    wl::PuglView* const unparented = newView(nullptr);
+
+    assert(wl::puglSetEmbeddedStacking(third, false) == PUGL_SUCCESS);
+    assert(wl::puglSetEmbeddedStacking(first, true) == PUGL_SUCCESS);
+    assert(wl::puglSetEmbeddedStacking(first, true) == PUGL_SUCCESS);
+    assert(wl::puglSetEmbeddedStacking(third, true) == PUGL_SUCCESS);
+    assert(wl::puglSetEmbeddedStacking(elsewhere, true) == PUGL_SUCCESS);
+    assert(wl::puglSetEmbeddedStacking(elsewhere, false) == PUGL_SUCCESS);
+    assert(wl::puglSetEmbeddedStacking(unrealized, true) == PUGL_UNSUPPORTED);
+    assert(wl::puglSetEmbeddedStacking(unparented, false) == PUGL_UNSUPPORTED);
+    assert(wl_display_roundtrip(display) >= 0);
+
+    // the host's two surfaces were created first, then each view's surface and its subsurface, in order
+    std::vector<uint32_t> surfaces, subsurfaces;
+    std::vector<std::pair<uint32_t, uint32_t>> placed;
+    for (const auto& request : server.requests())
+    {
+        if (request.type == "wl_compositor" && request.opcode == 0)
+            surfaces.push_back(request.words[0]);
+        else if (request.type == "wl_subcompositor" && request.opcode == 1)
+            subsurfaces.push_back(request.words[0]);
+        else if (request.type == "wl_subsurface" && request.opcode == 2)
+            placed.push_back({request.object, request.words[0]});
+        assert(!(request.type == "wl_subsurface" && request.opcode == 3));
+    }
+    assert(surfaces.size() == 6U && subsurfaces.size() == 4U);
+    const uint32_t parentId = surfaces[0], otherParentId = surfaces[1];
+    const uint32_t firstId = surfaces[2], secondId = surfaces[3];
+    assert(placed.size() == 4U);
+    assert(placed[0] == std::make_pair(subsurfaces[2], parentId));
+    assert(placed[1] == std::make_pair(subsurfaces[0], secondId));
+    assert(placed[2] == std::make_pair(subsurfaces[2], firstId));
+    assert(placed[3] == std::make_pair(subsurfaces[3], otherParentId));
+
+    for (wl::PuglView* const view : {first, second, third, elsewhere, unrealized, unparented})
+        DGL_NAMESPACE::puglFreeView(view);
+    DGL_NAMESPACE::puglFreeWorld(world);
+    assert(wl_display_roundtrip(display) >= 0);
+    wl_surface_destroy(otherParent);
+    wl_surface_destroy(parent);
+    wl_compositor_destroy(compositor);
+    wl_registry_destroy(registry);
+    assert(wl_display_roundtrip(display) >= 0);
+    wl_display_disconnect(display);
+}
+
 } // namespace
 
 int main()
@@ -1015,6 +1103,7 @@ int main()
     testHostPointer();
     testForeignSurface();
     testSubsurfaceLifetime();
+    testSubsurfaceStacking();
     alarm(0);
 
     return 0;
