@@ -1850,6 +1850,49 @@ static int testGeometryStampText()
     return 0;
 }
 
+static void countCallback(const ImDrawList*, const ImDrawCmd*) {}
+
+static int testGeometryStampCallback()
+{
+    // A recording with a callback in it is drawn directly, callback and all, every time.
+    Harness gui;
+    dw::GeometryStamp stamp;
+    int callbacks = 0;
+    gui.frame([&](dw::Context& ctx) {
+        for (int i = 0; i < 2; ++i)
+            stamp.draw(ctx, ImVec2(10.0f * static_cast<float>(i), 0.0f), dw::GeometryStamp::keyOf({ 1.0f }),
+                       [](dw::Context& c, const ImVec2 at) {
+                           c.dl->AddRectFilled(at, ImVec2(at.x + 4.0f, at.y + 4.0f), IM_COL32_WHITE);
+                           c.dl->AddCallback(countCallback, nullptr);
+                       });
+        for (const ImDrawCmd& command : ctx.dl->CmdBuffer)
+            if (command.UserCallback == countCallback)
+                ++callbacks;
+    });
+    DAF_ASSERT_EQUAL(callbacks, 2, "each draw keeps the recording's callback");
+    return 0;
+}
+
+static int testUnreachedItemsTakeNextItemSettings()
+{
+    // Settings made for the next item are taken by a knob or a readout out of the pointer's
+    // reach, not left for the item after it.
+    Harness gui;
+    bool knobLeft = true, readoutLeft = true;
+    gui.move(600.0f, 600.0f);
+    gui.frame([&](dw::Context& ctx) {
+        ImGui::SetNextItemAllowOverlap();
+        dw::knob(ctx, "##knob", ImVec2(100.0f, 100.0f), 20.0f, 0.5f, dw::Range(0.0f, 1.0f), 0.5f);
+        knobLeft = GImGui->NextItemData.ItemFlags != ImGuiItemFlags_None;
+        ImGui::SetNextItemAllowOverlap();
+        dw::valueEntry(ctx, "##entry", ImVec2(200.0f, 90.0f), ImVec2(260.0f, 110.0f), 1.0f, "1.0", dw::ValueCodec());
+        readoutLeft = GImGui->NextItemData.ItemFlags != ImGuiItemFlags_None;
+    });
+    DAF_ASSERT_EQUAL(knobLeft, false, "a knob takes the settings made for it");
+    DAF_ASSERT_EQUAL(readoutLeft, false, "and so does a readout");
+    return 0;
+}
+
 int main()
 {
     int failures = 0;
@@ -1874,6 +1917,8 @@ int main()
     failures += testUnreachedItems();
     failures += testGeometryStamp();
     failures += testGeometryStampText();
+    failures += testGeometryStampCallback();
+    failures += testUnreachedItemsTakeNextItemSettings();
 
     if (failures != 0)
     {

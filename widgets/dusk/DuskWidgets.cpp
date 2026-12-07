@@ -673,12 +673,17 @@ void GeometryStamp::end(Context& ctx, ImDrawList* const target, const std::uint6
 {
     ctx.dl = target;
     // Copied as one block of vertices, a recording has to fit one command: one that changed
-    // the clip or the texture, or ran past what 16-bit indices reach, is drawn directly.
+    // the clip or the texture, added a callback, or ran past what 16-bit indices reach, is
+    // drawn directly.
     int commands = 0;
+    bool callback = false;
     for (const ImDrawCmd& command : scratch->CmdBuffer)
+    {
+        callback = callback || command.UserCallback != nullptr;
         if (command.ElemCount != 0)
             ++commands;
-    direct = commands > 1 || (sizeof(ImDrawIdx) == 2 && scratch->VtxBuffer.Size >= (1 << 16));
+    }
+    direct = callback || commands > 1 || (sizeof(ImDrawIdx) == 2 && scratch->VtxBuffer.Size >= (1 << 16));
     texture = scratch->_CmdHeader.TextureId;
     if (direct)
     {
@@ -777,6 +782,15 @@ static bool hitItem(Context& ctx, const char* const id, const ImVec2 tl, const I
     // toggle the switch that was clicked last.
     clicked = pressed && ImGui::IsMouseReleased(ImGuiMouseButton_Left);
     return ImGui::IsItemHovered();
+}
+
+// Settings a caller made for the next item, such as SetNextItemShortcut() or
+// SetNextItemAllowOverlap(): only a full item takes them, so a knob or a readout with some
+// pending is one even out of the pointer's reach.
+static bool nextItemPending()
+{
+    const ImGuiNextItemData& next = GImGui->NextItemData;
+    return next.HasFlags != ImGuiNextItemDataFlags_None || next.ItemFlags != ImGuiItemFlags_None;
 }
 
 // A knob or a readout the pointer cannot reach this frame takes its place in the layout and
@@ -939,7 +953,7 @@ KnobResult knob(Context& ctx, const char* const id, const ImVec2 centre, const f
     // of knobs would otherwise pay for on every frame.
     const ImGuiID itemId = ImGui::GetID(id);
     if (ImGui::IsMouseHoveringRect(tl, br, false) || ImGui::GetActiveID() == itemId
-        || (drag != nullptr && drag->active == itemId))
+        || (drag != nullptr && drag->active == itemId) || nextItemPending())
     {
         result.hovered = hitArea(ctx, id, tl, br);
         result.rightClicked = rightClickedOn(result.hovered);
@@ -2848,7 +2862,7 @@ ValueEntryResult valueEntry(Context& ctx, const char* const id, const ImVec2 tl,
     // with hundreds of readouts would otherwise pay for on every frame.
     bool clicked = false;
     const ImGuiID readoutId = ImGui::GetID("##readout");
-    if (ImGui::IsMouseHoveringRect(tl, br, false) || ImGui::GetActiveID() == readoutId)
+    if (ImGui::IsMouseHoveringRect(tl, br, false) || ImGui::GetActiveID() == readoutId || nextItemPending())
     {
         ImGui::SetCursorScreenPos(tl);
         clicked = ImGui::InvisibleButton("##readout", ImVec2(std::max(1.0f, br.x - tl.x), std::max(1.0f, br.y - tl.y)));
