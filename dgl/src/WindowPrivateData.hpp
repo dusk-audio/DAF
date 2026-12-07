@@ -121,6 +121,9 @@ struct Window::PrivateData : IdleCallback {
     double scaleFactor;
     uint64_t completedDisplayCount = 0;
 
+    /** The mouse buttons held in this window, one bit per pugl button, from its own button events. */
+    uint32_t heldButtons = 0;
+
     /** Automatic scaling to apply on widgets, implemented internally. */
     bool autoScaling;
     double autoScaleFactor;

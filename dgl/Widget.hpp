@@ -192,6 +192,13 @@ public:
             : BaseEvent(),
               pos(0.0, 0.0),
               absolutePos(0.0, 0.0) {}
+
+        /**
+           Whether this motion says the pointer left the window. The window sends one, with no
+           mouse button held, at a position far off every widget; every widget is offered it,
+           whatever an earlier one returns.
+         */
+        bool leftWindow() const noexcept { return absolutePos.getX() < -1e30; }
     };
 
    /**

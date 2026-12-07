@@ -205,7 +205,7 @@ bool Widget::PrivateData::giveMotionEventForSubWidgets(MotionEvent& ev)
         ev.pos = Point<double>(x - widget->getAbsoluteX() + widget->getMargin().getX(),
                                y - widget->getAbsoluteY() + widget->getMargin().getY());
 
-        if (widget->onMotion(ev))
+        if (widget->onMotion(ev) && ! ev.leftWindow())
             return true;
     }
 
