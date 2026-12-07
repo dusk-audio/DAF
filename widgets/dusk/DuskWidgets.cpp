@@ -553,6 +553,14 @@ bool shortcutsAvailable(const Context& ctx)
         && ImGui::GetTopMostPopupModal() == nullptr;
 }
 
+// A text position on the nearest whole pixel, a half rounding up wherever it lies: the same
+// under a shift by whole pixels, so text a GeometryStamp records at a fraction of a pixel
+// lands where drawing it directly would.
+static float onPixel(const float v)
+{
+    return std::floor(v + 0.5f);
+}
+
 void text(const Context& ctx, ImFont* const font, const float size, const ImVec2 at,
           const float width, const ImU32 colour, const char* const str, const Align align)
 {
@@ -566,7 +574,7 @@ void text(const Context& ctx, ImFont* const font, const float size, const ImVec2
     else if (align == Align::right)
         x = at.x + width - extent.x;
 
-    ctx.dl->AddText(font, size, ImVec2(std::round(x), std::round(at.y)), colour, str);
+    ctx.dl->AddText(font, size, ImVec2(onPixel(x), onPixel(at.y)), colour, str);
 }
 
 void panel(const Context& ctx, const ImVec2 tl, const ImVec2 br, const ImU32 fill,
@@ -844,7 +852,7 @@ void valueBubble(const Context& ctx, const ImVec2 anchor, const char* const str)
     ImDrawList* const dl = ImGui::GetForegroundDrawList();
     dl->AddRectFilled(tl, br, theme.bubbleFill, ctx.s(3.0f));
     dl->AddRect(tl, br, theme.bubbleBorder, ctx.s(3.0f), 0, ctx.s(0.8f));
-    dl->AddText(font, size, ImVec2(std::round(tl.x + padX), std::round(tl.y + padY)),
+    dl->AddText(font, size, ImVec2(onPixel(tl.x + padX), onPixel(tl.y + padY)),
                 theme.bubbleText, str);
 }
 
@@ -1383,8 +1391,8 @@ PillResult modulePill(Context& ctx, const char* const id, const ImVec2 tl, const
         {
             size *= std::max(0.7f, room / natural);
             const float fitted = font->CalcTextSizeA(size, FLT_MAX, 0.0f, label).x;
-            const ImVec2 at(std::round(fitted <= room ? dividerX + (room - fitted) * 0.5f : dividerX),
-                            std::round(tl.y + (rowHeight - size) * 0.5f - ctx.s(1.0f)));
+            const ImVec2 at(onPixel(fitted <= room ? dividerX + (room - fitted) * 0.5f : dividerX),
+                            onPixel(tl.y + (rowHeight - size) * 0.5f - ctx.s(1.0f)));
             const ImVec4 clip(dividerX, tl.y, labelRight, br.y);
             ctx.dl->AddText(font, size, at, ink, label, nullptr, 0.0f, &clip);
         }
@@ -1861,7 +1869,7 @@ static void centredText(ImDrawList* const dl, ImFont* const font, const float si
     if (font == nullptr || str == nullptr || *str == 0)
         return;
     const ImVec2 extent = font->CalcTextSizeA(size, FLT_MAX, 0.0f, str);
-    dl->AddText(font, size, ImVec2(std::round(centre.x - extent.x * 0.5f), std::round(centre.y - extent.y * 0.5f)),
+    dl->AddText(font, size, ImVec2(onPixel(centre.x - extent.x * 0.5f), onPixel(centre.y - extent.y * 0.5f)),
                 colour, str);
 }
 
@@ -2323,7 +2331,7 @@ static void consoleNeedleMeter(const Context& ctx, const ImVec2 tl, const ImVec2
             const ImVec2 top = dialPoint(dial, baseline + majorLength, angle);
             const ImVec2 extent = font->CalcTextSizeA(labelSize, FLT_MAX, 0.0f, tick.label);
             dl->AddText(font, labelSize,
-                        ImVec2(std::round(top.x - extent.x * 0.5f), std::round(top.y - ctx.s(1.5f) - extent.y)),
+                        ImVec2(onPixel(top.x - extent.x * 0.5f), onPixel(top.y - ctx.s(1.5f) - extent.y)),
                         colour, tick.label);
         }
     }

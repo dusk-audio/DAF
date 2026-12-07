@@ -1821,6 +1821,35 @@ static int testGeometryStamp()
     return 0;
 }
 
+static int testGeometryStampText()
+{
+    // Text a stamp copies lands where drawing it directly does, half a pixel before the
+    // recording's origin or after it.
+    for (const float offset : { -0.5f, 0.5f })
+    {
+        Harness text;
+        dw::GeometryStamp labels;
+        bool same = false;
+        text.frame([&](dw::Context& ctx) {
+            const ImVec2 origin(100.0f, 50.0f);
+            const int direct = ctx.dl->VtxBuffer.Size;
+            dw::text(ctx, ctx.fonts->label, 11.0f, ImVec2(origin.x + offset, origin.y + offset), 40.0f, IM_COL32_WHITE,
+                     "Hi", dw::Align::left);
+            const int stamped = ctx.dl->VtxBuffer.Size;
+            labels.draw(ctx, origin, dw::GeometryStamp::keyOf({ offset }), [&](dw::Context& c, const ImVec2 at) {
+                dw::text(c, c.fonts->label, 11.0f, ImVec2(at.x + offset, at.y + offset), 40.0f, IM_COL32_WHITE, "Hi",
+                         dw::Align::left);
+            });
+            same = stamped > direct && ctx.dl->VtxBuffer.Size - stamped == stamped - direct;
+            for (int i = 0; same && i < stamped - direct; ++i)
+                same = approx(ctx.dl->VtxBuffer[direct + i].pos.x, ctx.dl->VtxBuffer[stamped + i].pos.x)
+                    && approx(ctx.dl->VtxBuffer[direct + i].pos.y, ctx.dl->VtxBuffer[stamped + i].pos.y);
+        });
+        DAF_ASSERT_EQUAL(same, true, "a copied label lands on the pixels a drawn one does");
+    }
+    return 0;
+}
+
 int main()
 {
     int failures = 0;
@@ -1844,6 +1873,7 @@ int main()
     failures += testWithoutDragState();
     failures += testUnreachedItems();
     failures += testGeometryStamp();
+    failures += testGeometryStampText();
 
     if (failures != 0)
     {
