@@ -594,7 +594,7 @@ bool ImGuiWidget<BaseWidget>::onMouse(const Widget::MouseEvent& event)
 template <class BaseWidget>
 bool ImGuiWidget<BaseWidget>::onMotion(const Widget::MotionEvent& event)
 {
-    if (BaseWidget::onMotion(event))
+    if (BaseWidget::onMotion(event) && ! event.leftWindow())
         return true;
 
     ImGui::SetCurrentContext(imData->context);
@@ -602,7 +602,10 @@ bool ImGuiWidget<BaseWidget>::onMotion(const Widget::MotionEvent& event)
     ImGuiIO& io(ImGui::GetIO());
     imData->handleModifiers(io, event.mod);
 
-    io.AddMousePosEvent(event.pos.getX(), event.pos.getY());
+    if (event.leftWindow())
+        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+    else
+        io.AddMousePosEvent(event.pos.getX(), event.pos.getY());
     return false;
 }
 

@@ -18,6 +18,7 @@
 #include "TopLevelWidgetPrivateData.hpp"
 
 #include "pugl.hpp"
+#include <cfloat>
 #include <string>
 
 // #define DGL_DEBUG_EVENTS
@@ -1105,7 +1106,7 @@ void Window::PrivateData::onPuglMotion(const Widget::MotionEvent& ev)
     {
         TopLevelWidget* const widget(*rit);
 
-        if (widget->isVisible() && widget->onMotion(ev))
+        if (widget->isVisible() && widget->onMotion(ev) && ! ev.leftWindow())
             break;
     }
 #endif
@@ -1306,6 +1307,13 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
     }
 #endif
 
+    // Kept ahead of the clipboard wait below, which drops button events.
+    if ((event->type == PUGL_BUTTON_PRESS || event->type == PUGL_BUTTON_RELEASE) && event->button.button < 32)
+    {
+        const uint32_t bit = 1u << event->button.button;
+        pData->heldButtons = event->type == PUGL_BUTTON_PRESS ? (pData->heldButtons | bit) : (pData->heldButtons & ~bit);
+    }
+
     // getClipboard() pumps events while it waits, with the Window's code still on the stack
     bool refuseFileDrag = false;
 
@@ -1484,7 +1492,21 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
         break;
     ///< Pointer left view, a #PuglCrossingEvent
     case PUGL_POINTER_OUT:
+    {
+        // The widgets see a pointer that has left as a motion off every widget, at
+        // -FLT_MAX, which Dear ImGui reads as no mouse, so hover and tooltips end. While a
+        // button is held the pointer stays with the drag, whose motion keeps arriving.
+        if (pData->heldButtons != 0)
+            break;
+        Widget::MotionEvent ev;
+        ev.mod   = event->crossing.state;
+        ev.flags = event->crossing.flags;
+        ev.time  = d_roundToUnsignedInt(event->crossing.time * 1000.0);
+        ev.pos   = Point<double>(-FLT_MAX, -FLT_MAX);
+        ev.absolutePos = ev.pos;
+        pData->onPuglMotion(ev);
         break;
+    }
 
     ///< Mouse button pressed, a #PuglButtonEvent
     case PUGL_BUTTON_PRESS:
