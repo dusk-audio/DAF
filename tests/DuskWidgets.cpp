@@ -1737,6 +1737,90 @@ static int testBuildFonts()
 
 // --------------------------------------------------------------------------------------------------------------------
 
+// --------------------------------------------------------------------------------------------------------------------
+// knobs and readouts out of the pointer's reach
+
+static int testUnreachedItems()
+{
+    // A knob or a readout the pointer is not over, with no press holding it, skips the hover
+    // and press bookkeeping but is still the last item, with its own id and rectangle.
+    Harness gui;
+    ImGuiID knobId = 0, knobItem = 0, readoutId = 0, readoutItem = 0;
+    float reach = 0.0f;
+    ImVec2 knobRect;
+    bool knobHovered = true;
+    const auto frame = [&] {
+        gui.frame([&](dw::Context& ctx) {
+            knobId = ImGui::GetID("##knob");
+            dw::knob(ctx, "##knob", ImVec2(100.0f, 100.0f), 20.0f, 0.5f, dw::Range(0.0f, 1.0f), 0.5f);
+            knobItem = ImGui::GetItemID();
+            knobRect = ImGui::GetItemRectMin();
+            knobHovered = ImGui::IsItemHovered();
+            ImGui::PushID("##entry");
+            readoutId = ImGui::GetID("##readout");
+            ImGui::PopID();
+            dw::valueEntry(ctx, "##entry", ImVec2(200.0f, 90.0f), ImVec2(260.0f, 110.0f), 1.0f, "1.0",
+                           dw::ValueCodec());
+            readoutItem = ImGui::GetItemID();
+            reach = ImGui::GetCurrentWindow()->DC.CursorMaxPos.y;
+        });
+    };
+
+    gui.move(600.0f, 600.0f);
+    frame();
+    DAF_ASSERT_EQUAL(knobItem == knobId && readoutItem == readoutId, true,
+                     "out of the pointer's reach, each is still the last item for its caller");
+    DAF_ASSERT_EQUAL(approx(knobRect.x, 80.0f) && approx(knobRect.y, 80.0f) && !knobHovered, true,
+                     "with its own rectangle, and not hovered");
+    DAF_ASSERT_EQUAL(reach >= 119.0f, true, "the window's content still reaches past them");
+    gui.move(100.0f, 100.0f);
+    frame();
+    DAF_ASSERT_EQUAL(knobItem == knobId, true, "a knob under the pointer is one");
+    gui.move(230.0f, 100.0f);
+    frame();
+    DAF_ASSERT_EQUAL(readoutItem == readoutId, true, "and so is a readout");
+    return 0;
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// geometry stamp
+
+static int testGeometryStamp()
+{
+    Harness gui;
+    dw::GeometryStamp stamp;
+    int recordings = 0, first = 0, second = 0;
+    bool held = false;
+    ImVec2 firstAt, secondAt, halfAt;
+    gui.frame([&](dw::Context& ctx) {
+        const auto rectangle = [&](dw::Context& c, const ImVec2 at) {
+            ++recordings;
+            c.dl->AddRectFilled(at, ImVec2(at.x + 10.0f, at.y + 5.0f), IM_COL32_WHITE);
+        };
+        const int before = ctx.dl->VtxBuffer.Size;
+        stamp.draw(ctx, ImVec2(100.0f, 50.0f), dw::GeometryStamp::keyOf({ 1.0f }), rectangle);
+        first = ctx.dl->VtxBuffer.Size - before;
+        firstAt = ctx.dl->VtxBuffer[before].pos;
+        const int middle = ctx.dl->VtxBuffer.Size;
+        stamp.draw(ctx, ImVec2(200.0f, 70.0f), dw::GeometryStamp::keyOf({ 1.0f }), rectangle);
+        second = ctx.dl->VtxBuffer.Size - middle;
+        secondAt = ctx.dl->VtxBuffer[middle].pos;
+        held = stamp.holds(ctx, ImVec2(200.0f, 70.0f), dw::GeometryStamp::keyOf({ 1.0f }));
+        stamp.draw(ctx, ImVec2(0.0f, 0.0f), dw::GeometryStamp::keyOf({ 2.0f }), rectangle);
+        const int fractional = ctx.dl->VtxBuffer.Size;
+        stamp.draw(ctx, ImVec2(10.5f, 20.25f), dw::GeometryStamp::keyOf({ 2.0f }), rectangle);
+        halfAt = ctx.dl->VtxBuffer[fractional].pos;
+    });
+    DAF_ASSERT_EQUAL(approx(halfAt.x, 10.5f) && approx(halfAt.y, 20.25f), true,
+                     "a fraction of a pixel records anew and lands where it was asked to");
+    DAF_ASSERT_EQUAL(recordings, 3, "a key or a fraction of a pixel it has not seen records");
+    DAF_ASSERT_EQUAL(held, true, "it holds the key it recorded");
+    DAF_ASSERT_EQUAL(first == 4 && second == 4, true, "every draw adds the recorded rectangle");
+    DAF_ASSERT_EQUAL(approx(secondAt.x - firstAt.x, 100.0f) && approx(secondAt.y - firstAt.y, 20.0f), true,
+                     "each at its own origin");
+    return 0;
+}
+
 int main()
 {
     int failures = 0;
@@ -1758,6 +1842,8 @@ int main()
     failures += testTogglePlateTooSmall();
     failures += testBuildFonts();
     failures += testWithoutDragState();
+    failures += testUnreachedItems();
+    failures += testGeometryStamp();
 
     if (failures != 0)
     {

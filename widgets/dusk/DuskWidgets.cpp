@@ -614,6 +614,106 @@ static void drawVectorDome(const Context& ctx, const ImVec2 centre, const float 
     ctx.dl->AddCircle(centre, bodyRadius, IM_COL32(0x0b, 0x0b, 0x0d, 255), 32, 1.0f);
 }
 
+// --------------------------------------------------------------------------------------------------------------------
+// GeometryStamp
+
+std::uint64_t GeometryStamp::keyOf(const std::initializer_list<float> values) noexcept
+{
+    std::uint64_t hash = 1469598103934665603ull;
+    for (const float value : values)
+    {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        hash = (hash ^ bits) * 1099511628211ull;
+    }
+    return hash;
+}
+
+std::uint64_t GeometryStamp::withAtlas(const Context& ctx, const std::uint64_t key, const ImVec2 phase) noexcept
+{
+    const ImDrawListSharedData* const shared = ctx.dl != nullptr ? ctx.dl->_Data : nullptr;
+    const ImVec2 white = shared != nullptr ? shared->TexUvWhitePixel : ImVec2();
+    std::uint64_t texture = 0;
+    if (ctx.dl != nullptr)
+    {
+        const ImTextureID id = ctx.dl->_CmdHeader.TextureId;
+        std::memcpy(&texture, &id, std::min(sizeof(texture), sizeof(id)));
+    }
+    return (key ^ texture * 1099511628211ull) ^ keyOf({ white.x, white.y, phase.x, phase.y });
+}
+
+bool GeometryStamp::holds(const Context& ctx, const ImVec2 origin, const std::uint64_t key) const noexcept
+{
+    const ImVec2 phase(origin.x - std::floor(origin.x), origin.y - std::floor(origin.y));
+    return recorded && recordedKey == withAtlas(ctx, key, phase);
+}
+
+ImDrawList* GeometryStamp::begin(Context& ctx)
+{
+    ImDrawList* const target = ctx.dl;
+    scratch.reset(new ImDrawList(target->_Data));
+    scratch->_ResetForNewFrame();
+    scratch->Flags = target->Flags;
+    scratch->_FringeScale = target->_FringeScale;
+    scratch->PushClipRect(ImVec2(-1.0e6f, -1.0e6f), ImVec2(1.0e6f, 1.0e6f));
+    scratch->PushTextureID(target->_CmdHeader.TextureId);
+    ctx.dl = scratch.get();
+    return target;
+}
+
+void GeometryStamp::end(Context& ctx, ImDrawList* const target, const std::uint64_t key)
+{
+    ctx.dl = target;
+    // Copied as one block of vertices, a recording has to fit one command: one that changed
+    // the clip or the texture, or ran past what 16-bit indices reach, is drawn directly.
+    int commands = 0;
+    for (const ImDrawCmd& command : scratch->CmdBuffer)
+        if (command.ElemCount != 0)
+            ++commands;
+    direct = commands > 1 || (sizeof(ImDrawIdx) == 2 && scratch->VtxBuffer.Size >= (1 << 16));
+    texture = scratch->_CmdHeader.TextureId;
+    if (direct)
+    {
+        vertices.clear();
+        indices.clear();
+    }
+    else
+    {
+        vertices = scratch->VtxBuffer;
+        indices = scratch->IdxBuffer;
+    }
+    scratch.reset();
+    recordedKey = key;
+    recorded = true;
+}
+
+void GeometryStamp::replay(ImDrawList& dl, const ImVec2 origin) const
+{
+    if (indices.Size == 0 || vertices.Size == 0)
+        return;
+    const bool otherTexture = dl._CmdHeader.TextureId != texture;
+    if (otherTexture)
+        dl.PushTextureID(texture);
+    dl.PrimReserve(indices.Size, vertices.Size);
+    const unsigned int base = dl._VtxCurrentIdx;
+    ImDrawVert* vertex = dl._VtxWritePtr;
+    for (const ImDrawVert& source : vertices)
+    {
+        *vertex = source;
+        vertex->pos.x += origin.x;
+        vertex->pos.y += origin.y;
+        ++vertex;
+    }
+    ImDrawIdx* index = dl._IdxWritePtr;
+    for (const ImDrawIdx source : indices)
+        *index++ = static_cast<ImDrawIdx>(base + source);
+    dl._VtxWritePtr = vertex;
+    dl._IdxWritePtr = index;
+    dl._VtxCurrentIdx += static_cast<unsigned int>(vertices.Size);
+    if (otherTexture)
+        dl.PopTextureID();
+}
+
 void drawKnobDome(const Context& ctx, const ImVec2 centre, const float radius,
                   const float norm, const ImU32 fill)
 {
@@ -669,6 +769,20 @@ static bool hitItem(Context& ctx, const char* const id, const ImVec2 tl, const I
     // toggle the switch that was clicked last.
     clicked = pressed && ImGui::IsMouseReleased(ImGuiMouseButton_Left);
     return ImGui::IsItemHovered();
+}
+
+// A knob or a readout the pointer cannot reach this frame takes its place in the layout and
+// becomes the last item, under its own id and rectangle, without the hover and press
+// bookkeeping an item costs: a caller's IsItemHovered() or GetItemRectMin() after it reads
+// it, not the item before.
+static void placeUnreached(const ImGuiID id, const ImVec2 tl, const ImVec2 br)
+{
+    const ImRect bb(tl, ImVec2(std::max(tl.x + 1.0f, br.x), std::max(tl.y + 1.0f, br.y)));
+    ImGui::SetCursorScreenPos(tl);
+    ImGui::ItemSize(bb.GetSize());
+    const ImGuiItemStatusFlags status = ImGui::IsClippedEx(bb, id) ? ImGuiItemStatusFlags_None
+                                                                   : ImGuiItemStatusFlags_Visible;
+    ImGui::SetLastItemData(id, GImGui->CurrentItemFlags, status, bb);
 }
 
 bool hitArea(Context& ctx, const char* const id, const ImVec2 tl, const ImVec2 br)
@@ -812,50 +926,64 @@ KnobResult knob(Context& ctx, const char* const id, const ImVec2 centre, const f
 
     const ImVec2 tl(centre.x - radius, centre.y - radius);
     const ImVec2 br(centre.x + radius, centre.y + radius);
-    result.hovered = hitArea(ctx, id, tl, br);
-    result.rightClicked = rightClickedOn(result.hovered);
+    // A knob the pointer is not over, that no press or drag holds, cannot be turned this
+    // frame: it draws without asking Dear ImGui to track it, which a view with hundreds
+    // of knobs would otherwise pay for on every frame.
+    const ImGuiID itemId = ImGui::GetID(id);
+    if (ImGui::IsMouseHoveringRect(tl, br, false) || ImGui::GetActiveID() == itemId
+        || (drag != nullptr && drag->active == itemId))
+    {
+        result.hovered = hitArea(ctx, id, tl, br);
+        result.rightClicked = rightClickedOn(result.hovered);
 
-    const bool reset = beginGesture(drag, value, range);
-    // A reset owns the rest of its press, the wheel included.
-    const bool resetHeld = drag != nullptr ? drag->active == ImGui::GetItemID() && drag->resetOnly
-                                           : resetHeldWithoutDrag(reset);
-    if (reset)
-    {
-        result.value = defaultValue;
-        result.reset = true;
-    }
-    else if (continueGesture(drag))
-    {
-        // The press frame's delta is the pointer arriving, not the drag.
-        if (!ImGui::IsItemActivated() && differs(io.MouseDelta.y, 0.0f))
+        const bool reset = beginGesture(drag, value, range);
+        // A reset owns the rest of its press, the wheel included.
+        const bool resetHeld = drag != nullptr ? drag->active == ImGui::GetItemID() && drag->resetOnly
+                                               : resetHeldWithoutDrag(reset);
+        if (reset)
         {
-            const float fine = fineDragHeld(io) ? 0.25f : 1.0f;
-            drag->travel -= io.MouseDelta.y / ctx.s(style.dragTravel) * fine;
-            drag->moved = true;
+            result.value = defaultValue;
+            result.reset = true;
         }
-        // Until the pointer moves, a press leaves the value alone: snapping it, or the
-        // round trip through the travel law, would change it with nothing turned.
-        if (drag->moved)
-            result.value = range.snap(range.fromNorm(drag->travel));
-        result.dragging = true;
-    }
+        else if (continueGesture(drag))
+        {
+            // The press frame's delta is the pointer arriving, not the drag.
+            if (!ImGui::IsItemActivated() && differs(io.MouseDelta.y, 0.0f))
+            {
+                const float fine = fineDragHeld(io) ? 0.25f : 1.0f;
+                drag->travel -= io.MouseDelta.y / ctx.s(style.dragTravel) * fine;
+                drag->moved = true;
+            }
+            // Until the pointer moves, a press leaves the value alone: snapping it, or the
+            // round trip through the travel law, would change it with nothing turned.
+            if (drag->moved)
+                result.value = range.snap(range.fromNorm(drag->travel));
+            result.dragging = true;
+        }
 
-    if (result.hovered && !resetHeld && differs(io.MouseWheel, 0.0f))
-    {
-        // At least one interval per whole notch, as a JUCE slider moves, or a notch smaller
-        // than a step would snap back to where it started and a stepped knob would not turn.
-        const float target = range.fromNorm(range.toNorm(result.value) + io.MouseWheel * style.wheelStep);
-        const float delta = target - result.value;
-        if (differs(delta, 0.0f))
+        if (result.hovered && !resetHeld && differs(io.MouseWheel, 0.0f))
         {
-            const float notches = std::max(1.0f, std::floor(std::fabs(io.MouseWheel)));
-            result.value = range.snap(result.value + std::max(range.interval * notches, std::fabs(delta))
-                                                         * (delta < 0.0f ? -1.0f : 1.0f));
-            // A notch while the knob is held moves the drag with it, or the next frame of
-            // the drag would put the value back.
-            if (result.dragging)
-                drag->travel = range.toNorm(result.value);
+            // At least one interval per whole notch, as a JUCE slider moves, or a notch smaller
+            // than a step would snap back to where it started and a stepped knob would not turn.
+            const float target = range.fromNorm(range.toNorm(result.value) + io.MouseWheel * style.wheelStep);
+            const float delta = target - result.value;
+            if (differs(delta, 0.0f))
+            {
+                const float notches = std::max(1.0f, std::floor(std::fabs(io.MouseWheel)));
+                result.value = range.snap(result.value + std::max(range.interval * notches, std::fabs(delta))
+                                                             * (delta < 0.0f ? -1.0f : 1.0f));
+                // A notch while the knob is held moves the drag with it, or the next frame of
+                // the drag would put the value back.
+                if (result.dragging)
+                    drag->travel = range.toNorm(result.value);
+            }
         }
+
+    }
+    else
+    {
+        ++ctx.widgets;
+        placeUnreached(itemId, tl, br);
     }
 
     result.changed = differs(result.value, value);
@@ -2707,10 +2835,21 @@ ValueEntryResult valueEntry(Context& ctx, const char* const id, const ImVec2 tl,
     }
 
     ++ctx.widgets;
-    ImGui::SetCursorScreenPos(tl);
-    const bool clicked = ImGui::InvisibleButton("##readout", ImVec2(std::max(1.0f, br.x - tl.x),
-                                                                    std::max(1.0f, br.y - tl.y)));
-    result.hovered = ImGui::IsItemHovered();
+    // A readout the pointer is not over, that no press holds, cannot be clicked this frame:
+    // it draws its text without asking Dear ImGui to track a button for it, which a view
+    // with hundreds of readouts would otherwise pay for on every frame.
+    bool clicked = false;
+    const ImGuiID readoutId = ImGui::GetID("##readout");
+    if (ImGui::IsMouseHoveringRect(tl, br, false) || ImGui::GetActiveID() == readoutId)
+    {
+        ImGui::SetCursorScreenPos(tl);
+        clicked = ImGui::InvisibleButton("##readout", ImVec2(std::max(1.0f, br.x - tl.x), std::max(1.0f, br.y - tl.y)));
+        result.hovered = ImGui::IsItemHovered();
+    }
+    else
+    {
+        placeUnreached(readoutId, tl, br);
+    }
 
     if (entry != nullptr && clicked)
     {
