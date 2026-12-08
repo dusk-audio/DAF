@@ -198,14 +198,20 @@ jobs:
         # ports.ubuntu.com (the arm64 archive) is under-resourced and regularly
         # unreachable from GitHub's ARM runners on both IPv6 and IPv4. Swap it
         # for a high-bandwidth mirror (MIT), force IPv4, and retry, so a mirror
-        # hiccup doesn't fail CI. Package list matches the action's
-        # linux-x86_64 setup step, plus the toolchain bits explicitly.
+        # hiccup doesn't fail CI. The last attempt goes back to ports.ubuntu.com:
+        # the mirror can lag a security update, listing packages it does not
+        # serve yet. Package list matches the action's linux-x86_64 setup step,
+        # plus the toolchain bits explicitly.
         run: |
           sudo find /etc/apt/ -type f \( -name "*.list" -o -name "*.sources" \) \
             -exec sed -i 's|ports.ubuntu.com|mirrors.mit.edu|g' {} +
           echo 'Acquire::ForceIPv4 "true";' | sudo tee /etc/apt/apt.conf.d/99force-ipv4 >/dev/null
           ok=0
           for i in 1 2 3; do
+            if [ "$i" = 3 ]; then
+              sudo find /etc/apt/ -type f \( -name "*.list" -o -name "*.sources" \) \
+                -exec sed -i 's|mirrors.mit.edu|ports.ubuntu.com|g' {} +
+            fi
             sudo apt-get update -qq && sudo apt-get install -yqq \
               build-essential cmake pkg-config gperf \
               libasound2-dev libdbus-1-dev libgl1-mesa-dev libglib2.0-dev \

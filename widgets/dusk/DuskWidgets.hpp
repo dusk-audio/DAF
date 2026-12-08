@@ -34,7 +34,11 @@
 
 #include "DearImGui/imgui.h"
 
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <memory>
 
 namespace DuskWidgets {
 
@@ -405,6 +409,63 @@ bool hitArea(Context& ctx, const char* id, ImVec2 tl, ImVec2 br);
 
 // The dome on its own, for a view that wants the picture without the interaction.
 void drawKnobDome(const Context& ctx, ImVec2 centre, float radius, float norm, ImU32 fill);
+
+/**
+   Geometry a view draws the same way frame after frame, such as a dial's ring or a meter's
+   scale, recorded once and copied into the draw list after that.
+
+   draw() records when nothing is recorded yet or `key` differs from the key the recording
+   was made under: `record(ctx, at)` draws through ctx.dl as it would at `at`, and must
+   neither change the clip rectangle nor draw with another texture. Each draw() then adds
+   the recorded vertices to ctx.dl at `origin`: a copy in place of tessellating the paths
+   and laying out the text again. The recording is made at the fraction of a pixel
+   `origin` sits at and moved by whole pixels, so text, which starts on a whole pixel,
+   lands where drawing it directly would put it; that fraction, the draw list's texture
+   and the font atlas's white pixel are part of the key, so another window or a rebuilt
+   atlas records anew.
+ */
+class GeometryStamp
+{
+public:
+    template <typename Record>
+    void draw(Context& ctx, const ImVec2 origin, const std::uint64_t key, Record&& record)
+    {
+        const ImVec2 whole(std::floor(origin.x), std::floor(origin.y));
+        const ImVec2 phase(origin.x - whole.x, origin.y - whole.y);
+        const std::uint64_t full = withAtlas(ctx, key, phase);
+        if (!recorded || full != recordedKey)
+        {
+            ImDrawList* const target = begin(ctx);
+            record(ctx, phase);
+            end(ctx, target, full);
+        }
+        if (direct)
+            record(ctx, origin);
+        else
+            replay(*ctx.dl, whole);
+    }
+
+    // True when the recording drawn at `origin` was made under `key`, for a view that keeps
+    // a few stamps.
+    bool holds(const Context& ctx, ImVec2 origin, std::uint64_t key) const noexcept;
+
+    // A key from the numbers the geometry depends on.
+    static std::uint64_t keyOf(std::initializer_list<float> values) noexcept;
+
+private:
+    static std::uint64_t withAtlas(const Context& ctx, std::uint64_t key, ImVec2 phase) noexcept;
+    ImDrawList* begin(Context& ctx);
+    void end(Context& ctx, ImDrawList* target, std::uint64_t key);
+    void replay(ImDrawList& dl, ImVec2 origin) const;
+
+    std::unique_ptr<ImDrawList> scratch;
+    ImVector<ImDrawVert> vertices;
+    ImVector<ImDrawIdx> indices;
+    ImTextureID texture {};
+    std::uint64_t recordedKey = 0;
+    bool recorded = false;
+    bool direct = false; // a recording too large to copy as one block
+};
 
 // --------------------------------------------------------------------------------------------------------------------
 // widgets
