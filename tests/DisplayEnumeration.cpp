@@ -4,6 +4,10 @@
 #undef NDEBUG
 
 #include "dgl/Application.hpp"
+#ifdef __APPLE__
+# include <CoreFoundation/CoreFoundation.h>
+#endif
+#include "dgl/Display.hpp"
 
 #include <cassert>
 

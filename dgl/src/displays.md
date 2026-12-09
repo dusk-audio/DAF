@@ -1,8 +1,9 @@
 # Displays and DPI
 
-Call `Application::getDisplays()` on the event thread to inspect the current displays, even before
-opening a window. Use `setDisplayChangeCallback()` to refresh saved window placements when the
-display list changes. It runs during `idle()` or `exec()` after native events have been processed.
+Include `dgl/Display.hpp` and call `Application::getDisplays()` on the event thread to inspect
+the current displays, even before opening a window. Use `setDisplayChangeCallback()` to refresh
+saved window placements when the display list changes. It runs during `idle()` or `exec()` after
+native events have been processed.
 
 On X11, Windows, and macOS, display rectangles use the desktop coordinate space of
 `Window::getPosition()`. A valid work area excludes panels and taskbars. On X11 it comes from the

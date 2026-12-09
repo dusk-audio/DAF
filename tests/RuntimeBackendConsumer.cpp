@@ -17,6 +17,7 @@
 // that draws a few frames with OpenGL, on whichever backend the build and the environment give it.
 
 #include "Application.hpp"
+#include "Display.hpp"
 #include "OpenGL.hpp"
 #include "TopLevelWidget.hpp"
 #include "Window.hpp"

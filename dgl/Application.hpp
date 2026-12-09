@@ -18,7 +18,6 @@
 #define DGL_APP_HPP_INCLUDED
 
 #include "Base.hpp"
-#include "Display.hpp"
 #include "WaylandInput.hpp"
 
 #include <cstddef>
@@ -32,6 +31,8 @@ END_NAMESPACE_DAF
 #endif
 
 START_NAMESPACE_DGL
+
+struct DisplayInfo;
 
 // --------------------------------------------------------------------------------------------------------------------
 // build config sentinels
@@ -228,6 +229,7 @@ public:
 
    /**
       Enumerate current displays on this application's windowing system.
+      Include dgl/Display.hpp when calling this method.
       May be called before creating a window, on the event thread.
       Returns an empty list if the platform or connection cannot supply any displays.
       On Wayland, positions, work areas and the identity of the primary display are unavailable.

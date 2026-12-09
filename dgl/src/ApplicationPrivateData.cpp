@@ -15,6 +15,7 @@
  */
 
 #include "ApplicationPrivateData.hpp"
+#include "../Display.hpp"
 #include "../Window.hpp"
 
 #include "pugl.hpp"

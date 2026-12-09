@@ -4,6 +4,7 @@
 #undef NDEBUG
 
 #include "dgl/Application.hpp"
+#include "dgl/Display.hpp"
 #include "dgl/Window.hpp"
 
 #include <cassert>
