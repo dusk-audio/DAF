@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.15)
+project(DafWindowStateTests LANGUAGES CXX)
+enable_testing()
+
+get_filename_component(DAF_ROOT "../.." ABSOLUTE)
+set(DAF_LIBRARIES OFF CACHE BOOL "" FORCE)
+set(DAF_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(DAF_WIDGETS_GALLERY OFF CACHE BOOL "" FORCE)
+add_subdirectory("${DAF_ROOT}" daf)
+daf__add_dgl_opengl(FALSE FALSE FALSE)
+
+add_executable(window-state "${DAF_ROOT}/tests/WindowState.cpp")
+target_compile_features(window-state PRIVATE cxx_std_11)
+target_compile_definitions(window-state PRIVATE DONT_SET_USING_DGL_NAMESPACE)
+target_include_directories(window-state PRIVATE "${DAF_ROOT}")
+target_link_libraries(window-state PRIVATE dgl-opengl dgl-opengl-definitions dgl-system-libs-definitions)
+add_test(NAME window-state COMMAND window-state)
+set_tests_properties(window-state PROPERTIES TIMEOUT 90)

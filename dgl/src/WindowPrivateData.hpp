@@ -121,6 +121,10 @@ struct Window::PrivateData : IdleCallback {
     double scaleFactor;
     uint64_t completedDisplayCount = 0;
 
+    static constexpr PuglViewStyleFlags kWindowStateMask = PUGL_VIEW_STYLE_TALL | PUGL_VIEW_STYLE_WIDE
+                                                       | PUGL_VIEW_STYLE_FULLSCREEN | PUGL_VIEW_STYLE_HIDDEN;
+    PuglViewStyleFlags reportedWindowState = 0u;
+
     /** The mouse buttons held in this window, one bit per pugl button, from its own button events. */
     uint32_t heldButtons = 0;
     uint32_t lastPressedButtonMask = 0;
@@ -136,8 +140,13 @@ struct Window::PrivateData : IdleCallback {
     bool reshapePending;
     uint reshapeWidth, reshapeHeight;
 
+    /** Last content rectangle reported while the top-level window was in its normal state. */
+    Rectangle<int> restoredBounds;
+    bool hasReportedPosition = false;
+
     /** Pugl geometry constraints access. */
     uint minWidth, minHeight;
+    uint maxWidth = 0, maxHeight = 0;
     bool keepAspectRatio;
 
     /** Whether to ignore idle callback requests, useful for temporary windows. */
@@ -257,6 +266,8 @@ struct Window::PrivateData : IdleCallback {
     void updateClickFocus();
 
     void setResizable(bool resizable);
+    Size<uint> scaleGeometrySize(uint width, uint height) const noexcept;
+    void updateGeometryConstraints();
 
     /** Change the scale factor from outside the windowing system, as a plugin host does.
         Rescales an auto-scaling window to match, then calls onScaleFactorChanged.
@@ -288,6 +299,7 @@ struct Window::PrivateData : IdleCallback {
     void runAsModal(bool blockWait);
 
     // pugl events
+    void updateRestoredBounds(const PuglConfigureEvent& configure) noexcept;
     void onPuglConfigure(uint width, uint height);
     void onPuglExpose();
     void onPuglClose();

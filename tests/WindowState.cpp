@@ -1,0 +1,344 @@
+// Copyright (C) 2026 Dusk Audio
+// SPDX-License-Identifier: ISC
+
+#undef NDEBUG
+
+#include "dgl/Application.hpp"
+#include "dgl/Window.hpp"
+
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+
+#ifdef HAVE_X11
+# include <X11/Xatom.h>
+# include <X11/Xlib.h>
+# include <X11/Xutil.h>
+# include <algorithm>
+# include <vector>
+#elif defined(_WIN32)
+# include <windows.h>
+#endif
+
+namespace {
+
+using namespace DGL_NAMESPACE;
+
+enum class State { Restored, Maximized, Fullscreen, Minimized, PartialMaximize };
+
+class StateWindow : public DGL_NAMESPACE::Window
+{
+public:
+    using Window::Window;
+
+    State state() const noexcept
+    {
+        if (isMinimized())
+            return State::Minimized;
+        if (isFullscreen())
+            return State::Fullscreen;
+        if (isMaximized())
+            return State::Maximized;
+        return isRestored() ? State::Restored : State::PartialMaximize;
+    }
+
+    unsigned notifications = 0;
+    State reported = State::Restored;
+
+protected:
+    void onWindowStateChanged() override
+    {
+        reported = state();
+        ++notifications;
+    }
+};
+
+#ifdef HAVE_X11
+// Xvfb has no window manager. Confirm the X11 requests by handling their EWMH and ICCCM messages
+// and publishing the properties the server would deliver after the manager applied them.
+class WindowManager
+{
+public:
+    explicit WindowManager(const uintptr_t id)
+        : display(XOpenDisplay(nullptr)), window(static_cast<::Window>(id))
+    {
+        assert(display);
+        XSelectInput(display, DefaultRootWindow(display), SubstructureNotifyMask);
+        XSync(display, False);
+    }
+
+    ~WindowManager() { XCloseDisplay(display); }
+
+    struct MaximizeChange {
+        Atom flag;
+        long operation;
+    };
+    std::vector<MaximizeChange> maximizeChanges;
+    unsigned iconifyRequests = 0;
+    unsigned activationRequests = 0;
+    bool honorActivation = true;
+    bool iconified = false;
+
+    void idle()
+    {
+        while (XPending(display))
+        {
+            XEvent event;
+            XNextEvent(display, &event);
+            if (event.type == MapNotify && event.xmap.window == window && iconified)
+                setIconified(false);
+            if (event.type != ClientMessage)
+                continue;
+
+            const XClientMessageEvent& message = event.xclient;
+            if (message.window != window)
+                continue;
+            if (message.message_type == atom("_NET_WM_STATE"))
+            {
+                for (int i = 1; i <= 2 && message.data.l[i]; ++i)
+                {
+                    const Atom flag = static_cast<Atom>(message.data.l[i]);
+                    if (flag == atom("_NET_WM_STATE_MAXIMIZED_VERT") || flag == atom("_NET_WM_STATE_MAXIMIZED_HORZ"))
+                        maximizeChanges.push_back({flag, message.data.l[0]});
+                    const auto found = std::find(styles.begin(), styles.end(), flag);
+                    if (message.data.l[0] == 1 && found == styles.end())
+                        styles.push_back(flag);
+                    else if (message.data.l[0] == 0 && found != styles.end())
+                        styles.erase(found);
+                }
+                publishStyle();
+            }
+            else if (message.message_type == atom("WM_CHANGE_STATE"))
+            {
+                assert(message.data.l[0] == IconicState);
+                ++iconifyRequests;
+                if (!iconified)
+                    setIconified(true);
+            }
+            else if (message.message_type == atom("_NET_ACTIVE_WINDOW"))
+            {
+                ++activationRequests;
+                if (honorActivation)
+                    setIconified(false);
+            }
+        }
+    }
+
+    void setFullscreenExternally(const bool fullscreen)
+    {
+        styles.clear();
+        if (fullscreen)
+            styles.push_back(atom("_NET_WM_STATE_FULLSCREEN"));
+        publishStyle();
+    }
+
+    void setIconifiedExternally(const bool value)
+    {
+        setIconified(value);
+        XSync(display, False);
+    }
+
+    bool isMapped() const
+    {
+        XWindowAttributes attrs = {};
+        return XGetWindowAttributes(display, window, &attrs) && attrs.map_state == IsViewable;
+    }
+
+private:
+    Display* const display;
+    const ::Window window;
+    std::vector<Atom> styles;
+
+    Atom atom(const char* name) const { return XInternAtom(display, name, False); }
+
+    void publishStyle()
+    {
+        const Atom property = atom("_NET_WM_STATE");
+        if (styles.empty())
+            XDeleteProperty(display, window, property);
+        else
+            XChangeProperty(display, window, property, XA_ATOM, 32, PropModeReplace,
+                            reinterpret_cast<const unsigned char*>(styles.data()), static_cast<int>(styles.size()));
+        XFlush(display);
+    }
+
+    void setIconified(const bool value)
+    {
+        iconified = value;
+        const long state[] = {iconified ? IconicState : NormalState, 0};
+        const Atom property = atom("WM_STATE");
+        XChangeProperty(display, window, property, property, 32, PropModeReplace,
+                        reinterpret_cast<const unsigned char*>(state), 2);
+        if (iconified)
+            XUnmapWindow(display, window);
+        else
+            XMapWindow(display, window);
+        XFlush(display);
+    }
+};
+#else
+struct WindowManager {
+    explicit WindowManager(uintptr_t) {}
+    void idle() {}
+};
+#endif
+
+template<class Predicate>
+void waitFor(Application& app, WindowManager& manager, const char* label, Predicate condition)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    do {
+        manager.idle();
+        app.idle();
+        if (condition())
+            return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } while (std::chrono::steady_clock::now() < deadline);
+
+    std::fprintf(stderr, "Timed out waiting for %s\n", label);
+    std::abort();
+}
+
+template<class Request>
+void checkTransition(Application& app, WindowManager& manager, StateWindow& window,
+                     const char* label, State expected, Request request)
+{
+    const unsigned previous = window.notifications;
+    request();
+    waitFor(app, manager, label, [&] {
+        return window.notifications > previous && window.reported == expected && window.state() == expected;
+    });
+}
+
+} // namespace
+
+int main()
+{
+    Application app(true);
+    StateWindow window(app);
+    assert(window.getNativeWindowHandle());
+    WindowManager manager(window.getNativeWindowHandle());
+    window.setResizable(true);
+    window.setSize(400, 300);
+    window.show();
+
+    DGL_NAMESPACE::Rectangle<int> normal;
+    waitFor(app, manager, "the normal window bounds", [&] { return window.getRestoredBounds(normal); });
+    assert(window.isRestored());
+
+#ifdef _WIN32
+    const HWND hwnd = reinterpret_cast<HWND>(window.getNativeWindowHandle());
+    WINDOWINFO info = {};
+    info.cbSize = sizeof(info);
+    assert(GetWindowInfo(hwnd, &info));
+    const LONG frameWidth = (info.rcWindow.right - info.rcWindow.left) - (info.rcClient.right - info.rcClient.left);
+    const LONG frameHeight = (info.rcWindow.bottom - info.rcWindow.top) - (info.rcClient.bottom - info.rcClient.top);
+
+    window.setGeometryConstraints(240, 180, false, false);
+    window.setMaximumSize(800, 600);
+    MINMAXINFO limits = {};
+    SendMessageW(hwnd, WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&limits));
+    assert(limits.ptMinTrackSize.x == 240 + frameWidth && limits.ptMinTrackSize.y == 180 + frameHeight);
+    assert(limits.ptMaxTrackSize.x == 800 + frameWidth && limits.ptMaxTrackSize.y == 600 + frameHeight);
+    window.setMaximumSize(0, 0);
+#endif
+
+    checkTransition(app, manager, window, "maximize", State::Maximized, [&] { assert(window.maximize()); });
+    DGL_NAMESPACE::Rectangle<int> saved;
+    assert(window.getRestoredBounds(saved) && saved == normal);
+    checkTransition(app, manager, window, "restore from maximize", State::Restored, [&] { assert(window.restore()); });
+
+    checkTransition(app, manager, window, "fullscreen", State::Fullscreen, [&] { assert(window.setFullscreen(true)); });
+    assert(window.getRestoredBounds(saved) && saved == normal);
+    checkTransition(app, manager, window, "leave fullscreen", State::Restored, [&] { assert(window.setFullscreen(false)); });
+
+    checkTransition(app, manager, window, "minimize", State::Minimized, [&] { assert(window.minimize()); });
+    assert(window.getRestoredBounds(saved) && saved == normal);
+    checkTransition(app, manager, window, "restore from minimize", State::Restored, [&] { assert(window.restore()); });
+
+#ifdef __APPLE__
+    // Queue an explicit exit while AppKit is still entering fullscreen.
+    checkTransition(app, manager, window, "queued fullscreen enter", State::Fullscreen, [&] {
+        assert(window.setFullscreen(true));
+        assert(!window.maximize());
+        assert(window.setFullscreen(false));
+    });
+    waitFor(app, manager, "queued fullscreen exit", [&] {
+        return window.reported == State::Restored && window.isRestored();
+    });
+#endif
+
+#ifdef HAVE_X11
+    // Queue both requests before processing any of the window manager's confirmations.
+    manager.maximizeChanges.clear();
+    const unsigned oldActivations = manager.activationRequests;
+    assert(window.maximize());
+    assert(window.restore());
+    waitFor(app, manager, "back-to-back maximize and restore requests", [&] {
+        return manager.maximizeChanges.size() == 4 && window.isRestored();
+    });
+    const auto& maximizeChanges = manager.maximizeChanges;
+    assert(maximizeChanges[0].operation == 1 && maximizeChanges[1].operation == 1);
+    assert(maximizeChanges[2].operation == 0 && maximizeChanges[3].operation == 0);
+    assert(maximizeChanges[0].flag != maximizeChanges[1].flag);
+    assert(maximizeChanges[2].flag != maximizeChanges[3].flag);
+    assert(manager.activationRequests == oldActivations);
+
+    // Exercise both an EWMH window manager and one that only reacts to the ICCCM map request.
+    for (const bool honorActivation : {true, false})
+    {
+        manager.honorActivation = honorActivation;
+        const unsigned oldIconifies = manager.iconifyRequests;
+        const unsigned previousActivations = manager.activationRequests;
+        assert(window.minimize());
+        assert(window.restore());
+        waitFor(app, manager, "back-to-back minimize and restore requests", [&] {
+            return manager.iconifyRequests == oldIconifies + 1
+                && manager.activationRequests == previousActivations + 1
+                && !manager.iconified && window.isRestored();
+        });
+    }
+
+    // The server has deiconified the window. The app has yet to dispatch that notification.
+    checkTransition(app, manager, window, "minimize before a delayed ICCCM restore", State::Minimized, [&] {
+        assert(window.minimize());
+    });
+    manager.setIconifiedExternally(false);
+    assert(window.isMinimized());
+    const unsigned staleIconifies = manager.iconifyRequests;
+    assert(window.minimize());
+    assert(window.restore());
+    waitFor(app, manager, "restore after a new iconify with cached minimized state", [&] {
+        return manager.iconifyRequests == staleIconifies + 1 && !manager.iconified && window.isRestored();
+    });
+
+    checkTransition(app, manager, window, "minimize before duplicate iconify", State::Minimized, [&] {
+        assert(window.minimize());
+    });
+    const unsigned duplicateIconifies = manager.iconifyRequests;
+    assert(window.minimize());
+    assert(window.restore());
+    assert(window.restore());
+    waitFor(app, manager, "restore after an ignored duplicate iconify", [&] {
+        return manager.iconifyRequests == duplicateIconifies + 1 && !manager.iconified && window.isRestored();
+    });
+    checkTransition(app, manager, window, "window manager minimizes after completed restore", State::Minimized, [&] {
+        manager.setIconifiedExternally(true);
+    });
+    assert(!manager.isMapped());
+    checkTransition(app, manager, window, "restore after window manager minimize", State::Restored, [&] {
+        assert(window.restore());
+    });
+
+    checkTransition(app, manager, window, "window manager fullscreen", State::Fullscreen, [&] {
+        manager.setFullscreenExternally(true);
+    });
+    checkTransition(app, manager, window, "window manager restore", State::Restored, [&] {
+        manager.setFullscreenExternally(false);
+    });
+#endif
+
+    window.close();
+}

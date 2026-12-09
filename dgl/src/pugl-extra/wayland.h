@@ -286,6 +286,7 @@ struct PuglInternalsImpl {
   int       stackOrder;          ///< Subsurface order among its world's siblings, highest on top, negative once lowered
 
   double   scale;                    ///< Scale factor in effect, at least 1.0
+  double   geometryHintScale;        ///< Output scale used to compute the size hints, or zero for fixed pixel hints
   int32_t  bufferScale;              ///< wl_surface buffer scale, 1 when a viewport is used
   uint32_t preferredFractionalScale; ///< Compositor preference in 120ths, 0 if unknown
 

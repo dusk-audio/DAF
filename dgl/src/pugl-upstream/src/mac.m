@@ -16,6 +16,7 @@
 
 #include <mach/mach_time.h>
 
+#include <float.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -199,6 +200,13 @@ nsRectFromPoints(const PuglView* view, const NSRect rect)
                     rect.size.height * scaleFactor);
 }
 
+static double
+desktopPositionScale(const NSScreen* const primaryScreen)
+{
+  const double factor = [primaryScreen backingScaleFactor];
+  return factor > 0.0 ? factor : 1.0;
+}
+
 static NSPoint
 nsPointFromPoints(const PuglView* view, const NSPoint point)
 {
@@ -215,6 +223,8 @@ sizePoints(PuglView* view, const PuglSpan width, const PuglSpan height)
   return NSMakeSize(width / scaleFactor, height / scaleFactor);
 }
 
+static const PuglViewStyleFlags fullscreenStyle = PUGL_VIEW_STYLE_FULLSCREEN;
+
 static PuglViewStyleFlags
 getCurrentViewStyleFlags(PuglView* const view)
 {
@@ -227,19 +237,20 @@ getCurrentViewStyleFlags(PuglView* const view)
            (isResizing ? PUGL_VIEW_STYLE_RESIZING : 0U);
   }
 
-  const NSWindowStyleMask styleMask = [view->impl->window styleMask];
-
-  const bool isFullScreen   = styleMask & NSWindowStyleMaskFullScreen;
+  const bool isFullScreen   = view->impl->fullscreen;
   const bool isMiniaturized = [view->impl->window isMiniaturized];
   const bool isZoomed       = [view->impl->window isZoomed];
   const bool isVisible      = [view->impl->window isVisible];
 
   return (isVisible ? PUGL_VIEW_STYLE_MAPPED : 0U) |
-         (isFullScreen ? PUGL_VIEW_STYLE_FULLSCREEN : 0U) |
+         (isFullScreen ? fullscreenStyle : 0U) |
          (isMiniaturized ? PUGL_VIEW_STYLE_HIDDEN : 0U) |
          (isZoomed ? (PUGL_VIEW_STYLE_TALL | PUGL_VIEW_STYLE_WIDE) : 0U) |
          (isResizing ? PUGL_VIEW_STYLE_RESIZING : 0U);
 }
+
+static PuglStatus
+requestViewStyle(PuglView* view, PuglViewStyleFlags flags, PuglViewStyleFlags requested);
 
 static PuglStatus
 dispatchCurrentChildViewConfiguration(PuglView* const view)
@@ -267,9 +278,21 @@ dispatchCurrentChildViewConfiguration(PuglView* const view)
   return puglDispatchEvent(view, &configureEvent);
 }
 
+@class PuglWindowDelegate;
+
+@interface PuglWindow ()
+- (PuglStatus)dispatchConfirmedConfiguration;
+- (void)applyPendingFullscreenStyle:(id)unused;
+@end
+
 @implementation PuglWindow {
 @public
   PuglView* puglview;
+  PuglWindowDelegate* puglDelegate;
+  bool fullscreenTransition;
+  bool fullscreenTransitionTarget;
+  PuglViewStyleFlags pendingStyle;
+  PuglViewStyleFlags pendingStyleMask;
 }
 
 - (id)initWithContentRect:(NSRect)contentRect
@@ -290,22 +313,27 @@ dispatchCurrentChildViewConfiguration(PuglView* const view)
 
 - (PuglStatus)dispatchCurrentConfiguration
 {
+  // Keep the last confirmed geometry while AppKit animates the transition.
+  return fullscreenTransition ? PUGL_SUCCESS : [self dispatchConfirmedConfiguration];
+}
+
+- (PuglStatus)dispatchConfirmedConfiguration
+{
   if (!puglview || puglview->stage < PUGL_VIEW_STAGE_REALIZED) {
     return PUGL_SUCCESS;
   }
 
-  const NSRect screenFramePt = [[NSScreen mainScreen] frame];
-  const NSRect screenFramePx = nsRectFromPoints(puglview, screenFramePt);
-  const NSRect framePt       = [self frame];
-  const NSRect contentPt     = [self contentRectForFrameRect:framePt];
-  const NSRect contentPx     = nsRectFromPoints(puglview, contentPt);
-  const double screenHeight  = screenFramePx.size.height;
+  NSScreen* const primaryScreen = [[NSScreen screens] firstObject];
+  const double positionScale = desktopPositionScale(primaryScreen);
+  const NSRect contentPt = [self contentRectForFrameRect:[self frame]];
+  const NSRect desktopPt = rectFromScreen(primaryScreen, contentPt);
+  const NSRect contentPx = nsRectFromPoints(puglview, contentPt);
 
   const PuglConfigureEvent ev = {
     PUGL_CONFIGURE,
     0U,
-    (PuglCoord)contentPx.origin.x,
-    (PuglCoord)(screenHeight - contentPx.origin.y - contentPx.size.height),
+    (PuglCoord)(desktopPt.origin.x * positionScale),
+    (PuglCoord)(desktopPt.origin.y * positionScale),
     (PuglSpan)contentPx.size.width,
     (PuglSpan)contentPx.size.height,
     getCurrentViewStyleFlags(puglview),
@@ -315,6 +343,17 @@ dispatchCurrentChildViewConfiguration(PuglView* const view)
   configureEvent.configure = ev;
 
   return puglDispatchEvent(puglview, &configureEvent);
+}
+
+- (void)applyPendingFullscreenStyle:(id)unused
+{
+  (void)unused;
+
+  if (puglview && !fullscreenTransition && pendingStyleMask) {
+    const PuglViewStyleFlags requested = pendingStyleMask;
+    pendingStyleMask = 0U;
+    requestViewStyle(puglview, pendingStyle, requested);
+  }
 }
 
 - (BOOL)canBecomeKeyWindow
@@ -396,11 +435,16 @@ dispatchCurrentChildViewConfiguration(PuglView* const view)
     return;
   }
 
+  PuglWindow* const window = puglview->impl->window;
+  if (window && window->fullscreenTransition) {
+    return;
+  }
+
   const double scaleFactor = viewScaleFactor(puglview);
 
   if (reshaped) {
-    if (puglview->impl->window) {
-      [puglview->impl->window dispatchCurrentConfiguration];
+    if (window) {
+      [window dispatchCurrentConfiguration];
     } else {
       dispatchCurrentChildViewConfiguration(puglview);
     }
@@ -1193,8 +1237,10 @@ flagDiffers(const uint32_t lhs, const uint32_t rhs, const uint32_t mask)
 @interface PuglWindowDelegate : NSObject<NSWindowDelegate>
 
 - (instancetype)initWithPuglWindow:(PuglWindow*)window;
+- (void)detachWindow;
 - (void)beginLiveResize:(NSNotification*)notification;
 - (void)endLiveResize:(NSNotification*)notification;
+- (void)finishFullscreenTransition:(BOOL)success fullscreen:(BOOL)fullscreen;
 
 @end
 
@@ -1211,27 +1257,38 @@ flagDiffers(const uint32_t lhs, const uint32_t rhs, const uint32_t mask)
   return self;
 }
 
+- (void)detachWindow
+{
+  window = nil;
+}
+
 - (void)beginLiveResize:(NSNotification*)notification
 {
   (void)notification;
 
-  window->puglview->resizing = true;
-  [window dispatchCurrentConfiguration];
+  if (window && window->puglview) {
+    window->puglview->resizing = true;
+    [window dispatchCurrentConfiguration];
+  }
 }
 
 - (void)endLiveResize:(NSNotification*)notification
 {
   (void)notification;
 
-  window->puglview->resizing = false;
-  [window dispatchCurrentConfiguration];
+  if (window && window->puglview) {
+    window->puglview->resizing = false;
+    [window dispatchCurrentConfiguration];
+  }
 }
 
 - (BOOL)windowShouldClose:(id)sender
 {
   (void)sender;
 
-  puglDispatchSimpleEvent(window->puglview, PUGL_CLOSE);
+  if (window && window->puglview) {
+    puglDispatchSimpleEvent(window->puglview, PUGL_CLOSE);
+  }
   return YES;
 }
 
@@ -1248,7 +1305,9 @@ flagDiffers(const uint32_t lhs, const uint32_t rhs, const uint32_t mask)
 
   PuglEvent ev  = {{PUGL_FOCUS_IN, 0U}};
   ev.focus.mode = PUGL_CROSSING_NORMAL;
-  puglDispatchEvent(window->puglview, &ev);
+  if (window && window->puglview) {
+    puglDispatchEvent(window->puglview, &ev);
+  }
 }
 
 - (void)windowDidResignKey:(NSNotification*)notification
@@ -1257,7 +1316,9 @@ flagDiffers(const uint32_t lhs, const uint32_t rhs, const uint32_t mask)
 
   PuglEvent ev  = {{PUGL_FOCUS_OUT, 0U}};
   ev.focus.mode = PUGL_CROSSING_NORMAL;
-  puglDispatchEvent(window->puglview, &ev);
+  if (window && window->puglview) {
+    puglDispatchEvent(window->puglview, &ev);
+  }
 }
 
 - (void)windowWillStartLiveResize:(NSNotification*)notification
@@ -1292,25 +1353,98 @@ flagDiffers(const uint32_t lhs, const uint32_t rhs, const uint32_t mask)
 
 - (void)windowWillEnterFullScreen:(NSNotification*)notification
 {
-  [self beginLiveResize:notification];
+  if (window) {
+    window->fullscreenTransition = true;
+    window->fullscreenTransitionTarget = true;
+    [self beginLiveResize:notification];
+  }
 }
 
 - (void)windowDidEnterFullScreen:(NSNotification*)notification
 {
-  [self endLiveResize:notification];
+  (void)notification;
+  [self finishFullscreenTransition:YES fullscreen:YES];
 }
 
 - (void)windowWillExitFullScreen:(NSNotification*)notification
 {
-  [self beginLiveResize:notification];
+  if (window) {
+    window->fullscreenTransition = true;
+    window->fullscreenTransitionTarget = false;
+    [self beginLiveResize:notification];
+  }
 }
 
 - (void)windowDidExitFullScreen:(NSNotification*)notification
 {
-  [self endLiveResize:notification];
+  (void)notification;
+  [self finishFullscreenTransition:YES fullscreen:NO];
+}
+
+- (void)windowDidFailToEnterFullScreen:(NSWindow*)failedWindow
+{
+  (void)failedWindow;
+  [self finishFullscreenTransition:NO fullscreen:NO];
+}
+
+- (void)windowDidFailToExitFullScreen:(NSWindow*)failedWindow
+{
+  (void)failedWindow;
+  [self finishFullscreenTransition:NO fullscreen:NO];
+}
+
+- (void)finishFullscreenTransition:(BOOL)success fullscreen:(BOOL)fullscreen
+{
+  // Dispatching the configure can retire the window and detach this delegate.
+  PuglWindow* const activeWindow = [window retain];
+  if (!activeWindow) {
+    return;
+  }
+
+  [self retain];
+  if (activeWindow->puglview) {
+    if (success) {
+      activeWindow->puglview->impl->fullscreen = fullscreen;
+    } else {
+      // The fullscreen bit is settled after a failure. Keep the other queued changes.
+      activeWindow->pendingStyleMask &= ~fullscreenStyle;
+    }
+    activeWindow->fullscreenTransitionTarget = activeWindow->puglview->impl->fullscreen;
+    activeWindow->puglview->resizing = false;
+    [activeWindow dispatchConfirmedConfiguration];
+  }
+
+  activeWindow->fullscreenTransition = false;
+  if (activeWindow->puglview) {
+    [activeWindow->puglview->impl->drawView setNeedsDisplay:YES];
+    if (activeWindow->pendingStyleMask) {
+      // AppKit must finish this notification before accepting another toggle.
+      [activeWindow performSelector:@selector(applyPendingFullscreenStyle:)
+                         withObject:nil
+                         afterDelay:0];
+    }
+  }
+  [activeWindow release];
+  [self release];
 }
 
 @end
+
+static void
+puglMacDetachWindow(PuglWindow* const window)
+{
+  if (window) {
+    window->puglview = NULL;
+    [NSObject cancelPreviousPerformRequestsWithTarget:window
+                                             selector:@selector(applyPendingFullscreenStyle:)
+                                               object:nil];
+    [window->puglDelegate detachWindow];
+    [window setDelegate:nil];
+    // Retirement can run from a delegate callback. Release it after that callback unwinds.
+    [window->puglDelegate autorelease];
+    window->puglDelegate = nil;
+  }
+}
 
 PuglWorldInternals*
 puglInitWorldInternals(PuglWorldType type, PuglWorldFlags PUGL_UNUSED(flags))
@@ -1380,6 +1514,10 @@ puglApplySizeHint(PuglView* const view, const PuglSizeHint hint)
   const PuglSpan width  = view->sizeHints[hint].width;
   const PuglSpan height = view->sizeHints[hint].height;
   if (!puglIsValidArea(view->sizeHints[hint])) {
+    if (hint == PUGL_MAX_SIZE && !width && !height) {
+      [view->impl->window setContentMaxSize:NSMakeSize(FLT_MAX, FLT_MAX)];
+      return PUGL_SUCCESS;
+    }
     return PUGL_FAILURE;
   }
 
@@ -1454,8 +1592,7 @@ puglRealize(PuglView* view)
   // conversion to points has to use the parent's scale and screen, not the main
   // one's. A top-level window takes the scale of the screen it will be placed
   // on, and is checked against its own once it exists (see below).
-  const NSScreen* const screen      = viewScreen(view);
-  double                scaleFactor = viewScaleFactor(view);
+  const double scaleFactor = viewScaleFactor(view);
 
   // Getting depth from the display mode seems tedious, just set usual values
   puglEnsureHint(view, PUGL_RED_BITS, 8);
@@ -1487,12 +1624,17 @@ puglRealize(PuglView* view)
   const PuglArea  size = puglGetInitialSize(view);
   const PuglPoint pos  = puglGetInitialPosition(view, size);
 
-  // Convert frame to points
-  const NSRect framePx = NSMakeRect(pos.x, pos.y, size.width, size.height);
-  NSRect       framePt = NSMakeRect(framePx.origin.x / scaleFactor,
-                                    framePx.origin.y / scaleFactor,
-                                    framePx.size.width / scaleFactor,
-                                    framePx.size.height / scaleFactor);
+  // Explicit top-level positions are desktop coordinates, independent of the window's backing scale.
+  const PuglPoint defaultPos = view->positionHints[PUGL_DEFAULT_POSITION];
+  const bool hasDesktopPosition = !view->parent &&
+    (view->lastConfigure.type == PUGL_CONFIGURE || puglIsValidPosition(defaultPos.x, defaultPos.y));
+  const NSScreen* const positionScreen = hasDesktopPosition ? [[NSScreen screens] firstObject]
+                                                            : viewScreen(view);
+  const double positionScale = hasDesktopPosition ? desktopPositionScale(positionScreen) : scaleFactor;
+  NSRect framePt = NSMakeRect(pos.x / positionScale,
+                              pos.y / positionScale,
+                              size.width / scaleFactor,
+                              size.height / scaleFactor);
 
   // Create wrapper view to handle input
   impl->lastDispatchedFocus     = false;
@@ -1554,7 +1696,7 @@ puglRealize(PuglView* view)
     }
 
     PuglWindow* window = [[[PuglWindow alloc]
-      initWithContentRect:rectToScreen([NSScreen mainScreen], framePt)
+      initWithContentRect:rectToScreen(positionScreen, framePt)
                 styleMask:style
                   backing:NSBackingStoreBuffered
                     defer:NO] retain];
@@ -1573,8 +1715,8 @@ puglRealize(PuglView* view)
       [window setTitle:titleString];
     }
 
-    ((NSWindow*)window).delegate =
-      [[PuglWindowDelegate alloc] initWithPuglWindow:window];
+    window->puglDelegate = [[PuglWindowDelegate alloc] initWithPuglWindow:window];
+    [window setDelegate:window->puglDelegate];
 
     // From here on every conversion reads the window's own backing scale. If
     // AppKit backed the window differently from the screen predicted above,
@@ -1582,15 +1724,14 @@ puglRealize(PuglView* view)
     // would report the size scaled by the ratio of the two.
     const double windowScaleFactor = viewScaleFactor(view);
     if (windowScaleFactor != scaleFactor) {
-      scaleFactor = windowScaleFactor;
-      framePt     = NSMakeRect(framePx.origin.x / scaleFactor,
-                               framePx.origin.y / scaleFactor,
-                               framePx.size.width / scaleFactor,
-                               framePx.size.height / scaleFactor);
+      framePt.size = NSMakeSize(size.width / windowScaleFactor, size.height / windowScaleFactor);
+      if (!hasDesktopPosition) {
+        framePt.origin = NSMakePoint(pos.x / windowScaleFactor, pos.y / windowScaleFactor);
+      }
     }
 
     // Set window frame
-    const NSRect screenPt = rectToScreen(screen, framePt);
+    const NSRect screenPt = rectToScreen(positionScreen, framePt);
     const NSRect winFrame = [impl->window frameRectForContentRect:screenPt];
     [impl->window setFrame:winFrame display:NO];
 
@@ -1623,6 +1764,7 @@ puglUnrealize(PuglView* const view)
   }
 
   puglDispatchSimpleEvent(view, PUGL_UNREALIZE);
+  puglMacDetachWindow(impl->window);
   [impl->wrapperView detachPuglView];
 
   if (view->backend) {
@@ -1647,6 +1789,7 @@ puglUnrealize(PuglView* const view)
     [impl->window release];
     impl->window = NULL;
   }
+  impl->fullscreen = false;
 
   memset(&view->lastConfigure, 0, sizeof(PuglConfigureEvent));
   return PUGL_SUCCESS;
@@ -1713,7 +1856,8 @@ void
 puglFreeViewInternals(PuglView* view)
 {
   if (view) {
-    if (view->impl && view->impl->wrapperView) {
+    if (view->impl) {
+      puglMacDetachWindow(view->impl->window);
       [view->impl->wrapperView detachPuglView];
     }
     if (view->backend) {
@@ -1771,19 +1915,55 @@ styleIsMaximized(const PuglViewStyleFlags flags)
   return (flags & PUGL_VIEW_STYLE_TALL) && (flags & PUGL_VIEW_STYLE_WIDE);
 }
 
-PuglStatus
-puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
+static PuglStatus
+requestViewStyle(PuglView* const view,
+                 const PuglViewStyleFlags flags,
+                 const PuglViewStyleFlags requested)
 {
-  NSWindow* const          window   = view->impl->window;
-  const PuglViewStyleFlags oldFlags = puglGetViewStyle(view);
+  PuglWindow* const window = view->impl->window;
   if (!window) {
     return PUGL_FAILURE;
   }
 
+  const PuglViewStyleFlags oldFlags = puglGetViewStyle(view);
+  const bool isFullscreen = view->impl->fullscreen;
+  const bool nativeTarget = window->fullscreenTransition ? window->fullscreenTransitionTarget
+                                                         : isFullscreen;
+  const PuglViewStyleFlags nativeStyle = (oldFlags & ~fullscreenStyle) |
+    (nativeTarget ? fullscreenStyle : 0U);
+  const PuglViewStyleFlags pending = (nativeStyle & ~window->pendingStyleMask) |
+    (window->pendingStyle & window->pendingStyleMask);
+  const PuglViewStyleFlags desired = (pending & ~requested) | (flags & requested);
+  const bool fullscreen = desired & fullscreenStyle;
+  const bool newMaximized = styleIsMaximized(desired);
+  if (fullscreen &&
+      (isFullscreen || window->fullscreenTransition || (pending & fullscreenStyle)) &&
+      newMaximized != styleIsMaximized(oldFlags)) {
+    return PUGL_UNSUPPORTED;
+  }
+
+  if (window->fullscreenTransition || window->pendingStyleMask) {
+    window->pendingStyle = (window->pendingStyle & ~requested) | (flags & requested);
+    window->pendingStyleMask |= requested;
+    return PUGL_SUCCESS;
+  }
+
+  if (fullscreen != isFullscreen) {
+    if (fullscreen && (![window isVisible] || [window isMiniaturized])) {
+      return PUGL_BAD_CALL;
+    }
+    window->pendingStyle = flags;
+    window->pendingStyleMask = requested & ~fullscreenStyle;
+    window->fullscreenTransitionTarget = fullscreen;
+    window->fullscreenTransition = true;
+    [window toggleFullScreen:nil];
+    return PUGL_SUCCESS;
+  }
+
   for (uint32_t mask = 1U; mask <= PUGL_MAX_VIEW_STYLE_FLAG; mask <<= 1U) {
     const bool oldValue = oldFlags & mask;
-    const bool newValue = flags & mask;
-    if (oldValue == newValue) {
+    const bool newValue = desired & mask;
+    if (!(requested & mask) || oldValue == newValue) {
       continue;
     }
 
@@ -1791,6 +1971,7 @@ puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
     case PUGL_VIEW_STYLE_MODAL:
     case PUGL_VIEW_STYLE_TALL:
     case PUGL_VIEW_STYLE_WIDE:
+    case PUGL_VIEW_STYLE_FULLSCREEN:
       break;
 
     case PUGL_VIEW_STYLE_HIDDEN:
@@ -1798,12 +1979,6 @@ puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
         [window miniaturize:window];
       } else {
         [window deminiaturize:window];
-      }
-      break;
-
-    case PUGL_VIEW_STYLE_FULLSCREEN:
-      if (newValue != ([window styleMask] & NSFullScreenWindowMask)) {
-        [window toggleFullScreen:nil];
       }
       break;
 
@@ -1824,13 +1999,28 @@ puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
   }
 
   // Handle maximization (MacOS doesn't have tall/wide styles)
-  const bool oldMaximized = styleIsMaximized(oldFlags);
-  const bool newMaximized = styleIsMaximized(flags);
-  if (oldMaximized != newMaximized) {
+  const bool oldMaximized = [window isZoomed];
+  if (!fullscreen && (requested & (PUGL_VIEW_STYLE_TALL | PUGL_VIEW_STYLE_WIDE)) &&
+      oldMaximized != newMaximized) {
     [window zoom:window];
+    [window dispatchCurrentConfiguration];
   }
 
   return PUGL_SUCCESS;
+}
+
+PuglStatus
+puglMacRequestViewStyle(PuglView* const view,
+                        const PuglViewStyleFlags flags,
+                        const PuglViewStyleFlags requested)
+{
+  return requestViewStyle(view, flags, requested);
+}
+
+PuglStatus
+puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
+{
+  return requestViewStyle(view, flags, (PUGL_MAX_VIEW_STYLE_FLAG << 1U) - 1U);
 }
 
 PuglStatus
@@ -2065,20 +2255,21 @@ puglSetWindowPosition(PuglView* const view, const int x, const int y)
 {
   PuglInternals* const impl = view->impl;
 
-  const NSRect framePx =
-    NSMakeRect(x, y, view->lastConfigure.width, view->lastConfigure.height);
-
-  const NSRect framePt = nsRectToPoints(view, framePx);
-
   if (impl->window) {
-    // Adjust top-level window frame
-    const NSRect screenPt = rectToScreen(viewScreen(view), framePt);
-    [impl->window setFrameOrigin:screenPt.origin];
-    return PUGL_SUCCESS;
+    // A saved position uses the primary screen scale, even on a differently scaled display.
+    NSScreen* const primaryScreen = [[NSScreen screens] firstObject];
+    const double positionScale = desktopPositionScale(primaryScreen);
+    NSRect contentPt = [impl->window contentRectForFrameRect:[impl->window frame]];
+    contentPt.origin = NSMakePoint(x / positionScale, y / positionScale);
+    const NSRect screenPt = rectToScreen(primaryScreen, contentPt);
+    const NSRect framePt = [impl->window frameRectForContentRect:screenPt];
+    [impl->window setFrameOrigin:framePt.origin];
+    return [impl->window dispatchCurrentConfiguration];
   }
 
   // Set wrapper view origin
-  [impl->wrapperView setFrameOrigin:framePt.origin];
+  const NSRect contentPt = nsRectToPoints(view, NSMakeRect(x, y, 0, 0));
+  [impl->wrapperView setFrameOrigin:contentPt.origin];
 
   // Dispatch new configuration
   return dispatchCurrentChildViewConfiguration(view);
@@ -2102,15 +2293,14 @@ puglSetWindowSize(PuglView* const view,
   [impl->drawView setFrame:[impl->wrapperView bounds]];
 
   if (impl->window) {
-    const NSRect framePx =
-      NSMakeRect(view->lastConfigure.x, view->lastConfigure.y, width, height);
-    const NSRect framePt  = nsRectToPoints(view, framePx);
-    const NSRect screenPt = rectToScreen(viewScreen(view), framePt);
+    NSRect contentPt = [impl->window contentRectForFrameRect:[impl->window frame]];
+    contentPt.origin.y += contentPt.size.height - frameSizePt.height;
+    contentPt.size = frameSizePt;
 
     // Resize window to fit new content rect
-    const NSRect winFrame = [impl->window frameRectForContentRect:screenPt];
+    const NSRect winFrame = [impl->window frameRectForContentRect:contentPt];
     [impl->window setFrame:winFrame display:NO];
-    [impl->window dispatchCurrentConfiguration];
+    return [impl->window dispatchCurrentConfiguration];
   }
 
   // Dispatch new configuration

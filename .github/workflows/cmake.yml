@@ -264,6 +264,11 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release '-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64'
       - name: Build all
         run: cmake --build build -j "$(sysctl -n hw.logicalcpu)"
+      - name: Test top-level window state
+        run: |
+          cmake -S tests/window-state -B build-window-state -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-window-state -j "$(sysctl -n hw.logicalcpu)"
+          ctest --test-dir build-window-state --output-on-failure
       - name: Package bundles
         run: ./utils/package-osx-bundles.sh
       # the script writes the per-format packages and the product installer to build/, next to bin/
@@ -292,6 +297,11 @@ jobs:
        cmake -S tests/native-file-drag -B build-file-drag -G"Visual Studio 17 2022" -A"x64"
        cmake --build build-file-drag --config Release
        ctest --test-dir build-file-drag -C Release --output-on-failure
+    - name: Test top-level window state
+      run: |
+       cmake -S tests/window-state -B build-window-state -G"Visual Studio 17 2022" -A"x64"
+       cmake --build build-window-state --config Release
+       ctest --test-dir build-window-state -C Release --output-on-failure --no-tests=error
     - name: Show built files
       working-directory: build/bin
       run: tree

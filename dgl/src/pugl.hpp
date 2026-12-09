@@ -102,8 +102,9 @@ void puglRaiseWindow(PuglView* view);
 // its own world made on the same parent, and the order takes effect when the parent is next committed.
 PuglStatus puglSetEmbeddedStacking(PuglView* view, bool top);
 
-// combined puglSetSizeHint using PUGL_MIN_SIZE, PUGL_MIN_ASPECT and PUGL_MAX_ASPECT
-PuglStatus puglSetGeometryConstraints(PuglView* view, uint width, uint height, bool aspect);
+// Apply the minimum, maximum and fixed aspect together, with a zero maximum clearing the limit.
+PuglStatus puglSetGeometryConstraints(PuglView* view, uint width, uint height, bool aspect,
+                                      uint maximumWidth, uint maximumHeight, bool scaleWithOutput);
 
 // set view as resizable (or not) during runtime
 void puglSetResizable(PuglView* view, bool resizable);
@@ -122,6 +123,9 @@ void puglFallbackOnResize(PuglView* view, uint width, uint height);
 // nothing here yet
 
 #elif defined(DAF_OS_MAC)
+
+// Explicit style requests can update a target that is still in transition.
+PuglStatus puglMacRequestViewStyle(PuglView* view, PuglViewStyleFlags flags, PuglViewStyleFlags requested);
 
 // macOS specific, add another view's window as child
 PuglStatus puglMacOSAddChildWindow(PuglView* view, PuglView* child);
@@ -226,6 +230,9 @@ PuglStatus puglX11UpdateWithoutExposures(PuglWorld* world);
 
 // X11 specific, set dialog window type
 void puglX11SetWindowType(const PuglView* view, bool isStandalone);
+
+// Explicit style requests are made even while earlier requests await a configure.
+PuglStatus puglX11RequestViewStyle(PuglView* view, PuglViewStyleFlags flags, PuglViewStyleFlags requested);
 
 // X11 specific, hand a key event no widget used to the window this view is embedded in
 // Core X11 delivers a key to the child under the pointer, so without this an embedded UI

@@ -34,6 +34,10 @@ public:
     }
 
     unsigned decorationChanges = 0;
+    unsigned stateChanges = 0;
+    bool reportedMaximized = false;
+    bool reportedFullscreen = false;
+    bool reportedRestored = false;
     unsigned pointerExits = 0;
     uint32_t lastPressSerial = 0;
     DafDecorationRequest nextRequest = DAF_TEST_MOVE;
@@ -50,6 +54,15 @@ protected:
         assert(mode == DecorationMode::Undecorated);
         assert(getDecorationMode() == mode);
         ++decorationChanges;
+    }
+
+    void onWindowStateChanged() override
+    {
+        assert(!isMinimized());
+        reportedMaximized = isMaximized();
+        reportedFullscreen = isFullscreen();
+        reportedRestored = isRestored();
+        ++stateChanges;
     }
 
     bool onMouse(const MouseEvent& event) override
@@ -121,6 +134,7 @@ void runTest(wl_display* display, wl_proxy* pointer)
         return window.decorationChanges && window.getCompletedDisplayCount();
     });
     assert(window.getDecorationMode() == Window::DecorationMode::Undecorated);
+    assert(window.isRestored() && window.stateChanges == 0);
 
     auto* const surface = reinterpret_cast<wl_surface*>(window.getNativeWindowHandle());
     assert(surface);
@@ -148,14 +162,34 @@ void runTest(wl_display* display, wl_proxy* pointer)
     window.setResizable(false);
     assert(window.maximize());
     waitFor(display, app, "a maximized frame", [&] {
-        return window.isMaximized() && window.getCompletedDisplayCount() > normalFrame;
+        return window.isMaximized() && window.getSize() != normalSize
+            && window.getCompletedDisplayCount() > normalFrame;
     });
+    assert(window.stateChanges == 1 && window.reportedMaximized && !window.reportedRestored);
     assert(window.restore());
     waitFor(display, app, "the restored window size and state", [&] {
         return !window.isMaximized() && window.getSize() == normalSize;
     });
+    assert(window.stateChanges == 2 && !window.reportedMaximized && window.reportedRestored);
+
+    const auto restoredFrame = window.getCompletedDisplayCount();
+    assert(window.setFullscreen(true));
+    waitFor(display, app, "a fullscreen frame", [&] {
+        return window.isFullscreen() && window.getCompletedDisplayCount() > restoredFrame;
+    });
+    assert(window.stateChanges == 3 && window.reportedFullscreen && !window.reportedRestored);
+
+    assert(window.setFullscreen(false));
+    waitFor(display, app, "leaving fullscreen", [&] {
+        return !window.isFullscreen() && window.getSize() == normalSize;
+    });
+    assert(window.stateChanges == 4 && !window.reportedFullscreen && window.reportedRestored);
+
     assert(window.minimize());
+    wl_proxy_marshal_flags(pointer, DAF_TEST_VERIFY_MINIMIZED, nullptr, 1, 0);
     assert(wl_display_roundtrip(display) >= 0);
+    app.idle();
+    assert(!window.isMinimized() && window.stateChanges == 4);
 
     assert(window.decorationChanges == 1);
     window.close();

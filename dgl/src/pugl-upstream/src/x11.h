@@ -24,6 +24,7 @@ typedef struct {
   Atom WM_CLIENT_MACHINE;
   Atom WM_PROTOCOLS;
   Atom WM_DELETE_WINDOW;
+  Atom WM_STATE;
   Atom PUGL_CLIENT_MSG;
   Atom NET_ACTIVE_WINDOW;
   Atom NET_CLOSE_WINDOW;
@@ -95,6 +96,9 @@ struct PuglInternalsImpl {
   int              screen;
   const char*      cursorName;
   bool             mapped;
+  bool             iconified;
+  unsigned long    iconifySerial;
+  unsigned long    restoreSerial;
   struct PuglX11DropTarget* drop;
 };
 

@@ -86,6 +86,98 @@ static void testActivationProtocol()
     }
 }
 
+static void testWindowGeometryInsets()
+{
+    ConnectionServer server;
+    wl_display* const display = server.connect();
+    DGL_NAMESPACE::PuglWorld* const world = puglNewWorldWithWaylandDisplay(PUGL_MODULE, 0, display);
+    assert(world);
+    auto* const view = static_cast<wl::PuglView*>(DGL_NAMESPACE::puglNewView(world));
+    assert(view);
+    wl::puglSetMatchingBackendForCurrentBuild(view);
+    assert(wl::puglSetSizeHint(view, PUGL_DEFAULT_SIZE, 400, 300) == PUGL_SUCCESS);
+    assert(wl::puglSetEventFunc(view, [](DGL_NAMESPACE::PuglView*, const PuglEvent*) {
+        return PUGL_SUCCESS;
+    }) == PUGL_SUCCESS);
+    assert(wl::puglRealize(view) == PUGL_SUCCESS);
+
+    uint32_t maximized = XDG_TOPLEVEL_STATE_MAXIMIZED;
+    wl_array states = {sizeof(maximized), sizeof(maximized), &maximized};
+    auto configureAndCheck = [&](const unsigned serial, const int width, const unsigned maxBufferWidth,
+                                 const unsigned expectedX) {
+        wl::puglWaylandToplevelConfigure(view, view->impl->xdgToplevel, width, 200, &states);
+        wl::puglWaylandSurfaceConfigure(view, view->impl->xdgSurface, serial);
+        assert(view->impl->size.width == maxBufferWidth);
+        wl::puglWaylandApplyGeometry(view);
+        assert(wl_display_roundtrip(display) >= 0);
+
+        std::vector<uint32_t> geometry;
+        for (const auto& request : server.requests())
+            if (request.type == "xdg_surface" && request.opcode == XDG_SURFACE_SET_WINDOW_GEOMETRY)
+                geometry = request.words;
+        const std::vector<uint32_t> expected = {expectedX, 8u, static_cast<uint32_t>(width), 200u};
+        assert(geometry == expected);
+    };
+
+    // The configure leaves room for only six pixels of horizontal decoration.
+    assert(wl::puglWaylandSetWindowGeometryInsets(view, 4, 8, 10, 12) == PUGL_SUCCESS);
+    configureAndCheck(11, INT16_MAX - 6, INT16_MAX, 4);
+
+    // At 2x the logical limit is lower, and the buffer must be divisible by the scale.
+    wl::puglWaylandSurfaceEnter(view, view->impl->wlSurface, view->world->impl->outputs[0].output);
+    assert(wl::puglWaylandSetWindowGeometryInsets(view, ~0u, 8, ~0u, 12) == PUGL_SUCCESS);
+    configureAndCheck(12, INT16_MAX / 2 - 6, INT16_MAX - 1, 6);
+    assert(view->impl->bufferScale == 2);
+
+    // A larger configure needs a lower buffer scale when the compositor has no viewport.
+    configureAndCheck(13, INT16_MAX / 2 + 1, INT16_MAX, INT16_MAX / 2);
+    assert(view->impl->bufferScale == 1);
+
+    assert(wl::puglWaylandSetWindowGeometryInsets(view, 0, 0, 0, 0) == PUGL_SUCCESS);
+    assert(wl::puglSetViewHint(view, PUGL_RESIZABLE, PUGL_TRUE) == PUGL_SUCCESS);
+    wl_array normal = {};
+    const unsigned normalWidth = INT16_MAX / 2 + 1;
+    wl::puglWaylandToplevelConfigure(view, view->impl->xdgToplevel, normalWidth, 300, &normal);
+    wl::puglWaylandSurfaceConfigure(view, view->impl->xdgSurface, 14);
+    assert(view->impl->bufferScale == 1);
+
+    wl::puglWaylandToplevelConfigure(view, view->impl->xdgToplevel, 800, 600, &states);
+    wl::puglWaylandSurfaceConfigure(view, view->impl->xdgSurface, 15);
+    assert(view->impl->bufferScale == 2);
+
+    // A zero width on restore leaves the saved width in effect. It still needs a lower buffer
+    // scale, while the compositor's explicit height takes precedence over the saved height.
+    wl::puglWaylandToplevelConfigure(view, view->impl->xdgToplevel, 0, 350, &normal);
+    wl::puglWaylandSurfaceConfigure(view, view->impl->xdgSurface, 16);
+    assert(view->impl->bufferScale == 1);
+    assert(view->impl->size.width == normalWidth && view->impl->size.height == 350);
+
+    // An odd pixel limit at 2x must be rounded down in both the buffer and the size hints.
+    wl::puglWaylandToplevelConfigure(view, view->impl->xdgToplevel, 600, 300, &normal);
+    wl::puglWaylandSurfaceConfigure(view, view->impl->xdgSurface, 17);
+    assert(view->impl->bufferScale == 2);
+    assert(wl::puglSetSizeHint(view, PUGL_MIN_SIZE, 501, 401) == PUGL_SUCCESS);
+    assert(wl::puglSetSizeHint(view, PUGL_MAX_SIZE, 501, 401) == PUGL_SUCCESS);
+    wl::puglWaylandSurfaceConfigure(view, view->impl->xdgSurface, 18);
+    assert(view->impl->size.width == 500 && view->impl->size.height == 400);
+    assert(wl_display_roundtrip(display) >= 0);
+    std::vector<uint32_t> minimum, maximum;
+    for (const auto& request : server.requests())
+        if (request.type == "xdg_toplevel")
+        {
+            if (request.opcode == XDG_TOPLEVEL_SET_MIN_SIZE)
+                minimum = request.words;
+            else if (request.opcode == XDG_TOPLEVEL_SET_MAX_SIZE)
+                maximum = request.words;
+        }
+    const std::vector<uint32_t> expectedLimit = {250, 200};
+    assert(minimum == expectedLimit && maximum == expectedLimit);
+
+    DGL_NAMESPACE::puglFreeView(view);
+    DGL_NAMESPACE::puglFreeWorld(world);
+    wl_display_disconnect(display);
+}
+
 static void testBorrowedConnection()
 {
     ConnectionServer server;
@@ -1095,6 +1187,7 @@ int main()
     assert(!puglGetWaylandInput(nullptr).data);
     alarm(30); // Bound a broken protocol or an accidental blocking borrowed-world update.
     testActivationProtocol();
+    testWindowGeometryInsets();
     testBorrowedConnection();
     testConnectionOwnership();
     testIndependentSeat();

@@ -48,6 +48,7 @@ struct PuglInternalsImpl {
   PuglWindow*      window;
   NSEvent*         fileDragEvent;
   uint32_t         mods;
+  bool             fullscreen;
   bool             mouseTracked;
   bool             lastDispatchedFocus;
 };

@@ -147,15 +147,21 @@ window geometry. For example, eight logical pixels of shadow around the window w
 `setWindowGeometryInsets(8, 8, 8, 8)`. The next buffer commit sends the inset rectangle via
 `xdg_surface.set_window_geometry`. The window's buffer and pointer coordinates still cover the
 entire surface. The compositor uses the inset rectangle for window placement and resize sizes.
-Insets are clamped to keep at least one logical pixel of geometry per axis and ignored while
-server-side decorations are active. Passing four zeros uses the full surface. The setter returns
-`false` for an embedded window, during drawing, or on other backends.
+Insets are clamped to keep at least one logical pixel of geometry per axis and to fit the
+remaining buffer space around a compositor-configured size. They are ignored while server-side
+decorations are active. Passing four zeros uses the full surface. The setter returns `false`
+for an embedded window, during drawing, or on other backends.
 
-Title-bar buttons can call `Window::minimize()`, `maximize()`, `restore()` and `close()`. Use
-`isMaximized()` to read the compositor-confirmed state when choosing between maximize and restore.
-The compositor's maximized size takes precedence over the application's size hints. Wayland's
-`restore()` requests the normal state after maximizing. To bring back a minimized window, the user
-uses the compositor's window switcher or task list, where available.
+Title-bar buttons can call `Window::minimize()`, `maximize()`, `restore()` and `close()`, and a
+menu or shortcut can call `setFullscreen(bool)`. `isMaximized()` and `isFullscreen()` report the
+compositor-confirmed state. `onWindowStateChanged()` runs during application idle when that
+state changes. The compositor's maximized and fullscreen sizes take precedence over the
+application's size hints. The application can set a maximum normal size with `setMaximumSize()`.
+
+Wayland exposes a request to minimize but has no event or query for the resulting state.
+`isMinimized()` returns `false` on Wayland. `restore()` requests the normal state after
+maximizing or entering fullscreen. To bring back a minimized window, the user uses the
+compositor's window switcher or task list, where available.
 
 
 Redraw pacing
@@ -229,9 +235,12 @@ Known limitations
   host coordination: the compositor gives keyboard focus to the parent, never to a subsurface.
   Plugin formats still use their existing X11 embedding contract.
 
-* **No toplevel positions.** puglSetWindowPosition() returns PUGL_UNSUPPORTED for toplevels, whose
-  configure events report 0,0. Subsurfaces accept and report parent-relative positions.
-  Root-relative pointer coordinates (xRoot/yRoot) are reported as the surface-relative ones.
+* **No toplevel positions.** `Window::getPosition()`, `setPosition()` and `getRestoredBounds()`
+  return `false` for Wayland windows. Both getters leave their output arguments intact.
+  `Window::getRestoredSize()` can still retrieve the last configured normal content size.
+  At the Pugl layer, `puglSetWindowPosition()` returns `PUGL_UNSUPPORTED` for toplevels and
+  configure events report position as (0, 0). Subsurfaces accept and report parent-relative
+  positions. Pointer events report surface-relative coordinates in `xRoot` and `yRoot`.
 
 * **Transient parents only within one process.** puglSetTransientParent() maps to
   xdg_toplevel.set_parent when the handle belongs to another view of this process, and is ignored

@@ -414,13 +414,20 @@ void Window::PrivateData::show()
         isClosed = false;
         appData->oneWindowShown();
 
-#if defined(DAF_OS_WINDOWS)
-        puglWin32ShowCentered(view);
-#elif defined(DAF_OS_MAC)
-        puglMacOSShowCentered(view);
-#else
-        puglShow(view, PUGL_SHOW_RAISE);
+#if defined(DAF_OS_WINDOWS) || defined(DAF_OS_MAC)
+        // A caller restoring saved bounds has already positioned the window.
+        const PuglPoint initialPosition = puglGetPositionHint(view, PUGL_DEFAULT_POSITION);
+        if (initialPosition.x == INT16_MIN || initialPosition.y == INT16_MIN)
+        {
+           #if defined(DAF_OS_WINDOWS)
+            puglWin32ShowCentered(view);
+           #else
+            puglMacOSShowCentered(view);
+           #endif
+        }
+        else
 #endif
+        puglShow(view, PUGL_SHOW_RAISE);
     }
     else
     {
@@ -582,6 +589,32 @@ void Window::PrivateData::setResizable(const bool resizable)
     puglSetResizable(view, resizable);
 }
 
+static uint scaleSizeLimit(const uint limit, const double factor) noexcept
+{
+    return limit != 0 ? d_roundToUnsignedInt(std::max(1.0, std::min<double>(INT16_MAX, limit * factor))) : 0;
+}
+
+Size<uint> Window::PrivateData::scaleGeometrySize(const uint width, const uint height) const noexcept
+{
+    const double factor = autoScaling ? scaleFactor : 1.0;
+    return Size<uint>(scaleSizeLimit(width, factor), scaleSizeLimit(height, factor));
+}
+
+void Window::PrivateData::updateGeometryConstraints()
+{
+    if (view == nullptr)
+        return;
+
+    const Size<uint> minimum = scaleGeometrySize(minWidth, minHeight);
+    const Size<uint> maximum = scaleGeometrySize(maxWidth, maxHeight);
+    const bool scaleWithOutput = autoScaling && maxWidth != 0 && followsPuglScaleFactor
+                              && getenv("DAF_SCALE_FACTOR") == nullptr;
+    puglSetGeometryConstraints(view, minimum.getWidth(), minimum.getHeight(), keepAspectRatio,
+                               maxWidth != 0 ? std::max(maximum.getWidth(), minimum.getWidth()) : 0,
+                               maxHeight != 0 ? std::max(maximum.getHeight(), minimum.getHeight()) : 0,
+                               scaleWithOutput);
+}
+
 // -----------------------------------------------------------------------
 
 bool Window::PrivateData::setScaleFactor(const double newScaleFactor)
@@ -592,10 +625,15 @@ bool Window::PrivateData::setScaleFactor(const double newScaleFactor)
        (Wayland) would put pugl's factor back and report a second change while the window keeps
        the host-scaled size. This applies even when the factor is unchanged: it is still the
        host's choice from here on. */
+    const bool scaleOwnershipChanged = followsPuglScaleFactor;
     followsPuglScaleFactor = false;
 
     if (d_isEqual(scaleFactor, newScaleFactor))
+    {
+        if (scaleOwnershipChanged)
+            updateGeometryConstraints();
         return false;
+    }
 
     const double oldScaleFactor = scaleFactor;
     scaleFactor = newScaleFactor;
@@ -608,10 +646,7 @@ bool Window::PrivateData::setScaleFactor(const double newScaleFactor)
        new factor through onScaleFactorChanged below. */
     if (autoScaling && view != nullptr && minWidth != 0 && minHeight != 0 && d_isNotZero(oldScaleFactor))
     {
-        puglSetGeometryConstraints(view,
-                                   d_roundToUnsignedInt(minWidth * newScaleFactor),
-                                   d_roundToUnsignedInt(minHeight * newScaleFactor),
-                                   keepAspectRatio);
+        updateGeometryConstraints();
 
         const double ratio = newScaleFactor / oldScaleFactor;
         const Size<uint> size(self->getSize());
@@ -637,6 +672,19 @@ const GraphicsContext& Window::PrivateData::getGraphicsContext() const noexcept
 void Window::PrivateData::idleCallback()
 {
     const std::shared_ptr<bool> alive(idleAlive);
+    if (!isEmbed && view != nullptr)
+    {
+        const PuglViewStyleFlags state = puglGetViewStyle(view) & kWindowStateMask;
+        if (reportedWindowState != state)
+        {
+            reportedWindowState = state;
+            // Run after the backend has processed the configure. The callback can close or
+            // destroy the Window without invalidating a view the backend is still using.
+            self->onWindowStateChanged();
+            if (!*alive) return;
+        }
+    }
+
 #ifdef DAF_OS_WINDOWS
     if (isEmbed && grabsFocusOnClick && view != nullptr)
         updateClickFocus();
@@ -855,6 +903,17 @@ void Window::PrivateData::runAsModal(const bool blockWait)
 // -----------------------------------------------------------------------
 // pugl events
 
+void Window::PrivateData::updateRestoredBounds(const PuglConfigureEvent& configure) noexcept
+{
+    if (isEmbed || configure.width == 0 || configure.height == 0)
+        return;
+
+    hasReportedPosition = true;
+
+    if ((configure.style & kWindowStateMask) == 0)
+        restoredBounds.setRectangle(Rectangle<int>(configure.x, configure.y, configure.width, configure.height));
+}
+
 void Window::PrivateData::onPuglConfigure(const uint width, const uint height)
 {
     DAF_SAFE_ASSERT_INT2_RETURN(width > 1 && height > 1, width, height,);
@@ -869,6 +928,8 @@ void Window::PrivateData::onPuglConfigure(const uint width, const uint height)
         if (d_isNotEqual(scaleFactor, nextScaleFactor))
         {
             scaleFactor = nextScaleFactor;
+            if (autoScaling && maxWidth != 0)
+                updateGeometryConstraints();
             self->onScaleFactorChanged(scaleFactor);
         }
     }
@@ -1409,7 +1470,7 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
 
     ///< View configured, a #PuglConfigureEvent
     case PUGL_CONFIGURE:
-        // unused x, y (double)
+        pData->updateRestoredBounds(event->configure);
         pData->onPuglConfigure(event->configure.width, event->configure.height);
         break;
 

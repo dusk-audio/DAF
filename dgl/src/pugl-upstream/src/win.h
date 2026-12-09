@@ -37,9 +37,8 @@ struct PuglInternalsImpl {
   bool            mapped;
   bool            flashing;
   bool            mouseTracked;
-  bool            minimized;
-  bool            maximized;
   bool            fullscreen;
+  bool            changingStyle;
 };
 
 PUGL_API PuglWinPFD

@@ -25,6 +25,7 @@ struct TestPointer {
     uint32_t expected;
     bool sawGeometry;
     bool sawRequest;
+    bool sawMinimized;
 };
 
 static void logRequest(void* data, enum wl_protocol_logger_type direction,
@@ -41,7 +42,13 @@ static void logRequest(void* data, enum wl_protocol_logger_type direction,
         args[0].i == 8 && args[1].i == 12 && args[2].i == 382 && args[3].i == 274)
         test->sawGeometry = true;
 
-    if (test->serial == 0 || strcmp(interface, "xdg_toplevel") != 0)
+    if (strcmp(interface, "xdg_toplevel") != 0)
+        return;
+
+    if (strcmp(name, "set_minimized") == 0)
+        test->sawMinimized = true;
+
+    if (test->serial == 0)
         return;
 
     const char* const names[] = {"move", "resize", "show_window_menu"};
@@ -105,10 +112,20 @@ static void verifyAndRelease(struct wl_client* client, struct wl_resource* contr
     test->serial = 0;
 }
 
+static void verifyMinimized(struct wl_client* client, struct wl_resource* control)
+{
+    (void)client;
+    struct TestPointer* const test = wl_resource_get_user_data(control);
+    if (!test->sawMinimized)
+        wl_resource_post_error(control, 0, "expected xdg_toplevel.set_minimized");
+    test->sawMinimized = false;
+}
+
 static const struct {
     void (*press)(struct wl_client*, struct wl_resource*, struct wl_resource*, uint32_t);
     void (*verifyAndRelease)(struct wl_client*, struct wl_resource*);
-} pointerImplementation = {press, verifyAndRelease};
+    void (*verifyMinimized)(struct wl_client*, struct wl_resource*);
+} pointerImplementation = {press, verifyAndRelease, verifyMinimized};
 
 static void bindPointer(struct wl_client* client, void* data, uint32_t version, uint32_t id)
 {

@@ -209,15 +209,45 @@ public:
     void setWaitingForClipboard(const bool waiting) { pData->waitingForClipboardEvents = waiting; }
     void setModalChild(const bool modal) { pData->modal.child = modal ? pData : nullptr; }
 
+    void reportFullscreenGeometry()
+    {
+        USE_NAMESPACE_DGL;
+        PuglEvent event = {};
+        event.configure = {PUGL_CONFIGURE, 0, 0, 0, 1024, 768,
+                           PUGL_VIEW_STYLE_MAPPED | PUGL_VIEW_STYLE_FULLSCREEN};
+        Window::PrivateData::puglEventCallback(pData->view, &event);
+    }
+
     bool setScaleFactorFromHost(const double scaleFactor)
     {
         return pData->setScaleFactor(scaleFactor);
+    }
+
+    DGL_NAMESPACE::Size<uint> maximumSizeHint() const
+    {
+        USE_NAMESPACE_DGL;
+        const PuglArea max = puglGetSizeHint(pData->view, PUGL_MAX_SIZE);
+        return Size<uint>(max.width, max.height);
     }
 
     bool followsPuglScaleFactor() const
     {
         return pData->followsPuglScaleFactor;
     }
+
+   #ifdef DGL_USING_X11
+    bool runsWithoutX11WindowManager() const
+    {
+        USE_NAMESPACE_DGL;
+        if (! DGL_VIEW_IS_X11(pData->view))
+            return false;
+
+        Display* const display = static_cast<Display*>(puglGetNativeWorld(puglGetWorld(pData->view)));
+        XWindowAttributes root = {};
+        return XGetWindowAttributes(display, DefaultRootWindow(display), &root)
+            && !(root.all_event_masks & SubstructureRedirectMask);
+    }
+   #endif
 
    #ifdef DGL_OPENGL
     bool contextIsCurrent() const
@@ -284,6 +314,57 @@ int main()
         DAF_NAMESPACE::PluginWindow recovered(app, 160, 160, 1.0);
         DAF_ASSERT_NOT_EQUAL(recovered.getNativeWindowHandle(), 0u, "another window can open after failure");
         DAF_ASSERT_EQUAL(survivor.registeredViews(), 2u, "only the two healthy views remain");
+    }
+
+    // Top-level geometry used to save and restore a window across sessions.
+    {
+        Application app(true);
+        DAF_NAMESPACE::PluginWindow win(app, 300, 200, 0.0);
+        using DGL_NAMESPACE::Point;
+        using DGL_NAMESPACE::Rectangle;
+        using DGL_NAMESPACE::Size;
+
+       #if defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+        const bool hasDesktopPosition = true;
+       #else
+        const bool hasDesktopPosition = app.getWindowSystem() == Application::kWindowSystemX11;
+       #endif
+        DAF_ASSERT_EQUAL(win.setPosition(112, 140), hasDesktopPosition, "initial placement support");
+        win.show();
+
+        Size<uint> normalSize;
+        Point<int> position(-1, -1);
+        for (unsigned attempt = 0; attempt < 200; ++attempt)
+        {
+            app.idle();
+            if (win.getRestoredSize(normalSize) && (!hasDesktopPosition || win.getPosition(position)))
+                break;
+            d_msleep(5);
+        }
+
+        DAF_ASSERT_EQUAL(win.getRestoredSize(normalSize), true, "normal configure saves the content size");
+        DAF_ASSERT_EQUAL(win.getPosition(position), hasDesktopPosition, "top-level desktop position support");
+       #ifdef DGL_USING_X11
+        if (win.runsWithoutX11WindowManager())
+            DAF_ASSERT_EQUAL(position == Point<int>(112, 140), true, "X11 preserves the requested position without a window manager");
+       #endif
+        Rectangle<int> bounds(-1, -1, 1, 1);
+        DAF_ASSERT_EQUAL(win.getRestoredBounds(bounds), hasDesktopPosition, "full restored bounds support");
+        DAF_ASSERT_EQUAL(bounds.getPos() == position, true, "bounds carry the position when available");
+        DAF_ASSERT_EQUAL(bounds.getWidth(), hasDesktopPosition ? static_cast<int>(normalSize.getWidth()) : 1,
+                         "bounds carry the normal width when available");
+
+        win.reportFullscreenGeometry();
+        Size<uint> restoredSize;
+        DAF_ASSERT_EQUAL(win.getRestoredSize(restoredSize), true, "normal size is available while fullscreen");
+        DAF_ASSERT_EQUAL(restoredSize == normalSize, true, "fullscreen geometry leaves the normal size intact");
+        if (hasDesktopPosition)
+        {
+            Rectangle<int> restoredBounds;
+            DAF_ASSERT_EQUAL(win.getRestoredBounds(restoredBounds), true, "normal bounds are available while fullscreen");
+            DAF_ASSERT_EQUAL(restoredBounds == bounds, true, "fullscreen geometry leaves the normal bounds intact");
+        }
+        win.close();
     }
 
     // Native drag modal loops can close both the Window and its Application.
@@ -523,6 +604,31 @@ int main()
         DAF_ASSERT_EQUAL(win.getWidth(), 500u, "auto-scaling window grows to the new factor");
         DAF_ASSERT_EQUAL(win.getHeight(), 500u, "auto-scaling window grows to the new factor");
         DAF_ASSERT_EQUAL(win.scaleFactorChanges, 2u, "each change is notified once");
+    }
+
+    // The maximum stays in design units across scale and minimum changes, and can be cleared.
+    {
+        Application app(true);
+
+        DAF_NAMESPACE::PluginWindow win(app, 240, 180, 1.0);
+        win.setGeometryConstraints(120, 90, false, true);
+        win.setMaximumSize(420, 320);
+        DAF_ASSERT_EQUAL(win.maximumSizeHint().getWidth(), 420u, "maximum width reaches Pugl");
+        DAF_ASSERT_EQUAL(win.maximumSizeHint().getHeight(), 320u, "maximum height reaches Pugl");
+
+        win.setScaleFactorFromHost(2.0);
+        DAF_ASSERT_EQUAL(win.maximumSizeHint().getWidth(), 840u, "maximum width scales with the window");
+        DAF_ASSERT_EQUAL(win.maximumSizeHint().getHeight(), 640u, "maximum height scales with the window");
+
+        win.setGeometryConstraints(460, 90, false, true);
+        DAF_ASSERT_EQUAL(win.maximumSizeHint().getWidth(), 920u, "effective maximum cannot fall below minimum");
+        DAF_ASSERT_EQUAL(win.maximumSizeHint().getHeight(), 640u, "the unaffected dimension keeps its maximum");
+        win.setGeometryConstraints(120, 90, false, true);
+        DAF_ASSERT_EQUAL(win.maximumSizeHint().getWidth(), 840u, "lowering minimum recovers the requested maximum");
+
+        win.setMaximumSize(0, 0);
+        DAF_ASSERT_EQUAL(win.maximumSizeHint().getWidth(), 0u, "zero clears the maximum width");
+        DAF_ASSERT_EQUAL(win.maximumSizeHint().getHeight(), 0u, "zero clears the maximum height");
     }
 
     // a window that follows pugl's scale factor stops doing so once the host sets one, so a later
