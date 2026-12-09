@@ -115,8 +115,7 @@ jobs:
         CFLAGS: -Werror
         CXXFLAGS: -Werror
       run: |
-        make -C dgl ../build/libdgl-stub.a USE_WEB_VIEW=false -j5
-        make -C tests ../build/tests/CocoaApplication.stub USE_WEB_VIEW=false -j5
+        make -C tests ../build/tests/CocoaApplication.stub -j5
         ./build/tests/CocoaApplication.stub
     - name: Cocoa file drop target
       if: ${{ runner.os == 'macOS' }}

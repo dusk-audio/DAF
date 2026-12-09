@@ -631,6 +631,8 @@ puglShow(PuglView* view, const PuglShowCommand command)
   return st;
 }
 
+static void puglWinPauseFrameClock(PuglView* view);
+
 PuglStatus
 puglHide(PuglView* view)
 {
@@ -638,6 +640,7 @@ puglHide(PuglView* view)
     return PUGL_BAD_CALL;
   }
 
+  puglWinPauseFrameClock(view);
   ShowWindow(view->impl->hwnd, SW_HIDE);
   return PUGL_SUCCESS;
 }
@@ -1144,6 +1147,8 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
                    NULL,
                    NULL,
                    RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_INTERNALPAINT);
+    } else {
+      puglWinPauseFrameClock(view);
     }
 
     view->impl->mapped = wParam;
@@ -1652,48 +1657,87 @@ struct PuglWinFrameClock {
   std::condition_variable changed;
   std::thread thread;
   uint64_t sequence = 0;
+  uint64_t visibilityGeneration = 0;
+  double lastTime = 0.0;
   double time = 0.0;
   double rate = 0.0;
-  bool waiting = false;
   bool active = false;
   bool stop = false;
 };
+
+// Hold the clock mutex while changing visibility, so an in-flight sample can
+// never be delivered after a hide followed by a show.
+static void
+puglWinSetFrameVisibility(PuglWinFrameClock* const clock, const bool visible)
+{
+  if (clock->active != visible) {
+    clock->active = visible;
+    ++clock->visibilityGeneration;
+    clock->time = 0.0;
+    if (visible) {
+      clock->lastTime = MAX(clock->lastTime, puglGetTime(clock->world));
+    }
+    clock->changed.notify_one();
+  }
+}
+
+static void
+puglWinPauseFrameClock(PuglView* const view)
+{
+  if (PuglWinFrameClock* const clock = view->impl->frameClock) {
+    const std::lock_guard<std::mutex> lock(clock->mutex);
+    puglWinSetFrameVisibility(clock, false);
+  }
+}
 
 static void
 puglWinRunFrameClock(PuglWinFrameClock* const clock)
 {
   std::unique_lock<std::mutex> lock(clock->mutex);
   while (!clock->stop) {
-    clock->changed.wait(lock, [clock] { return clock->stop || (clock->active && clock->waiting); });
+    clock->changed.wait(lock, [clock] { return clock->stop || clock->active; });
     if (clock->stop) {
       break;
     }
 
+    const uint64_t generation = clock->visibilityGeneration;
     lock.unlock();
+    const double start = puglGetTime(clock->world);
     DWM_TIMING_INFO timing = PUGL_INIT_STRUCT;
     timing.cbSize = sizeof(timing);
     const bool sampled = SUCCEEDED(DwmFlush()) && SUCCEEDED(DwmGetCompositionTimingInfo(NULL, &timing));
     const double now = puglGetTime(clock->world);
+    const double time = timing.qpcVBlank
+                          ? ((double)timing.qpcVBlank / clock->world->impl->timerFrequency -
+                             clock->world->startTime)
+                          : now;
     lock.lock();
-    if (clock->stop || !clock->active) {
+    if (clock->stop || generation != clock->visibilityGeneration) {
       continue;
     }
 
-    if (sampled && timing.cRefresh > clock->sequence) {
+    const bool advanced = sampled && timing.cRefresh > clock->sequence;
+    if (sampled && timing.cRefresh && timing.cRefresh < clock->sequence) {
+      clock->sequence = timing.cRefresh; // Rebase if the compositor reset its counter.
+    }
+    if (advanced && time > clock->lastTime) {
+      const bool needsWake = clock->time == 0.0;
       clock->sequence = timing.cRefresh;
       clock->rate = timing.rateRefresh.uiDenominator
                       ? (double)timing.rateRefresh.uiNumerator / timing.rateRefresh.uiDenominator
                       : 0.0;
-      clock->time = now;
-      clock->waiting = false;
-      puglPlatformWake(clock->world);
-    } else {
-      if (sampled) {
-        clock->sequence = timing.cRefresh;
+      clock->lastTime = clock->time = time;
+      // Keep waiting for the next native frame while the UI consumes this one.
+      // A busy UI takes the most recent sample without accumulating messages.
+      if (needsWake) {
+        puglPlatformWake(clock->world);
       }
-      // A stopped compositor or stalled counter can make DwmFlush return without a refresh.
-      clock->changed.wait_for(lock, std::chrono::milliseconds(16),
-                             [clock] { return clock->stop || !clock->active; });
+    } else if (!sampled || now - start < 0.001) {
+      // DwmFlush can finish immediately when there is no queued composition.
+      // Only back off after such a fast return, or when the timing query fails.
+      clock->changed.wait_for(lock, std::chrono::milliseconds(4), [clock, generation] {
+        return clock->stop || generation != clock->visibilityGeneration;
+      });
     }
   }
 }
@@ -1753,21 +1797,14 @@ puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
   const bool visible = root && IsWindowVisible(window) && !IsIconic(root) && !cloaked;
 
   const std::lock_guard<std::mutex> lock(clock->mutex);
-  clock->active = visible;
+  puglWinSetFrameVisibility(clock, visible);
   if (!visible) {
-    clock->time = 0.0;
-    clock->waiting = false;
-    clock->changed.notify_one();
     return false;
   }
 
   time = clock->time;
   refreshRate = clock->rate;
   clock->time = 0.0;
-  if (!clock->waiting) {
-    clock->waiting = true;
-    clock->changed.notify_one();
-  }
   return time != 0.0;
 }
 

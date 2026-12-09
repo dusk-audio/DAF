@@ -104,5 +104,17 @@ static void checkFrameCallbacks(DGL_NAMESPACE::Application& app, const bool requ
     const unsigned beforeHide = frames;
     pump(milliseconds(150), [&] { return frames > beforeHide; });
     assert(frames == beforeHide);
+
+   #ifdef _WIN32
+    window.show();
+    const double shownAt = app.getTime();
+    assert(window.setFrameCallback([&](double time, double) {
+        assert(time > shownAt);
+        ++frames;
+    }));
+    pump(seconds(3), [&] { return frames >= beforeHide + 2; });
+    assert(frames >= beforeHide + 2);
+   #endif
+
     window.close();
 }
