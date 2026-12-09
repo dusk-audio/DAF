@@ -159,6 +159,16 @@ public:
         return DGL_NAMESPACE::puglGetScaleFactor(pData->view);
     }
 
+    bool setScaleFactorFromHost(const double scale)
+    {
+        return pData->setScaleFactor(scale);
+    }
+
+    bool geometryHintsFollowOutput() const
+    {
+        return static_cast<const DGL_NAMESPACE::pugl_wl::PuglView*>(pData->view)->impl->geometryHintScale > 0.0;
+    }
+
     // a Wayland clipboard is held through the seat's data device, which a compositor without a seat lacks
     bool hasWaylandDataDevice() const
     {
@@ -714,6 +724,19 @@ int main()
                              "a maximum size does not shrink a window when the output scale arrives");
             DAF_ASSERT_EQUAL(win.getHeight(), uint(std::lround(initialSize.getHeight() * outputScale)),
                              "both maximum dimensions follow the output scale");
+
+            const DGL_NAMESPACE::Size<uint> scaledMaximum(uint(std::lround((initialSize.getWidth() + 8) * outputScale)),
+                                                        uint(std::lround((initialSize.getHeight() + 8) * outputScale)));
+            win.setSize(scaledMaximum.getWidth() + 16, scaledMaximum.getHeight() + 16);
+            const auto cappedSizeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (win.getSize() != scaledMaximum && std::chrono::steady_clock::now() < cappedSizeDeadline)
+                app.idle();
+
+            DAF_ASSERT_EQUAL(win.getWidth(), scaledMaximum.getWidth(), "the scaled maximum caps the configured width");
+            DAF_ASSERT_EQUAL(win.getHeight(), scaledMaximum.getHeight(), "the scaled maximum caps the configured height");
+            DAF_ASSERT_EQUAL(win.geometryHintsFollowOutput(), true, "the backend scales the window's limits");
+            DAF_ASSERT_EQUAL(win.setScaleFactorFromHost(outputScale), false, "the host keeps the same numeric scale");
+            DAF_ASSERT_EQUAL(win.geometryHintsFollowOutput(), false, "the host takes ownership of the scaled limits");
             win.setMaximumSize(0, 0);
         }
         else

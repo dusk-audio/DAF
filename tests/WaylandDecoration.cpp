@@ -162,7 +162,8 @@ void runTest(wl_display* display, wl_proxy* pointer)
     window.setResizable(false);
     assert(window.maximize());
     waitFor(display, app, "a maximized frame", [&] {
-        return window.isMaximized() && window.getCompletedDisplayCount() > normalFrame;
+        return window.isMaximized() && window.getSize() != normalSize
+            && window.getCompletedDisplayCount() > normalFrame;
     });
     assert(window.stateChanges == 1 && window.reportedMaximized && !window.reportedRestored);
     assert(window.restore());
@@ -185,6 +186,7 @@ void runTest(wl_display* display, wl_proxy* pointer)
     assert(window.stateChanges == 4 && !window.reportedFullscreen && window.reportedRestored);
 
     assert(window.minimize());
+    wl_proxy_marshal_flags(pointer, DAF_TEST_VERIFY_MINIMIZED, nullptr, 1, 0);
     assert(wl_display_roundtrip(display) >= 0);
     app.idle();
     assert(!window.isMinimized() && window.stateChanges == 4);

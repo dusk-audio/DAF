@@ -124,6 +124,9 @@ void puglFallbackOnResize(PuglView* view, uint width, uint height);
 
 #elif defined(DAF_OS_MAC)
 
+// Explicit style requests can update a target that is still in transition.
+PuglStatus puglMacRequestViewStyle(PuglView* view, PuglViewStyleFlags flags, PuglViewStyleFlags requested);
+
 // macOS specific, add another view's window as child
 PuglStatus puglMacOSAddChildWindow(PuglView* view, PuglView* child);
 

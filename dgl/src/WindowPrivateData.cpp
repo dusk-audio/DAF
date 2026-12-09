@@ -625,10 +625,15 @@ bool Window::PrivateData::setScaleFactor(const double newScaleFactor)
        (Wayland) would put pugl's factor back and report a second change while the window keeps
        the host-scaled size. This applies even when the factor is unchanged: it is still the
        host's choice from here on. */
+    const bool scaleOwnershipChanged = followsPuglScaleFactor;
     followsPuglScaleFactor = false;
 
     if (d_isEqual(scaleFactor, newScaleFactor))
+    {
+        if (scaleOwnershipChanged)
+            updateGeometryConstraints();
         return false;
+    }
 
     const double oldScaleFactor = scaleFactor;
     scaleFactor = newScaleFactor;

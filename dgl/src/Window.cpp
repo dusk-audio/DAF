@@ -204,8 +204,12 @@ static bool requestWindowStyle(PuglView* const view,
     if (DGL_VIEW_IS_X11(view))
         return puglX11RequestViewStyle(view, flags, mask) == PUGL_SUCCESS;
    #endif
+   #ifdef DAF_OS_MAC
+    return puglMacRequestViewStyle(view, flags, mask) == PUGL_SUCCESS;
+   #else
     const PuglViewStyleFlags desired = (puglGetViewStyle(view) & ~mask) | (flags & mask);
     return puglSetViewStyle(view, desired) == PUGL_SUCCESS;
+   #endif
 }
 
 bool Window::minimize()

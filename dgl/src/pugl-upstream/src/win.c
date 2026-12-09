@@ -939,18 +939,25 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
   case WM_EXITMENULOOP:
     puglDispatchSimpleEvent(view, PUGL_LOOP_LEAVE);
     break;
-  case WM_GETMINMAXINFO:
-    mmi                   = (MINMAXINFO*)lParam;
-    mmi->ptMinTrackSize.x = view->sizeHints[PUGL_MIN_SIZE].width;
-    mmi->ptMinTrackSize.y = view->sizeHints[PUGL_MIN_SIZE].height;
+  case WM_GETMINMAXINFO: {
+    // Track sizes include the frame and title bar, while Pugl size hints describe the client.
+    mmi = (MINMAXINFO*)lParam;
+    const PuglArea minSize = view->sizeHints[PUGL_MIN_SIZE];
+    mmi->ptMinTrackSize.x = minSize.width;
+    mmi->ptMinTrackSize.y = minSize.height;
+    if (puglIsValidArea(minSize)) {
+      const RECT minRect = adjustedWindowRect(view, 0, 0, minSize.width, minSize.height);
+      mmi->ptMinTrackSize.x = minRect.right - minRect.left;
+      mmi->ptMinTrackSize.y = minRect.bottom - minRect.top;
+    }
     if (puglIsValidArea(view->sizeHints[PUGL_MAX_SIZE])) {
-      // Track sizes include the frame and title bar, while Pugl size hints describe the client.
       const PuglArea maxSize = view->sizeHints[PUGL_MAX_SIZE];
       const RECT maxRect = adjustedWindowRect(view, 0, 0, maxSize.width, maxSize.height);
       mmi->ptMaxTrackSize.x = maxRect.right - maxRect.left;
       mmi->ptMaxTrackSize.y = maxRect.bottom - maxRect.top;
     }
     break;
+  }
   case WM_PAINT:
     GetUpdateRect(view->impl->hwnd, &rect, false);
     event.expose.type   = PUGL_EXPOSE;

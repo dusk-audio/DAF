@@ -133,16 +133,32 @@ static void testWindowGeometryInsets()
     configureAndCheck(13, INT16_MAX / 2 + 1, INT16_MAX, INT16_MAX / 2);
     assert(view->impl->bufferScale == 1);
 
-    // An odd pixel limit at 2x must be rounded down in both the buffer and the size hints.
     assert(wl::puglWaylandSetWindowGeometryInsets(view, 0, 0, 0, 0) == PUGL_SUCCESS);
     assert(wl::puglSetViewHint(view, PUGL_RESIZABLE, PUGL_TRUE) == PUGL_SUCCESS);
     wl_array normal = {};
-    wl::puglWaylandToplevelConfigure(view, view->impl->xdgToplevel, 600, 300, &normal);
+    const unsigned normalWidth = INT16_MAX / 2 + 1;
+    wl::puglWaylandToplevelConfigure(view, view->impl->xdgToplevel, normalWidth, 300, &normal);
     wl::puglWaylandSurfaceConfigure(view, view->impl->xdgSurface, 14);
+    assert(view->impl->bufferScale == 1);
+
+    wl::puglWaylandToplevelConfigure(view, view->impl->xdgToplevel, 800, 600, &states);
+    wl::puglWaylandSurfaceConfigure(view, view->impl->xdgSurface, 15);
+    assert(view->impl->bufferScale == 2);
+
+    // A zero width on restore leaves the saved width in effect. It still needs a lower buffer
+    // scale, while the compositor's explicit height takes precedence over the saved height.
+    wl::puglWaylandToplevelConfigure(view, view->impl->xdgToplevel, 0, 350, &normal);
+    wl::puglWaylandSurfaceConfigure(view, view->impl->xdgSurface, 16);
+    assert(view->impl->bufferScale == 1);
+    assert(view->impl->size.width == normalWidth && view->impl->size.height == 350);
+
+    // An odd pixel limit at 2x must be rounded down in both the buffer and the size hints.
+    wl::puglWaylandToplevelConfigure(view, view->impl->xdgToplevel, 600, 300, &normal);
+    wl::puglWaylandSurfaceConfigure(view, view->impl->xdgSurface, 17);
     assert(view->impl->bufferScale == 2);
     assert(wl::puglSetSizeHint(view, PUGL_MIN_SIZE, 501, 401) == PUGL_SUCCESS);
     assert(wl::puglSetSizeHint(view, PUGL_MAX_SIZE, 501, 401) == PUGL_SUCCESS);
-    wl::puglWaylandSurfaceConfigure(view, view->impl->xdgSurface, 15);
+    wl::puglWaylandSurfaceConfigure(view, view->impl->xdgSurface, 18);
     assert(view->impl->size.width == 500 && view->impl->size.height == 400);
     assert(wl_display_roundtrip(display) >= 0);
     std::vector<uint32_t> minimum, maximum;

@@ -301,7 +301,7 @@ jobs:
       run: |
        cmake -S tests/window-state -B build-window-state -G"Visual Studio 17 2022" -A"x64"
        cmake --build build-window-state --config Release
-       ctest --test-dir build-window-state -C Release --output-on-failure
+       ctest --test-dir build-window-state -C Release --output-on-failure --no-tests=error
     - name: Show built files
       working-directory: build/bin
       run: tree

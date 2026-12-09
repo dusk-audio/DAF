@@ -313,6 +313,23 @@ puglWaylandQueueFullExpose(PuglView* const view)
 // --------------------------------------------------------------------------------------------
 // Scale and size
 
+static const PuglViewStyleFlags puglWaylandManagedSizeStyles =
+  PUGL_VIEW_STYLE_TALL | PUGL_VIEW_STYLE_WIDE | PUGL_VIEW_STYLE_FULLSCREEN;
+
+/// Logical dimensions to use when the compositor leaves the choice to the client.
+static PuglArea
+puglWaylandFallbackLogicalSize(const PuglView* const view)
+{
+  const PuglInternals* const impl = view->impl;
+  if (!(impl->styleFlags & puglWaylandManagedSizeStyles) &&
+      puglIsValidArea(impl->restoreLogicalSize)) {
+    return impl->restoreLogicalSize;
+  }
+
+  return puglIsValidArea(impl->logicalSize) ? impl->logicalSize
+                                           : puglGetInitialSize(view);
+}
+
 /// Recompute the scale factor from the compositor's fractional preference or output scales
 static bool
 puglWaylandUpdateScale(PuglView* const view)
@@ -347,11 +364,15 @@ puglWaylandUpdateScale(PuglView* const view)
     }
 
     if (impl->xdgToplevel && !impl->viewport) {
-      const PuglSpan extent = MAX(impl->requestedLogicalSize.width, impl->requestedLogicalSize.height);
-      // If configured content alone is too large at the output scale, use a lower integer
-      // buffer scale. Clipping the logical content can invalidate a maximized configure.
+      const PuglArea request = impl->requestedLogicalSize;
+      const PuglArea fallback = puglWaylandFallbackLogicalSize(view);
+      const PuglSpan width = request.width ? request.width : fallback.width;
+      const PuglSpan height = request.height ? request.height : fallback.height;
+      const PuglSpan extent = MAX(width, height);
+      // If the content alone is too large at the output scale, use a lower integer buffer scale.
+      // Clipping can invalidate a maximized configure or lose the saved normal size on restore.
       if (extent) {
-        scale = MIN(scale, INT16_MAX / extent);
+        scale = MIN(scale, MAX(1, INT16_MAX / extent));
       }
     }
 
@@ -519,9 +540,6 @@ puglWaylandConstrainSize(const PuglView* const view, PuglArea size)
   return size;
 }
 
-static const PuglViewStyleFlags puglWaylandManagedSizeStyles =
-  PUGL_VIEW_STYLE_TALL | PUGL_VIEW_STYLE_WIDE | PUGL_VIEW_STYLE_FULLSCREEN;
-
 static bool
 puglWaylandHasManagedSize(const PuglInternals* const impl)
 {
@@ -594,12 +612,7 @@ puglWaylandApplyRequestedSize(PuglView* const view)
 
   if (impl->xdgToplevel) {
     const PuglWaylandInsets insets = puglWaylandConfiguredInsets(impl);
-    PuglArea fallback = puglIsValidArea(impl->logicalSize) ? impl->logicalSize
-                                                          : puglGetInitialSize(view);
-    if (!(impl->styleFlags & puglWaylandManagedSizeStyles) &&
-        puglIsValidArea(impl->restoreLogicalSize)) {
-      fallback = impl->restoreLogicalSize;
-    }
+    const PuglArea fallback = puglWaylandFallbackLogicalSize(view);
 
     // The compositor leaves either dimension up to us by sending zero for it.
     request.width = request.width

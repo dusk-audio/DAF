@@ -326,19 +326,7 @@ PuglStatus puglSetGeometryConstraints(PuglView* const view, const uint width, co
             return status;
     }
    #elif defined(DAF_OS_WASM)
-    const char* const className = view->world->strings[PUGL_CLASS_NAME];
-    EM_ASM({
-      var canvasWrapper = document.getElementById(UTF8ToString($0)).parentElement;
-      canvasWrapper.style.setProperty("min-width", parseInt($1 / window.devicePixelRatio) + 'px');
-      canvasWrapper.style.setProperty("min-height", parseInt($2 / window.devicePixelRatio) + 'px');
-      if ($3) {
-        canvasWrapper.style.setProperty("max-width", parseInt($3 / window.devicePixelRatio) + 'px');
-        canvasWrapper.style.setProperty("max-height", parseInt($4 / window.devicePixelRatio) + 'px');
-      } else {
-        canvasWrapper.style.removeProperty("max-width");
-        canvasWrapper.style.removeProperty("max-height");
-      }
-    }, className, width, height, maximumWidth, maximumHeight);
+    return puglUpdateSizeHints(view);
    #elif defined(DAF_OS_WINDOWS)
     // nothing
    #elif defined(DGL_PUGL_X11)

@@ -97,8 +97,8 @@ struct PuglInternalsImpl {
   const char*      cursorName;
   bool             mapped;
   bool             iconified;
-  bool             iconifyPending;
-  bool             remapOnIconify;
+  unsigned long    iconifySerial;
+  unsigned long    restoreSerial;
   struct PuglX11DropTarget* drop;
 };
 

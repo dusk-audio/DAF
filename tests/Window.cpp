@@ -235,6 +235,20 @@ public:
         return pData->followsPuglScaleFactor;
     }
 
+   #ifdef DGL_USING_X11
+    bool runsWithoutX11WindowManager() const
+    {
+        USE_NAMESPACE_DGL;
+        if (! DGL_VIEW_IS_X11(pData->view))
+            return false;
+
+        Display* const display = static_cast<Display*>(puglGetNativeWorld(puglGetWorld(pData->view)));
+        XWindowAttributes root = {};
+        return XGetWindowAttributes(display, DefaultRootWindow(display), &root)
+            && !(root.all_event_masks & SubstructureRedirectMask);
+    }
+   #endif
+
    #ifdef DGL_OPENGL
     bool contextIsCurrent() const
     {
@@ -330,6 +344,10 @@ int main()
 
         DAF_ASSERT_EQUAL(win.getRestoredSize(normalSize), true, "normal configure saves the content size");
         DAF_ASSERT_EQUAL(win.getPosition(position), hasDesktopPosition, "top-level desktop position support");
+       #ifdef DGL_USING_X11
+        if (win.runsWithoutX11WindowManager())
+            DAF_ASSERT_EQUAL(position == Point<int>(112, 140), true, "X11 preserves the requested position without a window manager");
+       #endif
         Rectangle<int> bounds(-1, -1, 1, 1);
         DAF_ASSERT_EQUAL(win.getRestoredBounds(bounds), hasDesktopPosition, "full restored bounds support");
         DAF_ASSERT_EQUAL(bounds.getPos() == position, true, "bounds carry the position when available");
