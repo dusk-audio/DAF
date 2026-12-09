@@ -1112,6 +1112,17 @@ void Window::PrivateData::onPuglMotion(const Widget::MotionEvent& ev)
 #endif
 }
 
+bool Window::PrivateData::finishInteractiveRequest(const PuglStatus status) noexcept
+{
+    if (status != PUGL_SUCCESS)
+        return false;
+
+    // The compositor may take the pointer grab and consume the release. A subsequent leave
+    // should reach the widgets even when the backend never gets that release.
+    heldButtons &= ~lastPressedButtonMask;
+    return true;
+}
+
 void Window::PrivateData::onPuglScroll(const Widget::ScrollEvent& ev)
 {
     DGL_DBGp("onPuglScroll : %f %f %f %f\n", ev.pos.getX(), ev.pos.getY(), ev.delta.getX(), ev.delta.getY());
@@ -1308,10 +1319,18 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
 #endif
 
     // Kept ahead of the clipboard wait below, which drops button events.
-    if ((event->type == PUGL_BUTTON_PRESS || event->type == PUGL_BUTTON_RELEASE) && event->button.button < 32)
+    if (event->type == PUGL_BUTTON_PRESS || event->type == PUGL_BUTTON_RELEASE)
     {
-        const uint32_t bit = 1u << event->button.button;
-        pData->heldButtons = event->type == PUGL_BUTTON_PRESS ? (pData->heldButtons | bit) : (pData->heldButtons & ~bit);
+        const uint32_t bit = event->button.button < 32 ? 1u << event->button.button : 0u;
+        if (event->type == PUGL_BUTTON_PRESS)
+        {
+            pData->lastPressedButtonMask = bit;
+            pData->heldButtons |= bit;
+        }
+        else
+        {
+            pData->heldButtons &= ~bit;
+        }
     }
 
     // getClipboard() pumps events while it waits, with the Window's code still on the stack
@@ -1346,6 +1365,7 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
             return PUGL_SUCCESS;
         case PUGL_DATA_OFFER:
         case PUGL_DATA:
+        case PUGL_DECORATION:
             break;
         default:
             d_stdout("Got event %d while waitingForClipboardEvents", event->type);
@@ -1391,6 +1411,10 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
     case PUGL_CONFIGURE:
         // unused x, y (double)
         pData->onPuglConfigure(event->configure.width, event->configure.height);
+        break;
+
+    case PUGL_DECORATION:
+        pData->self->onDecorationModeChanged(pData->self->getDecorationMode());
         break;
 
     ///< View ready to draw, a #PuglUpdateEvent
@@ -1519,6 +1543,7 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
         ev.time   = d_roundToUnsignedInt(event->button.time * 1000.0);
         ev.button = event->button.button + 1;
         ev.press  = event->type == PUGL_BUTTON_PRESS;
+        ev.serial = event->button.serial;
         if (pData->autoScaling && 0)
         {
             const double scaleFactor = pData->autoScaleFactor;
@@ -1676,6 +1701,8 @@ static int printEvent(const PuglEvent* event, const char* prefix, const bool ver
 	switch (event->type) {
 	case PUGL_NOTHING:
 		return 0;
+	case PUGL_DECORATION:
+		return PRINT("%sDecoration mode configured\n", prefix);
 	case PUGL_KEY_PRESS:
 		return PRINT("%sKey press   code %3u key  U+%04X\n",
 		             prefix,

@@ -204,6 +204,33 @@ public:
     void close();
 
    /**
+      Ask the window manager to minimise a shown, non-embedded window.
+      Returns whether the request was accepted for processing. The window manager decides
+      whether to apply it. The window stays open.
+    */
+    bool minimize();
+
+   /**
+      Ask the window manager to maximise a shown, non-embedded window.
+      Returns whether the request was accepted for processing. Use isMaximized() to read the
+      state reported by the window manager.
+    */
+    bool maximize();
+
+   /**
+      Ask the window manager to return a shown, non-embedded window to its normal state.
+      Returns whether the request was accepted for processing. On Wayland, a minimised window
+      is brought back by the compositor's window switcher or similar controls.
+    */
+    bool restore();
+
+   /**
+      Whether the window manager last reported this window as maximised on both axes.
+      Changes to the state can arrive asynchronously.
+    */
+    bool isMaximized() const noexcept;
+
+   /**
       Check if this window is resizable (by the user or window manager).
       @see setResizable
     */
@@ -216,6 +243,60 @@ public:
       @see DAF_UI_USER_RESIZABLE
     */
     void setResizable(bool resizable);
+
+   /** Who supplies the top-level window decorations. */
+    enum class DecorationMode {
+        Undecorated,
+        ServerSide
+    };
+
+   /**
+      Get the decoration mode in effect. On Wayland this is Undecorated until the first configure.
+      Embedded child views return Undecorated. Other desktop backends report ServerSide for top-level windows.
+      @see onDecorationModeChanged()
+    */
+    DecorationMode getDecorationMode() const noexcept;
+
+   /** The edge or corner used to start an interactive resize. */
+    enum class ResizeEdge {
+        Top = 1,
+        Bottom = 2,
+        Left = 4,
+        TopLeft = 5,
+        BottomLeft = 6,
+        Right = 8,
+        TopRight = 9,
+        BottomRight = 10
+    };
+
+   /**
+      Ask the compositor to move this Wayland top-level window interactively. Pass the serial
+      from the latest Widget::MouseEvent press, while its button is still down.
+      Returns true if the request was sent. The compositor decides whether to honour it.
+    */
+    bool beginInteractiveMove(uint32_t serial);
+
+   /**
+      Ask the compositor to resize this resizable Wayland top-level window from an edge or corner.
+      Pass the serial from the latest Widget::MouseEvent press, while its button
+      is still down. Returns true if the request was sent.
+    */
+    bool beginInteractiveResize(ResizeEdge edge, uint32_t serial);
+
+   /**
+      Ask the compositor to open the window menu at the given surface-local logical coordinates.
+      Pass the serial from the latest Widget::MouseEvent press, while its button is
+      still down. Returns true if the request was sent. Only supported on Wayland top-level windows.
+    */
+    bool showWindowMenu(uint32_t serial, int x, int y);
+
+   /**
+      Set the margins excluded from the logical bounds of an app-decorated Wayland top-level
+      window, in surface-local logical pixels. This leaves room to draw shadows or resize handles
+      in the buffer outside those bounds. Pass zero for all four margins to use the full surface.
+      Returns true if the insets were accepted. Call outside the drawing callback.
+    */
+    bool setWindowGeometryInsets(uint left, uint top, uint right, uint bottom);
 
    /**
       Get X offset, typically 0.
@@ -755,6 +836,13 @@ protected:
     DAF_DEPRECATED_BY("onFileSelected(const char*)")
     inline virtual void fileBrowserSelected(const char* filename) { return onFileSelected(filename); }
    #endif
+
+   /**
+      Called for a Wayland top-level window on the first configure and when its decoration mode
+      changes. Draw application decorations when the reported mode is Undecorated. The default
+      implementation does nothing.
+    */
+    virtual void onDecorationModeChanged(DecorationMode mode);
 
 private:
     PrivateData* const pData;

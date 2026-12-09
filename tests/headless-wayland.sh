@@ -10,6 +10,7 @@
 #
 # DAF_TEST_WAYLAND_SCALE=N gives Weston's output a scale of N, which RuntimeBackendWindow then expects
 # a Wayland window to follow.
+# DAF_TEST_WESTON_MODULE loads a fixture module from an absolute path.
 set -eu
 
 # Weston 9, which Ubuntu 22.04 ships, names the backend headless-backend.so and takes --use-pixman; the
@@ -20,6 +21,9 @@ case "$weston_help" in
     *headless-backend.so*) headless=(--backend=headless-backend.so) ;;
     *) headless=(--backend=headless) ;;
 esac
+if [ -n "${DAF_TEST_WESTON_MODULE:-}" ]; then
+    headless+=(--no-config --modules="$DAF_TEST_WESTON_MODULE")
+fi
 case "$weston_help" in
     *--renderer=*) headless+=(--renderer=pixman) ;;
     *) headless+=(--use-pixman) ;;

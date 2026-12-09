@@ -265,6 +265,7 @@ ALL_OBJS  = $(foreach test,$(MANUAL_TESTS) $(UNIT_TESTS),../build/tests/$(basena
 ALL_OBJS += $(HOST_TESTS:%=../build/tests/%.cpp.o) $(HOST_TESTS:%=../build/tests/%Watch.cpp.o)
 ALL_OBJS += $(CHECK_TARGETS)
 ALL_OBJS += ../build/tests/WaylandActivation.cpp.opengl.o
+ALL_OBJS += ../build/tests/WaylandDecoration.cpp.opengl.o
 
 # ---------------------------------------------------------------------------------------------------------------------
 
@@ -396,6 +397,17 @@ clean:
 ../build/tests/WaylandActivation$(APP_EXT): ../build/tests/WaylandActivation.cpp.opengl.o ../build/libdgl-opengl.a
 	@echo "Linking WaylandActivation (OpenGL)"
 	$(SILENT)$(CXX) $^ $(LINK_FLAGS) $(DGL_SYSTEM_LIBS) $(OPENGL_LIBS) -o $@
+
+# These two targets run only with the dedicated Weston fixture in wayland.yml.
+../build/tests/WaylandDecoration$(APP_EXT): ../build/tests/WaylandDecoration.cpp.opengl.o ../build/libdgl-opengl.a
+	@echo "Linking WaylandDecoration (OpenGL)"
+	$(SILENT)$(CXX) $^ $(LINK_FLAGS) $(DGL_SYSTEM_LIBS) $(OPENGL_LIBS) -o $@
+
+../build/tests/weston-decoration-test.so: weston-decoration-test.c wayland-decoration-test.h
+	-@mkdir -p ../build/tests
+	@echo "Building the Weston 9 decoration test module"
+	$(SILENT)$(CC) -std=gnu99 -Wall -Wextra -Werror -fPIC -shared -Wl,-z,defs $< \
+		$(shell $(PKG_CONFIG) --cflags --libs libweston-9 wayland-server) -o $@
 
 ../build/tests/StaticTarget.opengl$(APP_EXT): ../build/tests/StaticTarget.cpp.opengl.o ../build/libdgl-opengl.a
 	@echo "Linking StaticTarget (OpenGL)"

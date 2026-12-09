@@ -117,6 +117,13 @@
 #endif
 
 #include "pugl-upstream/src/common.c"
+
+#if defined(DAF_OS_HAIKU) || defined(DAF_OS_WASM)
+PuglStatus puglSetViewStyle(PuglView*, PuglViewStyleFlags)
+{
+    return PUGL_UNSUPPORTED;
+}
+#endif
 #include "pugl-upstream/src/internal.c"
 
 // --------------------------------------------------------------------------------------------------------------------

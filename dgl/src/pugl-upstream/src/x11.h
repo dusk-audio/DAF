@@ -25,6 +25,7 @@ typedef struct {
   Atom WM_PROTOCOLS;
   Atom WM_DELETE_WINDOW;
   Atom PUGL_CLIENT_MSG;
+  Atom NET_ACTIVE_WINDOW;
   Atom NET_CLOSE_WINDOW;
   Atom NET_FRAME_EXTENTS;
   Atom NET_WM_NAME;

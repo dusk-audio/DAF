@@ -167,6 +167,8 @@ public:
         Point<double> pos;
         /** The absolute coordinates of the pointer. */
         Point<double> absolutePos;
+        /** The Wayland pointer press serial. Zero on releases and other backends. */
+        uint32_t serial;
 
         /** Constructor for default/null values */
         MouseEvent() noexcept
@@ -174,7 +176,8 @@ public:
               button(0),
               press(false),
               pos(0.0, 0.0),
-              absolutePos(0.0, 0.0) {}
+              absolutePos(0.0, 0.0),
+              serial(0) {}
     };
 
    /**

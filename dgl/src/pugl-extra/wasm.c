@@ -375,6 +375,7 @@ puglMouseCallback(const int eventType, const EmscriptenMouseEvent* const mouseEv
     event.button.xRoot = mouseEvent->screenX * scaleFactor;
     event.button.yRoot = mouseEvent->screenY * scaleFactor;
     event.button.state = state;
+    event.button.serial = 0U;
     switch (mouseEvent->button) {
     case 1:
       event.button.button = 2;
@@ -541,6 +542,7 @@ puglTouchCallback(const int eventType, const EmscriptenTouchEvent* const touchEv
     event.button.type   = PUGL_BUTTON_RELEASE;
     event.button.time   = time;
     event.button.button = eventType == EMSCRIPTEN_EVENT_TOUCHCANCEL ? 1 : 0;
+    event.button.serial = 0U;
     event.button.x      = canvasX * scaleFactor;
     event.button.y      = canvasY * scaleFactor;
     event.button.xRoot  = point->screenX * scaleFactor;
@@ -553,6 +555,7 @@ puglTouchCallback(const int eventType, const EmscriptenTouchEvent* const touchEv
     event.button.type   = PUGL_BUTTON_PRESS;
     event.button.time   = time;
     event.button.button = 1; // if no other event occurs soon, treat it as right-click
+    event.button.serial = 0U;
     event.button.x      = canvasX * scaleFactor;
     event.button.y      = canvasY * scaleFactor;
     event.button.xRoot  = point->screenX * scaleFactor;

@@ -135,6 +135,13 @@ typedef struct {
   size_t capacity;
 } PuglWaylandPresses;
 
+typedef struct {
+  unsigned left;
+  unsigned top;
+  unsigned right;
+  unsigned bottom;
+} PuglWaylandInsets;
+
 struct PuglWorldInternalsImpl {
   /* The world these internals belong to.  puglInitWorldInternals() is not given it, so it is filled
      in as soon as anything that has it runs (see puglInitViewInternals and
@@ -190,6 +197,11 @@ struct PuglWorldInternalsImpl {
   double            pointerY;
   uint32_t          pointerEnterSerial;
   PuglWaylandScroll scroll;
+
+  // Latest pointer press still held on its originating toplevel.
+  PuglView* pointerPressView;
+  uint32_t  pointerPressSerial;
+  uint32_t  pointerPressButton;
 
   // Keyboard focus and the most recent input serial, needed by set_selection etc.
   PuglView* keyboardFocus;
@@ -267,7 +279,9 @@ struct PuglInternalsImpl {
 
   PuglArea size;                 ///< Current size in buffer pixels (what Pugl reports)
   PuglArea logicalSize;          ///< Current size in logical pixels (what the compositor uses)
-  PuglArea requestedLogicalSize; ///< Host subsurface size or compositor request, zero for free sizing
+  PuglArea requestedLogicalSize; ///< Host subsurface extent or compositor's window geometry size
+  PuglArea restoreLogicalSize;  ///< Surface size before maximizing or entering fullscreen
+  PuglWaylandInsets geometryInsets; ///< Surface-local logical pixels outside the window geometry
   PuglPoint parentPosition;      ///< Subsurface offset in the parent's surface coordinates
   int       stackOrder;          ///< Subsurface order among its world's siblings, highest on top, negative once lowered
 
@@ -290,7 +304,10 @@ struct PuglInternalsImpl {
   bool configured;         ///< At least one xdg_surface.configure has been acked
   bool visible;            ///< puglShow() called, puglHide() not called since
   bool needsRedisplay;     ///< A redraw was requested while a frame callback was pending
-  bool geometryDirty;      ///< Size or scale changed and has not gone out with a buffer yet
+  bool geometryDirty;      ///< Window geometry, size or scale changed, pending a buffer commit
+  bool pendingServerSideDecorations; ///< Decoration mode of the next xdg_surface configure
+  bool serverSideDecorations;        ///< Server-side decorations of the last xdg_surface configure
+  bool decorationModeKnown;          ///< The initial decoration notification has been sent
   bool unmapped;           ///< puglHide() unmapped the surface, showing it again needs an initial commit
   char* appId;             ///< app id set through puglWaylandSetAppId(), re-applied after an unmap
   bool frameCallbackWorks; ///< A frame callback has come back at least once

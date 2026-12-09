@@ -190,6 +190,48 @@ void Window::close()
     pData->close();
 }
 
+static constexpr PuglViewStyleFlags kMaximizedStyle = PUGL_VIEW_STYLE_TALL | PUGL_VIEW_STYLE_WIDE;
+
+static bool requestWindowStyle(PuglView* const view,
+                               const PuglViewStyleFlags flags,
+                               const PuglViewStyleFlags mask)
+{
+   #ifdef DGL_USING_WAYLAND
+    if (DGL_VIEW_IS_WAYLAND(view))
+        return puglWaylandRequestViewStyle(view, flags, mask) == PUGL_SUCCESS;
+   #endif
+    const PuglViewStyleFlags desired = (puglGetViewStyle(view) & ~mask) | (flags & mask);
+    return puglSetViewStyle(view, desired) == PUGL_SUCCESS;
+}
+
+bool Window::minimize()
+{
+    PuglView* const view = pData->view;
+    return view != nullptr && !pData->isEmbed && pData->isVisible
+        && requestWindowStyle(view, PUGL_VIEW_STYLE_HIDDEN, PUGL_VIEW_STYLE_HIDDEN);
+}
+
+bool Window::maximize()
+{
+    PuglView* const view = pData->view;
+    return view != nullptr && !pData->isEmbed && pData->isVisible
+        && requestWindowStyle(view, kMaximizedStyle, kMaximizedStyle);
+}
+
+bool Window::restore()
+{
+    PuglView* const view = pData->view;
+    constexpr PuglViewStyleFlags mask = kMaximizedStyle | PUGL_VIEW_STYLE_HIDDEN | PUGL_VIEW_STYLE_FULLSCREEN;
+    return view != nullptr && !pData->isEmbed && pData->isVisible
+        && requestWindowStyle(view, 0U, mask);
+}
+
+bool Window::isMaximized() const noexcept
+{
+    return pData->view != nullptr && !pData->isEmbed
+        && (puglGetViewStyle(pData->view) & kMaximizedStyle) == kMaximizedStyle;
+}
+
 bool Window::isResizable() const noexcept
 {
     return pData->view != nullptr
@@ -199,6 +241,74 @@ bool Window::isResizable() const noexcept
 void Window::setResizable(const bool resizable)
 {
     pData->setResizable(resizable);
+}
+
+Window::DecorationMode Window::getDecorationMode() const noexcept
+{
+    const PuglView* const view = pData->view;
+    if (view == nullptr)
+        return DecorationMode::Undecorated;
+
+   #ifdef DGL_USING_WAYLAND
+    if (DGL_VIEW_IS_WAYLAND(view))
+        return puglWaylandHasServerSideDecorations(view) ? DecorationMode::ServerSide : DecorationMode::Undecorated;
+   #endif
+
+   #ifdef DAF_OS_WASM
+    return DecorationMode::Undecorated;
+   #else
+    return pData->isEmbed ? DecorationMode::Undecorated : DecorationMode::ServerSide;
+   #endif
+}
+
+bool Window::beginInteractiveMove(const uint32_t serial)
+{
+   #ifdef DGL_USING_WAYLAND
+    return pData->view != nullptr
+        && pData->finishInteractiveRequest(puglWaylandBeginInteractiveMove(pData->view, serial));
+   #else
+    (void)serial;
+    return false;
+   #endif
+}
+
+bool Window::beginInteractiveResize(const ResizeEdge edge, const uint32_t serial)
+{
+   #ifdef DGL_USING_WAYLAND
+    return pData->view != nullptr && pData->finishInteractiveRequest(
+        puglWaylandBeginInteractiveResize(pData->view, static_cast<unsigned>(edge), serial));
+   #else
+    (void)edge;
+    (void)serial;
+    return false;
+   #endif
+}
+
+bool Window::showWindowMenu(const uint32_t serial, const int x, const int y)
+{
+   #ifdef DGL_USING_WAYLAND
+    return pData->view != nullptr
+        && pData->finishInteractiveRequest(puglWaylandShowWindowMenu(pData->view, serial, x, y));
+   #else
+    (void)serial;
+    (void)x;
+    (void)y;
+    return false;
+   #endif
+}
+
+bool Window::setWindowGeometryInsets(const uint left, const uint top, const uint right, const uint bottom)
+{
+   #ifdef DGL_USING_WAYLAND
+    return pData->view != nullptr
+        && puglWaylandSetWindowGeometryInsets(pData->view, left, top, right, bottom) == PUGL_SUCCESS;
+   #else
+    (void)left;
+    (void)top;
+    (void)right;
+    (void)bottom;
+    return false;
+   #endif
 }
 
 int Window::getOffsetX() const noexcept
@@ -791,6 +901,10 @@ void Window::onReshape(const uint width, const uint height)
 }
 
 void Window::onScaleFactorChanged(double)
+{
+}
+
+void Window::onDecorationModeChanged(DecorationMode)
 {
 }
 
