@@ -55,6 +55,9 @@ static bool checkFrameCadence(DGL_NAMESPACE::Application& app, const bool requir
     if (elapsed < measurementSeconds)
         std::fprintf(stderr, "Frame pacing timed out after %u callbacks across %.3f seconds\n", frames, elapsed);
     assert(elapsed >= measurementSeconds);
+   #ifdef _WIN32
+    assert(refreshRate > 0.0);
+   #endif
     assert(!requireRefreshRate || refreshRate > 0.0);
     if (refreshRate > 0.0)
     {

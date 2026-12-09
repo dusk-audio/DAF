@@ -1656,13 +1656,164 @@ struct PuglWinFrameClock {
   std::mutex mutex;
   std::condition_variable changed;
   std::thread thread;
-  uint64_t sequence = 0;
+  HMONITOR monitor = NULL;
+  uint64_t displayRevision = 0;
   uint64_t visibilityGeneration = 0;
   double lastTime = 0.0;
   double time = 0.0;
   double rate = 0.0;
   bool active = false;
   bool stop = false;
+};
+
+static IDXGIOutput*
+puglWinFindFrameOutput(HMODULE const dxgi, const HMONITOR monitor, double& rate)
+{
+  using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
+  const auto createFactory = dxgi ? (CreateFactory)GetProcAddress(dxgi, "CreateDXGIFactory1") : nullptr;
+  // IID_IDXGIFactory1 from dxgi.h, kept here so dynamic loading needs no dxguid import.
+  static const GUID factoryId =
+    {0x770AAE78, 0xF26F, 0x4DBA, {0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87}};
+  IDXGIFactory1* factory = nullptr;
+  if (!createFactory || FAILED(createFactory(factoryId, (void**)&factory))) {
+    return nullptr;
+  }
+
+  IDXGIOutput* matched = nullptr;
+  IDXGIAdapter1* adapter = nullptr;
+  for (UINT a = 0; !matched && SUCCEEDED(factory->EnumAdapters1(a, &adapter)); ++a) {
+    IDXGIOutput* output = nullptr;
+    for (UINT o = 0; SUCCEEDED(adapter->EnumOutputs(o, &output)); ++o) {
+      DXGI_OUTPUT_DESC desc = PUGL_INIT_STRUCT;
+      if (SUCCEEDED(output->GetDesc(&desc)) && desc.AttachedToDesktop && desc.Monitor == monitor) {
+        matched = output;
+        DXGI_ADAPTER_DESC1 adapterDesc = PUGL_INIT_STRUCT;
+        // A virtual adapter can advertise an emulated mode unrelated to its vblank cadence.
+        if (SUCCEEDED(adapter->GetDesc1(&adapterDesc)) &&
+            !(adapterDesc.Flags & (DXGI_ADAPTER_FLAG_REMOTE | DXGI_ADAPTER_FLAG_SOFTWARE)) &&
+            adapterDesc.VendorId != 0x1414U) {
+          DEVMODEW mode = PUGL_INIT_STRUCT;
+          mode.dmSize = sizeof(mode);
+          if (EnumDisplaySettingsW(desc.DeviceName, ENUM_CURRENT_SETTINGS, &mode) &&
+              (mode.dmFields & DM_DISPLAYFREQUENCY) && mode.dmDisplayFrequency > 1U) {
+            rate = mode.dmDisplayFrequency;
+          }
+        }
+        break;
+      }
+      output->Release();
+    }
+    adapter->Release();
+  }
+  factory->Release();
+  return matched;
+}
+
+// Owns the monitor wait and its native samples exclusively on the worker thread.
+class PuglWinFrameSource {
+public:
+  explicit PuglWinFrameSource(PuglWorld* const world)
+    : world_(world)
+    , dxgi_(LoadLibraryExW(L"dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32))
+  {}
+
+  ~PuglWinFrameSource()
+  {
+    if (output_) {
+      output_->Release();
+    }
+    if (dxgi_) {
+      FreeLibrary(dxgi_);
+    }
+  }
+
+  void reset(const HMONITOR monitor)
+  {
+    if (output_) {
+      output_->Release();
+    }
+    modeRate_ = 0.0;
+    output_ = puglWinFindFrameOutput(dxgi_, monitor, modeRate_);
+    refresh_ = 0;
+    fastReturns_ = 0;
+    observedRate_ = 0.0;
+    observationStart_ = 0.0;
+    observations_ = 0;
+    lastSample_ = 0.0;
+  }
+
+  bool sample(double& time, double& rate)
+  {
+    if (output_) {
+      const double start = puglGetTime(world_);
+      const HRESULT status = output_->WaitForVBlank();
+      time = puglGetTime(world_);
+      if (SUCCEEDED(status) && time - start >= 0.001) {
+        fastReturns_ = 0;
+        return observe(time, modeRate_, rate);
+      }
+      if (SUCCEEDED(status) && ++fastReturns_ < 3) {
+        return false;
+      }
+      // Disconnected or virtual outputs can fail to provide a blocking vblank wait.
+      output_->Release();
+      output_ = nullptr;
+      observedRate_ = 0.0;
+      observationStart_ = 0.0;
+    }
+
+    DWM_TIMING_INFO timing = PUGL_INIT_STRUCT;
+    timing.cbSize = sizeof(timing);
+    if (FAILED(DwmFlush()) || FAILED(DwmGetCompositionTimingInfo(NULL, &timing)) ||
+        !timing.cRefresh || !timing.qpcVBlank) {
+      return false;
+    }
+    const bool advanced = timing.cRefresh > refresh_;
+    refresh_ = timing.cRefresh;
+    time = (double)timing.qpcVBlank / world_->impl->timerFrequency - world_->startTime;
+    // DWM's nominal refresh is session-wide. Report its measured composition cadence
+    // given by genuine refresh timestamps, independently of UI callback delivery.
+    return advanced && observe(time, 0.0, rate);
+  }
+
+private:
+  bool observe(const double time, const double modeRate, double& rate)
+  {
+    if (time <= lastSample_) {
+      return false;
+    }
+    lastSample_ = time;
+    if (modeRate > 0.0) {
+      rate = modeRate;
+      return true;
+    }
+
+    if (observationStart_ == 0.0) {
+      observationStart_ = time;
+      observations_ = 0;
+    } else {
+      ++observations_;
+      const double elapsed = time - observationStart_;
+      if (elapsed >= 0.5) {
+        observedRate_ = observations_ / elapsed;
+        observationStart_ = time;
+        observations_ = 0;
+      }
+    }
+    rate = observedRate_;
+    return true;
+  }
+
+  PuglWorld* const world_;
+  const HMODULE dxgi_;
+  IDXGIOutput* output_ = nullptr;
+  uint64_t refresh_ = 0;
+  double modeRate_ = 0.0;
+  double observedRate_ = 0.0;
+  double observationStart_ = 0.0;
+  double lastSample_ = 0.0;
+  unsigned observations_ = 0;
+  unsigned fastReturns_ = 0;
 };
 
 // Hold the clock mutex while changing visibility, so an in-flight sample can
@@ -1693,6 +1844,8 @@ puglWinPauseFrameClock(PuglView* const view)
 static void
 puglWinRunFrameClock(PuglWinFrameClock* const clock)
 {
+  PuglWinFrameSource source(clock->world);
+  uint64_t previousGeneration = 0;
   std::unique_lock<std::mutex> lock(clock->mutex);
   while (!clock->stop) {
     clock->changed.wait(lock, [clock] { return clock->stop || clock->active; });
@@ -1701,40 +1854,32 @@ puglWinRunFrameClock(PuglWinFrameClock* const clock)
     }
 
     const uint64_t generation = clock->visibilityGeneration;
+    const HMONITOR monitor = clock->monitor;
     lock.unlock();
+    if (generation != previousGeneration) {
+      source.reset(monitor);
+      previousGeneration = generation;
+    }
     const double start = puglGetTime(clock->world);
-    DWM_TIMING_INFO timing = PUGL_INIT_STRUCT;
-    timing.cbSize = sizeof(timing);
-    const bool sampled = SUCCEEDED(DwmFlush()) && SUCCEEDED(DwmGetCompositionTimingInfo(NULL, &timing));
+    double time = 0.0, rate = 0.0;
+    const bool sampled = source.sample(time, rate);
     const double now = puglGetTime(clock->world);
-    const double time = timing.qpcVBlank
-                          ? ((double)timing.qpcVBlank / clock->world->impl->timerFrequency -
-                             clock->world->startTime)
-                          : now;
     lock.lock();
     if (clock->stop || generation != clock->visibilityGeneration) {
       continue;
     }
 
-    const bool advanced = sampled && timing.cRefresh > clock->sequence;
-    if (sampled && timing.cRefresh && timing.cRefresh < clock->sequence) {
-      clock->sequence = timing.cRefresh; // Rebase if the compositor reset its counter.
-    }
-    if (advanced && time > clock->lastTime) {
+    if (sampled && time > clock->lastTime) {
       const bool needsWake = clock->time == 0.0;
-      clock->sequence = timing.cRefresh;
-      clock->rate = timing.rateRefresh.uiDenominator
-                      ? (double)timing.rateRefresh.uiNumerator / timing.rateRefresh.uiDenominator
-                      : 0.0;
+      clock->rate = rate;
       clock->lastTime = clock->time = time;
       // Keep waiting for the next native frame while the UI consumes this one.
       // A busy UI takes the most recent sample without accumulating messages.
       if (needsWake) {
         puglPlatformWake(clock->world);
       }
-    } else if (!sampled || now - start < 0.001) {
-      // DwmFlush can finish immediately when there is no queued composition.
-      // Only back off after such a fast return, or when the timing query fails.
+    } else if (now - start < 0.001) {
+      // A failed or nonblocking wait should not cause a busy loop.
       clock->changed.wait_for(lock, std::chrono::milliseconds(4), [clock, generation] {
         return clock->stop || generation != clock->visibilityGeneration;
       });
@@ -1760,7 +1905,6 @@ puglPlatformSetFrameCallback(PuglView* const view, const bool enabled)
       return false;
     }
     next->world = view->world;
-    next->sequence = timing.cRefresh;
     try {
       next->thread = std::thread(puglWinRunFrameClock, next.get());
     } catch (const std::system_error&) {
@@ -1795,8 +1939,15 @@ puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
     DwmGetWindowAttribute(root, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
   }
   const bool visible = root && IsWindowVisible(window) && !IsIconic(root) && !cloaked;
+  const HMONITOR monitor = visible ? MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) : NULL;
 
   const std::lock_guard<std::mutex> lock(clock->mutex);
+  const uint64_t revision = view->world->impl->displayRevision;
+  if (clock->monitor != monitor || clock->displayRevision != revision) {
+    puglWinSetFrameVisibility(clock, false);
+    clock->monitor = monitor;
+    clock->displayRevision = revision;
+  }
   puglWinSetFrameVisibility(clock, visible);
   if (!visible) {
     return false;

@@ -101,6 +101,7 @@
 # include <winsock2.h>
 # include <windows.h>
 # include <windowsx.h>
+# include <dxgi.h>
 # include <ole2.h>
 # include <shellapi.h>
 # include <shlobj.h>
