@@ -48,6 +48,7 @@ START_NAMESPACE_DGL
 static std::function<void(PuglView*)> configureOnHide;
 static WebViewHandle destroyedWebView = nullptr;
 static WebViewHandle timedWebView = nullptr;
+static Application* timedWebViewApp = nullptr;
 static unsigned webViewIdleCount = 0;
 static bool resizedAfterDestroy = false;
 static PuglStatus testHide(PuglView* const view)
@@ -63,7 +64,10 @@ static void testWebViewDestroy(const WebViewHandle handle)
 static void testWebViewIdle(const WebViewHandle handle)
 {
     if (handle == timedWebView)
-        ++webViewIdleCount;
+    {
+        if (++webViewIdleCount == 1)
+            timedWebViewApp->idle();
+    }
     else
         webViewIdle(handle);
 }
@@ -587,6 +591,7 @@ int main()
             app.idle();
             char webView;
             DGL_NAMESPACE::timedWebView = reinterpret_cast<DGL_NAMESPACE::WebViewHandle>(&webView);
+            DGL_NAMESPACE::timedWebViewApp = &app;
             window.installWebView(DGL_NAMESPACE::timedWebView);
             DGL_NAMESPACE::configureOnHide = nullptr;
 
@@ -602,6 +607,7 @@ int main()
             app.removeTimer(watchdog);
             app.removeIdleCallback(&check);
             DGL_NAMESPACE::timedWebView = nullptr;
+            DGL_NAMESPACE::timedWebViewApp = nullptr;
             DAF_ASSERT_EQUAL(timedOut, false, "the standalone event loop services a web view between native events");
         }
     }

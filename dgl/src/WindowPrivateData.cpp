@@ -803,11 +803,13 @@ void Window::PrivateData::idleCallback()
 #ifdef DGL_USE_WEB_VIEW
     if (webViewHandle != nullptr)
     {
+        webViewIdle(webViewHandle);
        #if defined(DAF_OS_LINUX) && defined(HAVE_X11)
         // The child uses shared memory for messages and sends no native window event.
-        appData->needsTimedIdle = true;
+        // A message callback can pump the application loop or destroy this window.
+        if (*alive && webViewHandle != nullptr)
+            appData->needsTimedIdle = true;
        #endif
-        webViewIdle(webViewHandle);
     }
 #endif
 }
