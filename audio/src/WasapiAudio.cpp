@@ -4,6 +4,7 @@
 #include "WasapiFormats.hpp"
 
 #include <avrt.h>
+#include <propkeydef.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <mmdeviceapi.h>
 
