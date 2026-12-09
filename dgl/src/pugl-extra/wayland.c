@@ -284,16 +284,17 @@ puglWaylandSendTextCursor(PuglView* const view)
 {
   PuglWaylandTextInput* const input = &view->world->impl->textInput;
   const PuglRect rect = view->textInputCursor;
-  if (!rect.width || !rect.height) {
+  if (rect.width <= 0 || rect.height <= 0) {
     return false;
   }
 
   const double scale = MAX(1.0, view->impl->scale);
   const int32_t x = (int32_t)floor(rect.x / scale);
   const int32_t y = (int32_t)floor(rect.y / scale);
+  const double width = ceil(((double)rect.x + rect.width) / scale) - x;
+  const double height = ceil(((double)rect.y + rect.height) / scale) - y;
   const int32_t logical[] = {
-    x, y, (int32_t)ceil(((double)rect.x + rect.width) / scale) - x,
-          (int32_t)ceil(((double)rect.y + rect.height) / scale) - y};
+    x, y, (int32_t)MIN(width, INT32_MAX), (int32_t)MIN(height, INT32_MAX)};
   if (!memcmp(logical, input->cursor, sizeof(logical))) {
     return false;
   }

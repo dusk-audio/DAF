@@ -21,6 +21,7 @@
 #include <X11/Xutil.h>
 #include <X11/cursorfont.h>
 #include <X11/keysym.h>
+#include <locale.h>
 #include <sys/time.h>
 
 #ifdef DGL_OPENGL
@@ -353,6 +354,12 @@ puglInitWorldInternals(const PuglWorldType type, const PuglWorldFlags flags)
   impl->atoms.text_uri_list = XInternAtom(display, "text/uri-list", 0);
 
   // Open input method
+  // Xlib uses the process LC_CTYPE for XIM conversion. Standalone callers
+  // normally start in the C locale, while a plugin must keep its host's locale.
+  const char* const locale = setlocale(LC_CTYPE, NULL);
+  if (type == PUGL_PROGRAM && locale && !strcmp(locale, "C")) {
+    setlocale(LC_CTYPE, "");
+  }
   XSetLocaleModifiers("");
   if (!(impl->xim = XOpenIM(display, NULL, NULL, NULL))) {
     XSetLocaleModifiers("@im=");

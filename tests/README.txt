@@ -49,14 +49,15 @@ The following tests are present:
 Manual text-input checks (issue #128)
 
 Build the DuskWidgets gallery with `make -C widgets/tests duskwidgets` on Linux
-or macOS and run `widgets/tests/duskwidgets`. The CMake gallery target can be
+or macOS and run `widgets/tests/duskwidgets`. The CMake `daf-widgets-gallery` target can be
 used on Windows. Double-click the name field beneath the MUTE and SOLO buttons.
 For glyph rendering checks, build the text-entry font with a face that covers
 the input language. A missing glyph does not change the UTF-8 text stored by
 the field.
 
  - X11 with fcitx5 or IBus XIM: start the gallery in an X11 session with
-   XMODIFIERS set for the running input method. Type a phonetic sequence and
+   XMODIFIERS set for the running input method and a UTF-8 locale. Embedded
+   editors use the host process's locale. Type a phonetic sequence and
    verify the XIM preview and candidate window follow the field's caret.
  - Wayland with fcitx5 or IBus: use a compositor that provides text-input-v3
    and has an input method configured. Repeat after changing output scale.

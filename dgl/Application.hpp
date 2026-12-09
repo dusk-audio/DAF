@@ -159,7 +159,8 @@ public:
 
       Supplying inputSeat selects host-managed input and prevents DAF from creating another pointer
       or keyboard stream. The seat must belong to this display and outlive this Application.
-      Forward host input through getWaylandInput().
+      Forward host input through getWaylandInput(). The host owns the text-input protocol on a
+      borrowed connection.
 
       A host using EGL must initialize it before creating DAF windows and keep it initialized until
       all those windows are destroyed. DAF preserves existing EGL resources and current bindings;

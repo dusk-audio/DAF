@@ -65,6 +65,7 @@
 
 #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
 # include <climits>
+# include <clocale>
 # include <poll.h>
 #endif
 

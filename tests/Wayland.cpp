@@ -209,7 +209,12 @@ static void testTextInputProtocol()
     assert(disabled[disabled.size() - 2U].opcode == ZWP_TEXT_INPUT_V3_DISABLE);
     assert(disabled.back().opcode == ZWP_TEXT_INPUT_V3_COMMIT);
     assert(received.size() == 1U && received[0].type == PUGL_TEXT_PREEDIT && received[0].text.empty());
-    DGL_NAMESPACE::puglSetTextInput(view, true, {});
+    view->impl->scale = 1.0;
+    DGL_NAMESPACE::puglSetTextInput(view, true, {INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX});
+    sync();
+    const auto wideCursor = requestsForText();
+    assert(wideCursor[wideCursor.size() - 2U].opcode == ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE);
+    assert((wideCursor[wideCursor.size() - 2U].words == std::vector<uint32_t>(4, INT32_MAX)));
     received.clear();
     sendString(3, "stale", {});
     server.post(textObject, 5, {enableSerial});

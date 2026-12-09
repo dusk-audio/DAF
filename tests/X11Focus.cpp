@@ -110,7 +110,8 @@ int main()
 {
     using namespace DGL_NAMESPACE;
 
-    DAF_ASSERT_NOT_EQUAL(std::setlocale(LC_CTYPE, "C.UTF-8"), nullptr, "UTF-8 locale");
+    std::setlocale(LC_CTYPE, "C");
+    setenv("LC_ALL", "C.UTF-8", 1);
     const std::string expectedCommit = std::string(70, 'x') + "\xe6\x97\xa5\xe6\x9c\xac";
     char composePath[] = "/tmp/daf-xcompose-XXXXXX";
     const int composeFd = mkstemp(composePath);
@@ -128,6 +129,16 @@ int main()
     }
     setenv("XCOMPOSEFILE", composePath, 1);
     setenv("XMODIFIERS", "@im=none", 1);
+
+#ifdef DGL_RUNTIME_BACKEND
+    PuglWorld* const standalone = puglNewWorldOnSystem(PUGL_PROGRAM, 0, true);
+#else
+    PuglWorld* const standalone = puglNewWorld(PUGL_PROGRAM, 0);
+#endif
+    DAF_ASSERT_NOT_EQUAL(standalone, nullptr, "standalone X11 world");
+    DAF_ASSERT_NOT_EQUAL(std::strcmp(std::setlocale(LC_CTYPE, nullptr), "C"), 0,
+                         "the standalone world initialized LC_CTYPE from the environment");
+    puglFreeWorld(standalone);
 
     Display* const host = XOpenDisplay(nullptr);
     DAF_ASSERT_NOT_EQUAL(host, nullptr, "an X server is reachable");
