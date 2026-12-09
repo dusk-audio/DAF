@@ -44,6 +44,7 @@ public:
         : SubWidget(&parent), calls(history) {}
 
     bool consume = false;
+    DGL::Window* modalToOpen = nullptr;
 
 private:
     std::vector<const KeyTarget*>& calls;
@@ -51,6 +52,8 @@ private:
     bool onKeyboard(const KeyboardEvent&) override
     {
         calls.push_back(this);
+        if (modalToOpen != nullptr)
+            modalToOpen->runAsModal();
         return consume;
     }
 };
@@ -173,7 +176,6 @@ int main()
     DGL::Application app;
     DAF_NAMESPACE::PluginWindow window(app);
     window.setSize(320, 240);
-    const DGL::Window::ScopedGraphicsContext context(window);
     int checks = 0, failures = 0;
     const auto check = [&](bool ok, const char* message)
     {
@@ -199,6 +201,24 @@ int main()
         check(window.key(key) && calls == std::vector<const KeyTarget*>{&owner},
               "a key consumed by the owner stops propagation");
     }
+    {
+        DAF_NAMESPACE::PluginWindow parent(app);
+        DGL::Window modal(app, parent);
+        DGL::TopLevelWidget root(parent);
+        std::vector<const KeyTarget*> calls;
+        KeyTarget owner(root, calls);
+        KeyTarget other(root, calls);
+        owner.modalToOpen = &modal;
+        check(owner.startTextInput({10, 20, 1, 16}), "the modal opener owns the text-input session");
+        DGL::Widget::KeyboardEvent key;
+        key.press = true;
+        key.key = DGL::kKeyEscape;
+        check(parent.key(key) && modal.isVisible() && calls == std::vector<const KeyTarget*>{&owner},
+              "a modal opened by the owner blocks fallback through the parent");
+        modal.close();
+        parent.close();
+    }
+    const DGL::Window::ScopedGraphicsContext context(window);
     {
         Harness view(window);
         view.textField = true;

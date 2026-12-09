@@ -1240,18 +1240,19 @@ bool Window::PrivateData::onPuglKey(const Widget::KeyboardEvent& ev)
 {
     DGL_DBGp("onPuglKey : %i %u %u\n", ev.press, ev.key, ev.keycode);
 
-    if (modal.child != nullptr)
-    {
-        modal.child->focus();
-        return true;
-    }
-
     Widget* const first = textInputOwner;
-    if (first != nullptr)
+    if (modal.child == nullptr && first != nullptr)
     {
         const auto alive = idleAlive;
         if (first->onKeyboard(ev) || !*alive)
             return true;
+    }
+
+    // The owner can open a modal child while handling the key.
+    if (modal.child != nullptr)
+    {
+        modal.child->focus();
+        return true;
     }
 
 #ifndef DAF_TEST_WINDOW_CPP
