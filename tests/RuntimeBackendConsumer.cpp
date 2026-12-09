@@ -54,6 +54,11 @@ int main()
     using DGL_NAMESPACE::Window;
 
     Application app(true);
+    if (app.getDisplays().empty())
+    {
+        std::fprintf(stderr, "runtime-backend-consumer: no displays found\n");
+        return 1;
+    }
     Window window(app);
     window.setTitle("DAF runtime backend consumer");
     window.setSize(320, 200);

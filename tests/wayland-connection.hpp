@@ -42,9 +42,11 @@ public:
     };
 
     explicit ConnectionServer(const bool advertiseCompositor = true, const bool advertiseSubcompositor = true,
-                              const bool advertiseSeat = false, const bool advertiseActivation = false)
+                              const bool advertiseSeat = false, const bool advertiseActivation = false,
+                              const uint32_t outputVersion = 2, const uint32_t outputCount = 1)
         : advertiseCompositor(advertiseCompositor), advertiseSubcompositor(advertiseSubcompositor),
-          advertiseSeat(advertiseSeat), advertiseActivation(advertiseActivation)
+          advertiseSeat(advertiseSeat), advertiseActivation(advertiseActivation),
+          outputVersion(outputVersion), outputCount(outputCount)
     {
         int fds[2];
         assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == 0);
@@ -160,7 +162,8 @@ private:
                 if (advertiseCompositor)
                     global(words[0], 1, "wl_compositor", 4);
                 global(words[0], 2, "xdg_wm_base", 1);
-                global(words[0], 3, "wl_output", 2);
+                for (uint32_t i = 0; i < outputCount; ++i)
+                    global(words[0], i == 0 ? 3U : 7U + i, "wl_output", outputVersion);
                 global(words[0], 7, "wl_data_device_manager", 3);
                 if (advertiseSubcompositor)
                     global(words[0], 4, "wl_subcompositor", 1);
@@ -174,8 +177,12 @@ private:
                 objects[words.back()] = reinterpret_cast<const char*>(words.data() + 2);
                 if (objects[words.back()] == "wl_output")
                 {
-                    post(words.back(), 3, {2U});
-                    post(words.back(), 2, {});
+                    post(words.back(), 1, {WL_OUTPUT_MODE_CURRENT, 1920U, 1080U, 60000U});
+                    if (words[words.size() - 2U] >= WL_OUTPUT_DONE_SINCE_VERSION)
+                    {
+                        post(words.back(), 3, {2U});
+                        post(words.back(), 2, {});
+                    }
                 }
                 else if (objects[words.back()] == "wl_seat")
                     post(words.back(), 0, {WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD});
@@ -201,6 +208,8 @@ private:
     const bool advertiseSubcompositor;
     const bool advertiseSeat;
     const bool advertiseActivation;
+    const uint32_t outputVersion;
+    const uint32_t outputCount;
     int serverFd;
     int clientFd;
     std::thread thread;

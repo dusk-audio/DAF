@@ -313,6 +313,18 @@ puglWaylandQueueFullExpose(PuglView* const view)
 // --------------------------------------------------------------------------------------------
 // Scale and size
 
+static const PuglWaylandOutput*
+puglWaylandFindOutput(const PuglWorldInternals* const impl, const struct wl_output* const output)
+{
+  for (const PuglWaylandOutput* out = impl->outputs; out; out = out->next) {
+    if (out->output == output) {
+      return out;
+    }
+  }
+
+  return NULL;
+}
+
 static const PuglViewStyleFlags puglWaylandManagedSizeStyles =
   PUGL_VIEW_STYLE_TALL | PUGL_VIEW_STYLE_WIDE | PUGL_VIEW_STYLE_FULLSCREEN;
 
@@ -355,11 +367,9 @@ puglWaylandUpdateScale(PuglView* const view)
     int32_t scale = 1;
     const PuglWorldInternals* const wimpl = view->world->impl;
     for (uint32_t i = 0; i < impl->numEnteredOutputs; ++i) {
-      for (uint32_t j = 0; j < wimpl->numOutputs; ++j) {
-        const PuglWaylandOutput* const out = &wimpl->outputs[j];
-        if (out->output == impl->enteredOutputs[i] && out->scale > scale) {
-          scale = out->scale;
-        }
+      const PuglWaylandOutput* const out = puglWaylandFindOutput(wimpl, impl->enteredOutputs[i]);
+      if (out && out->scale > scale) {
+        scale = out->scale;
       }
     }
 
@@ -979,11 +989,7 @@ puglWaylandSurfaceEnter(void* const              data,
 
   /* On a borrowed connection the compositor also names the host's own wl_output proxies. Their
      leave can arrive as NULL once the host destroys them, so they are never tracked. */
-  bool known = false;
-  for (uint32_t i = 0; i < wimpl->numOutputs; ++i) {
-    known |= wimpl->outputs[i].output == output;
-  }
-  if (!known) {
+  if (!puglWaylandFindOutput(wimpl, output)) {
     return;
   }
 
@@ -993,7 +999,7 @@ puglWaylandSurfaceEnter(void* const              data,
     }
   }
 
-  if (impl->numEnteredOutputs >= PUGL_WAYLAND_MAX_OUTPUTS) {
+  if (impl->numEnteredOutputs >= PUGL_WAYLAND_MAX_ENTERED_OUTPUTS) {
     return;
   }
 
@@ -1077,46 +1083,26 @@ static const struct wl_surface_listener puglWaylandSurfaceEventListener = {
 // Outputs
 
 static void
-puglWaylandOutputGeometry(void* const             PUGL_UNUSED(data),
-                          struct wl_output* const PUGL_UNUSED(output),
-                          const int32_t           PUGL_UNUSED(x),
-                          const int32_t           PUGL_UNUSED(y),
-                          const int32_t           PUGL_UNUSED(physicalWidth),
-                          const int32_t           PUGL_UNUSED(physicalHeight),
-                          const int32_t           PUGL_UNUSED(subpixel),
-                          const char* const       PUGL_UNUSED(make),
-                          const char* const       PUGL_UNUSED(model),
-                          const int32_t           PUGL_UNUSED(transform))
+puglWaylandPublishOutput(PuglWaylandOutput* const out)
 {
-}
+  const int32_t width = out->swapsAxes ? out->modeHeight : out->modeWidth;
+  const int32_t height = out->swapsAxes ? out->modeWidth : out->modeHeight;
+  const bool scaleChanged = out->scale != out->pendingScale;
+  const bool changed = scaleChanged || out->width != width || out->height != height;
 
-static void
-puglWaylandOutputMode(void* const             PUGL_UNUSED(data),
-                      struct wl_output* const PUGL_UNUSED(output),
-                      const uint32_t          PUGL_UNUSED(flags),
-                      const int32_t           PUGL_UNUSED(width),
-                      const int32_t           PUGL_UNUSED(height),
-                      const int32_t           PUGL_UNUSED(refresh))
-{
-}
+  out->width  = width;
+  out->height = height;
+  out->scale  = out->pendingScale;
 
-static void
-puglWaylandOutputDone(void* const             data,
-                      struct wl_output* const PUGL_UNUSED(output))
-{
-  PuglWaylandOutput* const out = (PuglWaylandOutput*)data;
-
-  if (!out->scaleChanged) {
-    return;
-  }
-
-  out->scaleChanged = false;
-
-  if (!out->wimpl || !out->wimpl->world) {
-    return;
+  if (changed && width > 0 && height > 0) {
+    ++out->wimpl->displayRevision;
   }
 
   PuglWorld* const world = out->wimpl->world;
+  if (!scaleChanged || !world) {
+    return;
+  }
+
   for (size_t i = 0; i < world->numViews; ++i) {
     PuglView* const view = world->views[i];
     if (!view || !view->impl) {
@@ -1141,17 +1127,62 @@ puglWaylandOutputDone(void* const             data,
 }
 
 static void
+puglWaylandOutputGeometry(void* const             data,
+                          struct wl_output* const output,
+                          const int32_t           PUGL_UNUSED(x),
+                          const int32_t           PUGL_UNUSED(y),
+                          const int32_t           PUGL_UNUSED(physicalWidth),
+                          const int32_t           PUGL_UNUSED(physicalHeight),
+                          const int32_t           PUGL_UNUSED(subpixel),
+                          const char* const       PUGL_UNUSED(make),
+                          const char* const       PUGL_UNUSED(model),
+                          const int32_t           transform)
+{
+  PuglWaylandOutput* const out = (PuglWaylandOutput*)data;
+  out->swapsAxes = transform == WL_OUTPUT_TRANSFORM_90 || transform == WL_OUTPUT_TRANSFORM_270 ||
+                   transform == WL_OUTPUT_TRANSFORM_FLIPPED_90 || transform == WL_OUTPUT_TRANSFORM_FLIPPED_270;
+
+  if (wl_output_get_version(output) < WL_OUTPUT_DONE_SINCE_VERSION) {
+    puglWaylandPublishOutput(out);
+  }
+}
+
+static void
+puglWaylandOutputMode(void* const             data,
+                      struct wl_output* const output,
+                      const uint32_t          flags,
+                      const int32_t           width,
+                      const int32_t           height,
+                      const int32_t           PUGL_UNUSED(refresh))
+{
+  if (!(flags & WL_OUTPUT_MODE_CURRENT) || width <= 0 || height <= 0) {
+    return;
+  }
+
+  PuglWaylandOutput* const out = (PuglWaylandOutput*)data;
+  out->modeWidth  = width;
+  out->modeHeight = height;
+
+  // wl_output v1 has no done event, so each update takes effect on arrival.
+  if (wl_output_get_version(output) < WL_OUTPUT_DONE_SINCE_VERSION) {
+    puglWaylandPublishOutput(out);
+  }
+}
+
+static void
+puglWaylandOutputDone(void* const             data,
+                      struct wl_output* const PUGL_UNUSED(output))
+{
+  puglWaylandPublishOutput((PuglWaylandOutput*)data);
+}
+
+static void
 puglWaylandOutputScale(void* const             data,
                        struct wl_output* const PUGL_UNUSED(output),
                        const int32_t           factor)
 {
   PuglWaylandOutput* const out = (PuglWaylandOutput*)data;
-  const int32_t             nextScale = factor > 0 ? factor : 1;
-
-  if (out->scale != nextScale) {
-    out->scale        = nextScale;
-    out->scaleChanged = true;
-  }
+  out->pendingScale = factor > 0 ? factor : 1;
 }
 
 #if defined(WL_OUTPUT_NAME_SINCE_VERSION)
@@ -3362,22 +3393,30 @@ puglWaylandRegistryGlobal(void* const               data,
     }
 
   } else if (!strcmp(interface, wl_output_interface.name)) {
-    if (impl->numOutputs < PUGL_WAYLAND_MAX_OUTPUTS) {
-      PuglWaylandOutput* const out = &impl->outputs[impl->numOutputs];
-
-      out->output = (struct wl_output*)wl_registry_bind(
-        registry,
-        name,
-        &wl_output_interface,
-        MIN(version, PUGL_WAYLAND_OUTPUT_VERSION));
-      out->wimpl        = impl;
-      out->globalName   = name;
-      out->scale        = 1;
-      out->scaleChanged = false;
-
-      wl_output_add_listener(out->output, &puglWaylandOutputListener, out);
-      ++impl->numOutputs;
+    PuglWaylandOutput* const out = (PuglWaylandOutput*)calloc(1, sizeof(PuglWaylandOutput));
+    if (!out) {
+      return;
     }
+
+    out->output = (struct wl_output*)wl_registry_bind(
+      registry, name, &wl_output_interface, MIN(version, PUGL_WAYLAND_OUTPUT_VERSION));
+    if (!out->output) {
+      free(out);
+      return;
+    }
+
+    out->wimpl        = impl;
+    out->globalName   = name;
+    out->scale        = 1;
+    out->pendingScale = 1;
+    if (wl_output_add_listener(out->output, &puglWaylandOutputListener, out) < 0) {
+      wl_output_destroy(out->output);
+      free(out);
+      return;
+    }
+
+    out->next     = impl->outputs;
+    impl->outputs = out;
 
   } else if (!strcmp(interface, wl_data_device_manager_interface.name)) {
     impl->dataDeviceManager =
@@ -3418,12 +3457,16 @@ puglWaylandRegistryGlobalRemove(void* const               data,
 {
   PuglWorldInternals* const impl = (PuglWorldInternals*)data;
 
-  for (uint32_t i = 0; i < impl->numOutputs; ++i) {
-    if (impl->outputs[i].globalName != name) {
+  for (PuglWaylandOutput** link = &impl->outputs; *link; link = &(*link)->next) {
+    PuglWaylandOutput* const out = *link;
+    if (out->globalName != name) {
       continue;
     }
 
-    struct wl_output* const output = impl->outputs[i].output;
+    *link = out->next;
+    if (out->width > 0 && out->height > 0) {
+      ++impl->displayRevision;
+    }
 
     /* Every view that has entered this output holds a bare proxy pointer, so they all have to let
        go of it (and settle on a new scale) while it is still valid. */
@@ -3431,24 +3474,13 @@ puglWaylandRegistryGlobalRemove(void* const               data,
       for (size_t v = 0; v < impl->world->numViews; ++v) {
         PuglView* const view = impl->world->views[v];
         if (view->impl) {
-          puglWaylandForgetOutput(view, output);
+          puglWaylandForgetOutput(view, out->output);
         }
       }
     }
 
-    wl_output_destroy(output);
-
-    /* Compacting the array moves the last entry into this slot, which invalidates the listener data
-       pointer wl_output_add_listener() was given for it: repoint it, or wl_output.scale would write
-       to a stale (and possibly later reused) slot. */
-    impl->outputs[i] = impl->outputs[impl->numOutputs - 1U];
-    memset(&impl->outputs[impl->numOutputs - 1U], 0, sizeof(PuglWaylandOutput));
-    --impl->numOutputs;
-
-    if (impl->outputs[i].output) {
-      wl_output_set_user_data(impl->outputs[i].output, &impl->outputs[i]);
-    }
-
+    wl_output_destroy(out->output);
+    free(out);
     return;
   }
 }
@@ -3554,8 +3586,11 @@ puglWaylandDestroyWorldInternals(PuglWorldInternals* const impl)
     }
   }
 
-  for (uint32_t i = 0; i < impl->numOutputs; ++i) {
-    wl_output_destroy(impl->outputs[i].output);
+  while (impl->outputs) {
+    PuglWaylandOutput* const out = impl->outputs;
+    impl->outputs = out->next;
+    wl_output_destroy(out->output);
+    free(out);
   }
 
   free(impl->launcherToken);

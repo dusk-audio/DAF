@@ -81,6 +81,7 @@ struct Window::PrivateData : IdleCallback {
         Cleared once the host sets the scale factor explicitly through setScaleFactor. */
     bool followsPuglScaleFactor;
     double nativeScaleMultiplier = 1.0;
+    bool nativeScaleChangePending = false;
 
     /** Whether to schedule repaints on the next idle call, used for AU */
     const bool usesScheduledRepaints;

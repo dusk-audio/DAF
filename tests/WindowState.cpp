@@ -8,6 +8,7 @@
 
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -46,6 +47,10 @@ public:
 
     unsigned notifications = 0;
     State reported = State::Restored;
+   #ifdef _WIN32
+    unsigned scaleChanges = 0;
+    double reportedScale = 0.0;
+   #endif
 
 protected:
     void onWindowStateChanged() override
@@ -53,6 +58,14 @@ protected:
         reported = state();
         ++notifications;
     }
+
+   #ifdef _WIN32
+    void onScaleFactorChanged(const double scale) override
+    {
+        reportedScale = scale;
+        ++scaleChanges;
+    }
+   #endif
 };
 
 #ifdef HAVE_X11
@@ -217,6 +230,20 @@ void checkTransition(Application& app, WindowManager& manager, StateWindow& wind
 int main()
 {
     Application app(true);
+    const auto displays = app.getDisplays();
+    assert(!displays.empty());
+    unsigned primaryCount = 0;
+    for (const DisplayInfo& display : displays)
+    {
+        assert(display.hasPosition && display.bounds.getWidth() > 0 && display.bounds.getHeight() > 0);
+        assert(display.scaleFactor > 0.0);
+       #if defined(_WIN32) || defined(__APPLE__)
+        assert(display.workArea.getWidth() > 0 && display.workArea.getHeight() > 0);
+       #endif
+        primaryCount += display.isPrimary;
+    }
+    assert(primaryCount == 1);
+
     StateWindow window(app);
     assert(window.getNativeWindowHandle());
     WindowManager manager(window.getNativeWindowHandle());
@@ -230,6 +257,36 @@ int main()
 
 #ifdef _WIN32
     const HWND hwnd = reinterpret_cast<HWND>(window.getNativeWindowHandle());
+    RECT original = {};
+    assert(GetWindowRect(hwnd, &original));
+    const double initialScale = window.getScaleFactor();
+    const unsigned initialDpi = static_cast<unsigned>(std::lround(initialScale * 96.0));
+    const unsigned testDpi = initialDpi * 3 / 2;
+    const double scaleRatio = static_cast<double>(testDpi) / initialDpi;
+
+    // The old maximum must not clamp the larger frame recommended at the new DPI.
+    window.setGeometryConstraints(120, 90, false, true, false);
+    window.setMaximumSize(static_cast<unsigned>(std::ceil(window.getWidth() / initialScale)),
+                          static_cast<unsigned>(std::ceil(window.getHeight() / initialScale)));
+    RECT suggested = original;
+    OffsetRect(&suggested, 12, 18);
+    suggested.right = suggested.left + static_cast<LONG>(std::lround((original.right - original.left) * scaleRatio));
+    suggested.bottom = suggested.top + static_cast<LONG>(std::lround((original.bottom - original.top) * scaleRatio));
+    const unsigned previousScaleChanges = window.scaleChanges;
+
+    SendMessageW(hwnd, WM_DPICHANGED, MAKEWPARAM(testDpi, testDpi), reinterpret_cast<LPARAM>(&suggested));
+    app.idle();
+    RECT applied = {};
+    assert(GetWindowRect(hwnd, &applied) && EqualRect(&applied, &suggested));
+    assert(window.scaleChanges == previousScaleChanges + 1);
+    assert(window.getScaleFactor() == testDpi / 96.0 && window.reportedScale == window.getScaleFactor());
+
+    SendMessageW(hwnd, WM_DPICHANGED, MAKEWPARAM(initialDpi, initialDpi), reinterpret_cast<LPARAM>(&original));
+    app.idle();
+    assert(GetWindowRect(hwnd, &applied) && EqualRect(&applied, &original));
+    assert(window.scaleChanges == previousScaleChanges + 2);
+    assert(window.getScaleFactor() == initialDpi / 96.0);
+
     WINDOWINFO info = {};
     info.cbSize = sizeof(info);
     assert(GetWindowInfo(hwnd, &info));

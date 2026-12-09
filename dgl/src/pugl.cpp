@@ -315,6 +315,35 @@ START_NAMESPACE_DGL
 #endif
 
 // --------------------------------------------------------------------------------------------------------------------
+// DGL specific, display configuration
+
+std::vector<DGL_NAMESPACE::PuglDisplayInfo> puglGetDisplays(const PuglWorld* const world)
+{
+    if (world == nullptr)
+        return {};
+
+   #ifdef DGL_RUNTIME_BACKEND
+    return puglIsWayland(world) ? pugl_wl::puglPlatformDisplays(asWayland(world))
+                               : pugl_x11::puglPlatformDisplays(asX11(world));
+   #else
+    return puglPlatformDisplays(world);
+   #endif
+}
+
+uint64_t puglGetDisplayRevision(const PuglWorld* const world) noexcept
+{
+    if (world == nullptr)
+        return 0;
+
+   #ifdef DGL_RUNTIME_BACKEND
+    return puglIsWayland(world) ? pugl_wl::puglPlatformDisplayRevision(asWayland(world))
+                               : pugl_x11::puglPlatformDisplayRevision(asX11(world));
+   #else
+    return puglPlatformDisplayRevision(world);
+   #endif
+}
+
+// --------------------------------------------------------------------------------------------------------------------
 // DGL specific, borrowed Wayland connection
 
 PuglWorld* puglNewWorldWithWaylandDisplay(const PuglWorldType type,

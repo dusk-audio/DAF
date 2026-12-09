@@ -18,9 +18,12 @@
 #define DGL_APP_HPP_INCLUDED
 
 #include "Base.hpp"
+#include "Display.hpp"
 #include "WaylandInput.hpp"
 
 #include <cstddef>
+#include <functional>
+#include <vector>
 
 #ifdef DAF_NAMESPACE
 START_NAMESPACE_DAF
@@ -222,6 +225,24 @@ public:
       Returns kWindowSystemAuto where the platform has no choice of one, and when none could be opened.
    */
     WindowSystem getWindowSystem() const noexcept;
+
+   /**
+      Enumerate current displays on this application's windowing system.
+      May be called before creating a window, on the event thread.
+      Returns an empty list if the platform or connection cannot supply any displays.
+      On Wayland, positions, work areas and the identity of the primary display are unavailable.
+      On macOS desktop rectangles use the primary display's scale, like top-level window positions.
+    */
+    std::vector<DisplayInfo> getDisplays() const;
+
+   /**
+      Replace the display configuration callback, or clear it with an empty function.
+      The event loop delivers one callback for changes collected in an update.
+      Call getDisplays() from the callback to get the latest configuration.
+      On Windows, notifications are available to standalone applications and modules
+      with a DAF top-level window.
+    */
+    void setDisplayChangeCallback(std::function<void()> callback);
 
    /**
       Return callbacks for the host-managed input seat supplied at construction.

@@ -637,6 +637,7 @@ bool Window::PrivateData::setScaleFactor(const double newScaleFactor)
 
     const double oldScaleFactor = scaleFactor;
     scaleFactor = newScaleFactor;
+    nativeScaleChangePending = false;
 
     /* An auto-scaling window is sized as its unscaled minimum times the scale factor, and pugl was
        handed that product as the minimum size. Both now carry the old factor: rescale them by the
@@ -672,6 +673,13 @@ const GraphicsContext& Window::PrivateData::getGraphicsContext() const noexcept
 void Window::PrivateData::idleCallback()
 {
     const std::shared_ptr<bool> alive(idleAlive);
+    if (nativeScaleChangePending)
+    {
+        nativeScaleChangePending = false;
+        self->onScaleFactorChanged(scaleFactor);
+        if (!*alive) return;
+    }
+
     if (!isEmbed && view != nullptr)
     {
         const PuglViewStyleFlags state = puglGetViewStyle(view) & kWindowStateMask;
@@ -921,16 +929,28 @@ void Window::PrivateData::onPuglConfigure(const uint width, const uint height)
     DGL_DBGp("PUGL: onReshape : %d %d\n", width, height);
 
    #ifdef DGL_USING_WAYLAND
-    if (DGL_VIEW_IS_WAYLAND(view) && followsPuglScaleFactor)
+    const bool followsDisplayScale = DGL_VIEW_IS_WAYLAND(view);
+   #elif defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+    const bool followsDisplayScale = !isEmbed;
+   #endif
+   #if defined(DGL_USING_WAYLAND) || defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+    if (followsPuglScaleFactor && followsDisplayScale)
     {
         const double nextScaleFactor = DGL_NAMESPACE::getScaleFactor(view) * nativeScaleMultiplier;
 
         if (d_isNotEqual(scaleFactor, nextScaleFactor))
         {
             scaleFactor = nextScaleFactor;
+           #ifdef DGL_USING_WAYLAND
             if (autoScaling && maxWidth != 0)
                 updateGeometryConstraints();
             self->onScaleFactorChanged(scaleFactor);
+           #else
+            if (autoScaling)
+                updateGeometryConstraints();
+            // The callback runs after native dispatch, so it can retire the window.
+            nativeScaleChangePending = true;
+           #endif
         }
     }
    #endif

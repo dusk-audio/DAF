@@ -19,9 +19,11 @@
 
 #include "../Base.hpp"
 #include "../WaylandInput.hpp"
+#include "PuglDisplayInfo.hpp"
 
 // we will include all header files used in pugl.h in their C++ friendly form, then pugl stuff in custom namespace
 #include <cstddef>
+#include <vector>
 // stdbool.h rather than <cstdbool>, which C++17 deprecates and C++20 removes (libstdc++ warns about it)
 #include <stdbool.h>
 #ifdef DAF_PROPER_CPP11_SUPPORT
@@ -58,6 +60,9 @@ START_NAMESPACE_DGL
 #endif
 
 #include "pugl/pugl.h"
+
+std::vector<DGL_NAMESPACE::PuglDisplayInfo> puglGetDisplays(const PuglWorld* world);
+uint64_t puglGetDisplayRevision(const PuglWorld* world) noexcept;
 
 // --------------------------------------------------------------------------------------------------------------------
 

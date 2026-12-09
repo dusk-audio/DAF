@@ -48,6 +48,7 @@
 # pragma clang diagnostic push
 # pragma clang diagnostic ignored "-Wdeprecated-declarations"
 # import "pugl-upstream/src/mac.m"
+# include "pugl-extra/DisplaysMac.hpp"
 # import "pugl-upstream/src/mac_stub.m"
 # ifdef DGL_CAIRO
 #  import "pugl-upstream/src/mac_cairo.m"
@@ -67,6 +68,7 @@
 # endif
 #elif defined(DAF_OS_WINDOWS)
 # include "pugl-upstream/src/win.c"
+# include "pugl-extra/DisplaysWin.hpp"
 # include "pugl-upstream/src/win_stub.c"
 # ifdef DGL_CAIRO
 #  include "pugl-upstream/src/win_cairo.c"
@@ -86,6 +88,7 @@
 // can make the X server re-probe its outputs, delaying every UI open by up to hundreds of ms.
 # define USE_XRANDR 0
 # include "pugl-upstream/src/x11.c"
+# include "pugl-extra/DisplaysX11.hpp"
 # if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 6))
 #  pragma GCC diagnostic pop
 # endif
@@ -101,6 +104,7 @@
 # endif
 #elif defined(DGL_PUGL_WAYLAND)
 # include "pugl-extra/wayland.c"
+# include "pugl-extra/DisplaysWayland.hpp"
 # include "pugl-extra/wayland_stub.c"
 # ifdef DGL_CAIRO
 #  include "pugl-extra/wayland_cairo.c"
@@ -117,6 +121,23 @@
 #endif
 
 #include "pugl-upstream/src/common.c"
+
+#if defined(DAF_OS_HAIKU) || defined(DAF_OS_WASM)
+static std::vector<DGL_NAMESPACE::PuglDisplayInfo> puglPlatformDisplays(const PuglWorld*)
+{
+    return {};
+}
+#endif
+
+static uint64_t puglPlatformDisplayRevision(const PuglWorld* const world) noexcept
+{
+   #if defined(DAF_OS_HAIKU) || defined(DAF_OS_WASM)
+    (void)world;
+    return 0;
+   #else
+    return world->impl->displayRevision;
+   #endif
+}
 
 #if defined(DAF_OS_HAIKU) || defined(DAF_OS_WASM)
 PuglStatus puglSetViewStyle(PuglView*, PuglViewStyleFlags)

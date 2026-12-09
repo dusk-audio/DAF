@@ -28,7 +28,9 @@ typedef struct {
   Atom PUGL_CLIENT_MSG;
   Atom NET_ACTIVE_WINDOW;
   Atom NET_CLOSE_WINDOW;
+  Atom NET_CURRENT_DESKTOP;
   Atom NET_FRAME_EXTENTS;
+  Atom NET_WORKAREA;
   Atom NET_WM_NAME;
   Atom NET_WM_PID;
   Atom NET_WM_PING;
@@ -76,6 +78,12 @@ struct PuglWorldInternalsImpl {
   PuglX11Atoms atoms;
   XIM          xim;
   double       scaleFactor;
+  uint64_t     displayRevision;
+#ifdef HAVE_XRANDR
+  int          randrEventBase;
+  int          randrMajor;
+  int          randrMinor;
+#endif
   PuglTimer*   timers;
   size_t       numTimers;
   XID          serverTimeCounter;

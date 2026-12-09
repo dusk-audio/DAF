@@ -88,7 +88,8 @@ the clipboard and file dialogs, on native windowing for X11, Wayland, macOS and 
   Dear ImGui; see [widgets/README.md](widgets/README.md).
 - **High-DPI**: windows know their scale factor and can scale their content automatically. Host
   scale changes reach the UI, including in AU hosts that resize the view or move it between a
-  standard and a Retina display.
+  standard and a Retina display. Applications can enumerate [displays and work areas](dgl/src/displays.md)
+  and listen for configuration changes.
 - **File drag and drop**: a top-level window can receive files dragged from other applications
   (`Window::setAcceptingFileDrops()`, then `onFileDragEnter()` to `onFileDrop()`) on X11, Wayland,
   macOS and Windows, and start a drag of a file into other applications (`Window::startFileDrag()`)

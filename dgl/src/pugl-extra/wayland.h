@@ -24,19 +24,25 @@
    could never link.  The elaborated type specifiers below therefore resolve, by ordinary unqualified
    lookup, to the global declarations.  See the HAVE_WAYLAND arm near the top of pugl.cpp. */
 
-/// Maximum number of outputs (monitors) tracked per world / per view
-#define PUGL_WAYLAND_MAX_OUTPUTS 16
+/// Maximum number of outputs that can contribute to a single view's scale
+#define PUGL_WAYLAND_MAX_ENTERED_OUTPUTS 16
 
 /// Number of 120ths in a whole fractional scale step (wp_fractional_scale_v1 unit)
 #define PUGL_WAYLAND_SCALE_DENOM 120.0
 
-/// A monitor the compositor has advertised, with its integer scale
-typedef struct {
-  struct wl_output*   output;       ///< Proxy, NULL for an unused slot
+/// A monitor advertised by the compositor, with its current output properties
+typedef struct PuglWaylandOutput {
+  struct PuglWaylandOutput* next;   ///< Next output in the world's list
+  struct wl_output*   output;       ///< Owned proxy
   PuglWorldInternals* wimpl;        ///< Owning world, used to refresh entered views
   uint32_t            globalName;   ///< wl_registry name, used to handle global_remove
-  int32_t             scale;        ///< Integer scale factor, at least 1
-  bool                scaleChanged; ///< Whether the current wl_output batch changed scale
+  int32_t             width;        ///< Published transformed width in pixels, zero until a mode arrives
+  int32_t             height;       ///< Published transformed height in pixels, zero until a mode arrives
+  int32_t             scale;        ///< Published integer scale factor, at least 1
+  int32_t             modeWidth;    ///< Untransformed current mode, applied on wl_output.done
+  int32_t             modeHeight;
+  int32_t             pendingScale;
+  bool                swapsAxes;    ///< Whether the pending transform swaps width and height
 } PuglWaylandOutput;
 
 /// An application timer started by puglStartTimer(), backed by a timerfd
@@ -233,8 +239,8 @@ struct PuglWorldInternalsImpl {
   PuglWaylandPipeRecv* activeRecv;
 
   // Outputs
-  PuglWaylandOutput outputs[PUGL_WAYLAND_MAX_OUTPUTS];
-  uint32_t          numOutputs;
+  PuglWaylandOutput* outputs;
+  uint64_t           displayRevision;
 
   // Application timers
   PuglWaylandTimer* timers;
@@ -298,7 +304,7 @@ struct PuglInternalsImpl {
   PuglWaylandClipboard clipboard;
 
   /// Outputs this surface currently overlaps, tracked via wl_surface.enter/leave
-  struct wl_output* enteredOutputs[PUGL_WAYLAND_MAX_OUTPUTS];
+  struct wl_output* enteredOutputs[PUGL_WAYLAND_MAX_ENTERED_OUTPUTS];
   uint32_t          numEnteredOutputs;
 
   bool hasPresented;       ///< A buffer has been committed since the last unmap

@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 3.15)
+project(DafDisplayTests LANGUAGES CXX)
+enable_testing()
+
+get_filename_component(DAF_ROOT "../.." ABSOLUTE)
+set(DAF_LIBRARIES OFF CACHE BOOL "" FORCE)
+set(DAF_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(DAF_WIDGETS_GALLERY OFF CACHE BOOL "" FORCE)
+add_subdirectory("${DAF_ROOT}" daf)
+daf__add_dgl_external(FALSE FALSE)
+
+add_executable(display-enumeration "${DAF_ROOT}/tests/DisplayEnumeration.cpp")
+target_compile_features(display-enumeration PRIVATE cxx_std_11)
+target_include_directories(display-enumeration PRIVATE "${DAF_ROOT}")
+target_link_libraries(display-enumeration PRIVATE dgl-external dgl-external-definitions dgl-system-libs-definitions)
+add_test(NAME display-enumeration COMMAND display-enumeration)
+set_tests_properties(display-enumeration PROPERTIES TIMEOUT 30)

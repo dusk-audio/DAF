@@ -1299,6 +1299,13 @@ flagDiffers(const uint32_t lhs, const uint32_t rhs, const uint32_t mask)
   [window dispatchCurrentConfiguration];
 }
 
+- (void)windowDidChangeBackingProperties:(NSNotification*)notification
+{
+  (void)notification;
+
+  [window dispatchCurrentConfiguration];
+}
+
 - (void)windowDidBecomeKey:(NSNotification*)notification
 {
   (void)notification;
@@ -1451,10 +1458,14 @@ puglInitWorldInternals(PuglWorldType type, PuglWorldFlags PUGL_UNUSED(flags))
 {
   PuglWorldInternals* impl =
     (PuglWorldInternals*)calloc(1, sizeof(PuglWorldInternals));
+  if (!impl) {
+    return NULL;
+  }
 
   impl->app = [NSApplication sharedApplication];
 
   if (mach_timebase_info(&impl->timebaseInfo)) {
+    free(impl);
     return NULL;
   }
 
@@ -1464,12 +1475,24 @@ puglInitWorldInternals(PuglWorldType type, PuglWorldFlags PUGL_UNUSED(flags))
     [impl->app setActivationPolicy:NSApplicationActivationPolicyRegular];
   }
 
+  impl->screenParametersObserver = [[[NSNotificationCenter defaultCenter]
+    addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                object:impl->app
+                 queue:nil
+            usingBlock:^(NSNotification* notification) {
+              (void)notification;
+              ++impl->displayRevision;
+            }] retain];
+
   return impl;
 }
 
 void
 puglFreeWorldInternals(PuglWorld* world)
 {
+  [[NSNotificationCenter defaultCenter] removeObserver:world->impl->screenParametersObserver];
+  [world->impl->screenParametersObserver release];
+
   if (world->impl->autoreleasePool) {
     [world->impl->autoreleasePool drain];
   }

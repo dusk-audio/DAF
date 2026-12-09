@@ -45,7 +45,7 @@
 #  endif
 #endif
 
-#if USE_XRANDR
+#if USE_XRANDR || defined(HAVE_XRANDR)
 #  include <X11/extensions/Xrandr.h>
 #endif
 
@@ -212,12 +212,11 @@ initXSync(PuglWorldInternals* const impl)
 }
 
 static double
-puglX11GetDisplayScaleFactor(Display* const display)
+puglX11ScaleFromResources(const char* const resources)
 {
-  double            dpi = 96.0;
-  const char* const rms = XResourceManagerString(display);
-  if (rms) {
-    XrmDatabase db = XrmGetStringDatabase(rms);
+  double dpi = 96.0;
+  if (resources) {
+    XrmDatabase db = XrmGetStringDatabase(resources);
     if (db) {
       XrmValue value = {0U, NULL};
       char*    type  = NULL;
@@ -238,6 +237,42 @@ puglX11GetDisplayScaleFactor(Display* const display)
   return dpi / 96.0;
 }
 
+#ifdef HAVE_XRANDR
+static bool
+puglX11HasRandRVersion(const PuglWorldInternals* const impl, const int minor)
+{
+  return impl->randrMajor > 1 || (impl->randrMajor == 1 && impl->randrMinor >= minor);
+}
+#endif
+
+static void
+puglX11WatchDisplays(PuglWorldInternals* const impl)
+{
+  Display* const display      = impl->display;
+  const Window   root         = DefaultRootWindow(display);
+  const Window   settingsRoot = RootWindow(display, 0);
+
+  XSelectInput(display, root, StructureNotifyMask | PropertyChangeMask);
+  if (settingsRoot != root) {
+    XSelectInput(display, settingsRoot, PropertyChangeMask);
+  }
+
+#ifdef HAVE_XRANDR
+  int errorBase = 0;
+  if (!XRRQueryExtension(display, &impl->randrEventBase, &errorBase) ||
+      !XRRQueryVersion(display, &impl->randrMajor, &impl->randrMinor)) {
+    impl->randrEventBase = -1;
+    return;
+  }
+
+  int mask = RRScreenChangeNotifyMask;
+  if (puglX11HasRandRVersion(impl, 2)) {
+    mask |= RRCrtcChangeNotifyMask | RROutputChangeNotifyMask;
+  }
+  XRRSelectInput(display, root, mask);
+#endif
+}
+
 PuglWorldInternals*
 puglInitWorldInternals(const PuglWorldType type, const PuglWorldFlags flags)
 {
@@ -254,7 +289,7 @@ puglInitWorldInternals(const PuglWorldType type, const PuglWorldFlags flags)
     (PuglWorldInternals*)calloc(1, sizeof(PuglWorldInternals));
 
   impl->display     = display;
-  impl->scaleFactor = puglX11GetDisplayScaleFactor(display);
+  impl->scaleFactor = puglX11ScaleFromResources(XResourceManagerString(display));
 
   // Intern the various atoms we'll need
 
@@ -267,7 +302,9 @@ puglInitWorldInternals(const PuglWorldType type, const PuglWorldFlags flags)
   impl->atoms.PUGL_CLIENT_MSG   = XInternAtom(display, "_PUGL_CLIENT_MSG", 0);
   impl->atoms.NET_ACTIVE_WINDOW = XInternAtom(display, "_NET_ACTIVE_WINDOW", 0);
   impl->atoms.NET_CLOSE_WINDOW  = XInternAtom(display, "_NET_CLOSE_WINDOW", 0);
+  impl->atoms.NET_CURRENT_DESKTOP = XInternAtom(display, "_NET_CURRENT_DESKTOP", 0);
   impl->atoms.NET_FRAME_EXTENTS = XInternAtom(display, "_NET_FRAME_EXTENTS", 0);
+  impl->atoms.NET_WORKAREA      = XInternAtom(display, "_NET_WORKAREA", 0);
   impl->atoms.NET_WM_NAME       = XInternAtom(display, "_NET_WM_NAME", 0);
   impl->atoms.NET_WM_PID        = XInternAtom(display, "_NET_WM_PID", 0);
   impl->atoms.NET_WM_PING       = XInternAtom(display, "_NET_WM_PING", 0);
@@ -310,6 +347,7 @@ puglInitWorldInternals(const PuglWorldType type, const PuglWorldFlags flags)
 
   XrmInitialize();
   initXSync(impl);
+  puglX11WatchDisplays(impl);
   XFlush(display);
 
   return impl;
@@ -2027,6 +2065,57 @@ handleTimerEvent(PuglWorld* const world, const XEvent xevent)
   return false;
 }
 
+static void
+handleX11DisplayEvent(PuglWorldInternals* const impl, XEvent* const event)
+{
+#ifdef HAVE_XRANDR
+  const bool randrEvent = impl->randrEventBase >= 0 &&
+    (event->type == impl->randrEventBase + RRScreenChangeNotify ||
+     (puglX11HasRandRVersion(impl, 2) && event->type == impl->randrEventBase + RRNotify));
+  if (randrEvent) {
+    XRRUpdateConfiguration(event);
+    ++impl->displayRevision;
+    return;
+  }
+#endif
+
+  if (event->type != ConfigureNotify && event->type != PropertyNotify) {
+    return;
+  }
+
+  Display* const display = impl->display;
+  const Window   root    = DefaultRootWindow(display);
+
+  if (event->type == ConfigureNotify && event->xconfigure.window == root) {
+#ifdef HAVE_XRANDR
+    XRRUpdateConfiguration(event);
+#endif
+    ++impl->displayRevision;
+  } else if (event->type == PropertyNotify) {
+    const XPropertyEvent* const property = &event->xproperty;
+    if (property->window == root &&
+        (property->atom == impl->atoms.NET_WORKAREA || property->atom == impl->atoms.NET_CURRENT_DESKTOP)) {
+      ++impl->displayRevision;
+    } else if (property->window == RootWindow(display, 0) && property->atom == XA_RESOURCE_MANAGER) {
+      Atom          type       = None;
+      int           format     = 0;
+      unsigned long count      = 0U;
+      unsigned long bytesAfter = 0U;
+      uint8_t*      resources  = NULL;
+      if (XGetWindowProperty(display, property->window, XA_RESOURCE_MANAGER, 0, LONG_MAX, False,
+                             XA_STRING, &type, &format, &count, &bytesAfter, &resources) == Success) {
+        const double scale = puglX11ScaleFromResources(type == XA_STRING && format == 8
+                                                      ? (const char*)resources : NULL);
+        if (impl->scaleFactor != scale) {
+          impl->scaleFactor = scale;
+          ++impl->displayRevision;
+        }
+      }
+      XFree(resources);
+    }
+  }
+}
+
 static PuglStatus
 dispatchX11Events(PuglWorld* const world)
 {
@@ -2043,6 +2132,8 @@ dispatchX11Events(PuglWorld* const world)
   while (XEventsQueued(display, QueuedAfterReading) > 0) {
     XEvent xevent;
     XNextEvent(display, &xevent);
+
+    handleX11DisplayEvent(world->impl, &xevent);
 
     if (handleTimerEvent(world, xevent)) {
       continue;

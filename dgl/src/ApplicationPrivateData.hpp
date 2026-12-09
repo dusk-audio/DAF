@@ -19,8 +19,10 @@
 
 #include "../Application.hpp"
 #include "IdleCallbacks.hpp"
+#include "PuglDisplayInfo.hpp"
 
 #include <list>
+#include <memory>
 
 #ifdef DAF_OS_WINDOWS
 # ifndef NOMINMAX
@@ -48,7 +50,7 @@ typedef struct PuglWorldImpl PuglWorld;
 
 // --------------------------------------------------------------------------------------------------------------------
 
-struct Application::PrivateData {
+struct Application::PrivateData : IdleCallback {
     /** Pugl world instance. */
     PuglWorld* const world;
 
@@ -82,7 +84,11 @@ struct Application::PrivateData {
 
     /** List of idle callbacks for this application. */
     IdleCallbacks idleCallbacks;
+    const std::shared_ptr<bool> alive = std::make_shared<bool>(true);
     ClipboardCallbacks clipboardCallbacks;
+    std::shared_ptr<std::function<void()>> displayChangeCallback;
+    std::vector<PuglDisplayInfo> displaySnapshot;
+    uint64_t displayRevision = 0;
 
     /** Constructor and destructor */
     explicit PrivateData(bool standalone, Type type, WindowSystem windowSystem);
@@ -105,6 +111,9 @@ struct Application::PrivateData {
 
     /** Run each idle callback without updating pugl world. */
     void triggerIdleCallbacks();
+
+    /** Deliver a display change after the platform has processed its events. */
+    void idleCallback() override;
 
     /** Trigger a repaint of all windows if @a needsRepaint is true. */
     void repaintIfNeeeded();

@@ -20,6 +20,7 @@
 #include "pugl.hpp"
 
 #include <ctime>
+#include <utility>
 
 START_NAMESPACE_DGL
 
@@ -54,6 +55,44 @@ const char* Application::getClassName() const noexcept
 WaylandInput Application::getWaylandInput() const noexcept
 {
     return puglGetWaylandInput(pData->world);
+}
+
+static Rectangle<int> displayRectangle(const PuglDisplayInfo::Rectangle& rect)
+{
+    return Rectangle<int>(rect.x, rect.y, rect.width, rect.height);
+}
+
+std::vector<DisplayInfo> Application::getDisplays() const
+{
+    const auto nativeDisplays = puglGetDisplays(pData->world);
+    std::vector<DisplayInfo> displays;
+    displays.reserve(nativeDisplays.size());
+    for (const PuglDisplayInfo& native : nativeDisplays)
+    {
+        DisplayInfo info;
+        info.bounds = displayRectangle(native.bounds);
+        info.workArea = displayRectangle(native.workArea);
+        info.scaleFactor = native.scaleFactor;
+        info.isPrimary = native.isPrimary;
+        info.hasPosition = native.hasPosition;
+        displays.push_back(info);
+    }
+    return displays;
+}
+
+void Application::setDisplayChangeCallback(std::function<void()> callback)
+{
+    const bool registered = bool(pData->displayChangeCallback);
+    pData->displaySnapshot = callback ? puglGetDisplays(pData->world) : std::vector<PuglDisplayInfo>();
+    pData->displayChangeCallback = callback
+        ? std::make_shared<std::function<void()>>(std::move(callback))
+        : nullptr;
+    pData->displayRevision = puglGetDisplayRevision(pData->world);
+
+    if (!registered && pData->displayChangeCallback)
+        pData->idleCallbacks.push_back(pData);
+    else if (registered && !pData->displayChangeCallback)
+        pData->idleCallbacks.remove(pData);
 }
 
 bool Application::activateWaylandSurface(void* const surface, const char* const token) noexcept
@@ -140,6 +179,7 @@ Application::PrivateData::PrivateData(PuglWorld* const nativeWorld, const bool s
 
 Application::PrivateData::~PrivateData()
 {
+    *alive = false;
     DAF_SAFE_ASSERT(isStarting || isQuitting);
     DAF_SAFE_ASSERT(visibleWindows == 0);
 
@@ -189,6 +229,22 @@ void Application::PrivateData::idle(const uint timeoutInMs)
     }
 
     triggerIdleCallbacks();
+}
+
+void Application::PrivateData::idleCallback()
+{
+    const uint64_t revision = puglGetDisplayRevision(world);
+    if (displayRevision == revision)
+        return;
+
+    displayRevision = revision;
+    auto displays = puglGetDisplays(world);
+    if (displays == displaySnapshot)
+        return;
+
+    displaySnapshot = std::move(displays);
+    const auto callback = displayChangeCallback;
+    (*callback)();
 }
 
 void Application::PrivateData::triggerIdleCallbacks()

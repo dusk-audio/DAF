@@ -86,6 +86,111 @@ static void testActivationProtocol()
     }
 }
 
+static void testOutputDisplays()
+{
+    for (const uint32_t version : {1U, 2U})
+    {
+        ConnectionServer server(true, true, false, false, version);
+        wl_display* const display = server.connect();
+        DGL_NAMESPACE::PuglWorld* const world = puglNewWorldWithWaylandDisplay(PUGL_MODULE, 0, display);
+        assert(world);
+        auto* const impl = static_cast<wl::PuglWorld*>(world)->impl;
+        auto* const output = impl->outputs;
+        assert(output && !output->next);
+        const auto checkDisplay = [&](const int width, const int height, const double scale, const uint64_t revision) {
+            const auto displays = DGL_NAMESPACE::puglGetDisplays(world);
+            assert(displays.size() == 1U);
+            assert(displays.front().id == output->globalName);
+            assert(displays.front().bounds.x == 0 && displays.front().bounds.y == 0);
+            assert(displays.front().bounds.width == width && displays.front().bounds.height == height);
+            assert(displays.front().workArea.width == 0 && displays.front().workArea.height == 0);
+            assert(displays.front().scaleFactor == scale);
+            assert(!displays.front().hasPosition && !displays.front().isPrimary);
+            assert(DGL_NAMESPACE::puglGetDisplayRevision(world) == revision);
+        };
+
+        const double initialScale = version == 1U ? 1.0 : 2.0;
+        checkDisplay(1920, 1080, initialScale, 1U);
+        wl::puglWaylandOutputMode(output, output->output, WL_OUTPUT_MODE_PREFERRED, 800, 600, 60000);
+        wl::puglWaylandOutputGeometry(output, output->output, 500, 300, 0, 0, 0, "", "", WL_OUTPUT_TRANSFORM_FLIPPED_90);
+        if (version >= WL_OUTPUT_DONE_SINCE_VERSION)
+        {
+            wl::puglWaylandOutputScale(output, output->output, 3);
+            checkDisplay(1920, 1080, initialScale, 1U);
+            assert(output->scale == 2);
+            wl::puglWaylandOutputDone(output, output->output);
+            checkDisplay(1080, 1920, 3.0, 2U);
+            assert(output->scale == 3);
+            wl::puglWaylandOutputDone(output, output->output);
+            checkDisplay(1080, 1920, 3.0, 2U);
+        }
+        else
+        {
+            checkDisplay(1080, 1920, 1.0, 2U);
+        }
+
+        const double updatedScale = version == 1U ? 1.0 : 3.0;
+        wl::puglWaylandOutputMode(output, output->output, WL_OUTPUT_MODE_CURRENT, 1600, 900, 60000);
+        if (version >= WL_OUTPUT_DONE_SINCE_VERSION)
+        {
+            checkDisplay(1080, 1920, updatedScale, 2U);
+            wl::puglWaylandOutputDone(output, output->output);
+        }
+        checkDisplay(900, 1600, updatedScale, 3U);
+
+        wl::puglWaylandRegistryGlobalRemove(impl, impl->registry, output->globalName);
+        assert(DGL_NAMESPACE::puglGetDisplays(world).empty());
+        assert(DGL_NAMESPACE::puglGetDisplayRevision(world) == 4U);
+        DGL_NAMESPACE::puglFreeWorld(world);
+        wl_display_disconnect(display);
+    }
+}
+
+static void testManyOutputs()
+{
+    constexpr uint32_t outputCount = 20;
+    ConnectionServer server(true, true, false, false, 2, outputCount);
+    wl_display* const display = server.connect();
+    DGL_NAMESPACE::PuglWorld* const world = puglNewWorldWithWaylandDisplay(PUGL_MODULE, 0, display);
+    assert(world);
+    auto* const view = static_cast<wl::PuglView*>(DGL_NAMESPACE::puglNewView(world));
+    assert(view);
+    auto* const impl = view->world->impl;
+    assert(DGL_NAMESPACE::puglGetDisplays(world).size() == outputCount);
+    assert(DGL_NAMESPACE::puglGetDisplayRevision(world) == outputCount);
+
+    for (auto* output = impl->outputs; output; output = output->next)
+        wl::puglWaylandSurfaceEnter(view, nullptr, output->output);
+    assert(view->impl->numEnteredOutputs == PUGL_WAYLAND_MAX_ENTERED_OUTPUTS);
+
+    const uint32_t removedName = impl->outputs->globalName;
+    auto* const retained = impl->outputs->next;
+    wl::puglWaylandRegistryGlobalRemove(impl, impl->registry, removedName);
+    assert(view->impl->numEnteredOutputs == PUGL_WAYLAND_MAX_ENTERED_OUTPUTS - 1U);
+    assert(wl_output_get_user_data(retained->output) == retained);
+    wl::puglWaylandOutputScale(retained, retained->output, 3);
+    wl::puglWaylandOutputDone(retained, retained->output);
+    assert(view->impl->scale == 3.0);
+
+    const auto displays = DGL_NAMESPACE::puglGetDisplays(world);
+    assert(displays.size() == outputCount - 1U);
+    bool foundRetained = false;
+    for (const auto& output : displays)
+    {
+        assert(output.id != removedName);
+        if (output.id == retained->globalName)
+        {
+            assert(output.scaleFactor == 3.0);
+            foundRetained = true;
+        }
+    }
+    assert(foundRetained && DGL_NAMESPACE::puglGetDisplayRevision(world) == outputCount + 2U);
+
+    DGL_NAMESPACE::puglFreeView(view);
+    DGL_NAMESPACE::puglFreeWorld(world);
+    wl_display_disconnect(display);
+}
+
 static void testWindowGeometryInsets()
 {
     ConnectionServer server;
@@ -124,7 +229,7 @@ static void testWindowGeometryInsets()
     configureAndCheck(11, INT16_MAX - 6, INT16_MAX, 4);
 
     // At 2x the logical limit is lower, and the buffer must be divisible by the scale.
-    wl::puglWaylandSurfaceEnter(view, view->impl->wlSurface, view->world->impl->outputs[0].output);
+    wl::puglWaylandSurfaceEnter(view, view->impl->wlSurface, view->world->impl->outputs->output);
     assert(wl::puglWaylandSetWindowGeometryInsets(view, ~0u, 8, ~0u, 12) == PUGL_SUCCESS);
     configureAndCheck(12, INT16_MAX / 2 - 6, INT16_MAX - 1, 6);
     assert(view->impl->bufferScale == 2);
@@ -212,7 +317,8 @@ static void testBorrowedConnection()
         assert(std::getenv("XDG_ACTIVATION_TOKEN"));
         assert(std::strcmp(std::getenv("XDG_ACTIVATION_TOKEN"), "host-launch-token") == 0);
         assert(hostCalls == 0);
-        assert(nativeWorld->impl->numOutputs == 1U && nativeWorld->impl->outputs[0].scale == 2);
+        const auto* const output = nativeWorld->impl->outputs;
+        assert(output && !output->next && output->scale == 2);
 
         unsigned privateCalls = 0;
         queueSync(display, nullptr, &syncListener, &hostCalls);
@@ -836,7 +942,7 @@ static void testForeignSurface()
     wl_output_set_user_data(output, &foreignData);
     puglWaylandSurfaceEnter(view, view->impl->wlSurface, output);
     assert(view->impl->bufferScale == 1 && view->impl->numEnteredOutputs == 0);
-    puglWaylandSurfaceEnter(view, view->impl->wlSurface, impl->outputs[0].output);
+    puglWaylandSurfaceEnter(view, view->impl->wlSurface, impl->outputs->output);
     assert(view->impl->bufferScale == 2 && view->impl->numEnteredOutputs == 1);
     assert(wl_output_get_user_data(output) == &foreignData);
     wl_output_destroy(output);
@@ -1124,15 +1230,6 @@ int main()
     close(oversizedPipe[0]);
     close(oversizedPipe[1]);
 
-    // Output scale changes are latched until wl_output.done completes the atomic event batch.
-    PuglWaylandOutput output = {};
-    output.scale = 1;
-    puglWaylandOutputScale(&output, nullptr, 2);
-    assert(output.scale == 2);
-    assert(output.scaleChanged);
-    puglWaylandOutputDone(&output, nullptr);
-    assert(!output.scaleChanged);
-
     // Removing a view closes all of its timers while preserving timers owned by other views.
     int viewTokenA = 0;
     int viewTokenB = 0;
@@ -1187,6 +1284,8 @@ int main()
     assert(!puglGetWaylandInput(nullptr).data);
     alarm(30); // Bound a broken protocol or an accidental blocking borrowed-world update.
     testActivationProtocol();
+    testOutputDisplays();
+    testManyOutputs();
     testWindowGeometryInsets();
     testBorrowedConnection();
     testConnectionOwnership();

@@ -37,6 +37,8 @@ static bool puglMacDropDefersClose(PuglWrapperView* wrapper, PuglWindow* window)
 struct PuglWorldInternalsImpl {
   NSApplication*            app;
   NSAutoreleasePool*        autoreleasePool;
+  id                        screenParametersObserver;
+  uint64_t                  displayRevision;
   struct mach_timebase_info timebaseInfo;
 };
 

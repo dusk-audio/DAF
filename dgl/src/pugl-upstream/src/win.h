@@ -18,7 +18,12 @@ typedef PIXELFORMATDESCRIPTOR PuglWinPFD;
 struct PuglWinDropTarget;
 
 struct PuglWorldInternalsImpl {
-  double timerFrequency;
+  double    timerFrequency;
+  uint64_t  displayRevision;
+  HWND      displayListener;
+  HANDLE    displayScaleEvent;
+  HMODULE   displayScaleModule;
+  DWORD_PTR displayScaleCookie;
 };
 
 struct PuglInternalsImpl {

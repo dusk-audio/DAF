@@ -182,19 +182,23 @@ void Application::exec(const uint idleTimeInMs)
 
 #if defined(__EMSCRIPTEN__)
     emscripten_set_main_loop_arg(app_idle, this, 0, true);
-#elif defined(DAF_OS_MAC)
+#else
+    // An idle callback can destroy the application that owns the event loop.
+    const auto alive = pData->alive;
+   #ifdef DAF_OS_MAC
     const CFTimeInterval idleTimeInSecs = static_cast<CFTimeInterval>(idleTimeInMs) / 1000;
 
-    while (! pData->isQuitting)
+    while (*alive && !pData->isQuitting)
     {
         pData->idle(0);
 
-        if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, idleTimeInSecs, true) == kCFRunLoopRunFinished)
+        if (!*alive || CFRunLoopRunInMode(kCFRunLoopDefaultMode, idleTimeInSecs, true) == kCFRunLoopRunFinished)
             break;
     }
-#else
-    while (! pData->isQuitting)
+   #else
+    while (*alive && !pData->isQuitting)
         pData->idle(idleTimeInMs);
+   #endif
 #endif
 }
 
