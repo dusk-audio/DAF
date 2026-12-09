@@ -33,6 +33,12 @@ The headers every format needs are in the tree, so there is no SDK to download. 
 under permissive terms except LADSPA's and DSSI's, which are LGPL; see [LICENSING.md](LICENSING.md).
 [FEATURES.md](FEATURES.md) lists what each format supports.
 
+### Application audio devices
+
+Standalones can link the `daf-audio` library directly to enumerate and open audio devices. It
+provides planar float callbacks, timestamps, latency and device-change reporting for PipeWire,
+ALSA, CoreAudio, WASAPI and optional ASIO. See the [audio module build and usage guide](audio/README.md).
+
 ### Plugin API
 
 - **Parameters** with ranges, units, enumerations, groups, boolean, integer and logarithmic hints,

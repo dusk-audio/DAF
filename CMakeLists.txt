@@ -53,12 +53,26 @@ endif()
 option(DAF_LIBRARIES "Build the libraries" "${DAF_BUILD_FROM_HERE}")
 option(DAF_WIDGETS_GALLERY "Build the widget gallery" "${DAF_BUILD_FROM_HERE}")
 option(DAF_EXAMPLES "Build the examples" "${DAF_BUILD_FROM_HERE}")
+set(DAF_AUDIO_DEFAULT "${DAF_BUILD_FROM_HERE}")
+if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+  set(DAF_AUDIO_DEFAULT OFF)
+endif()
+option(DAF_AUDIO "Build the standalone audio device library" "${DAF_AUDIO_DEFAULT}")
+unset(DAF_AUDIO_DEFAULT)
 
 set(DAF_ROOT_DIR "${PROJECT_SOURCE_DIR}" CACHE INTERNAL
   "Root directory of the Dusk Audio Framework.")
 
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 include(DAF-plugin)
+
+if(DAF_AUDIO)
+  add_subdirectory(audio)
+  if(DAF_EXAMPLES)
+    add_executable(daf-audio-devices audio/example/Devices.cpp)
+    target_link_libraries(daf-audio-devices PRIVATE daf-audio)
+  endif()
+endif()
 
 if(DAF_LIBRARIES)
   find_package(PkgConfig QUIET)
