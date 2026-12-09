@@ -61,6 +61,11 @@ b9edf66597586c914b5b1ff3d964d7ed201adab9:
   xdg-activation-v1.xml             staging/xdg-activation/xdg-activation-v1.xml
   xdg_activation_v1, xdg_activation_token_v1                         1
 
+The text-input-v3 protocol is from the wayland-protocols 1.38 release:
+
+  text-input-unstable-v3.xml        unstable/text-input/text-input-unstable-v3.xml
+  zwp_text_input_manager_v3, zwp_text_input_v3                      1
+
 The core protocol, wayland.xml, is vendored as well, for DGL_BACKEND=both builds only. Those load
 libwayland-client at runtime instead of linking it (see dgl/src/pugl-extra/wayland-loader-names.h),
 so the wl_*_interface objects that the protocol code refers to cannot come from the library: they
@@ -85,7 +90,7 @@ Regenerating
 With wayland-scanner installed, from this directory:
 
     for p in xdg-shell viewporter fractional-scale-v1 xdg-decoration-unstable-v1 \
-             xdg-foreign-unstable-v2 xdg-activation-v1; do
+             xdg-foreign-unstable-v2 xdg-activation-v1 text-input-unstable-v3; do
         wayland-scanner client-header "$p.xml" "$p-client-protocol.h"
         wayland-scanner private-code   "$p.xml" "$p-protocol.c"
     done

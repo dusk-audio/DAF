@@ -30,6 +30,10 @@
 
 #include "dgl/src/pugl.cpp"
 
+#include <clocale>
+#include <cstdio>
+#include <string>
+
 #ifdef DGL_RUNTIME_BACKEND
 // A DGL_BACKEND=both build compiles the X11 backend into a namespace of its own, see pugl-dispatch.hpp.
 using DGL_NAMESPACE::pugl_x11::PuglX11ErrorTrap;
@@ -39,6 +43,9 @@ using DGL_NAMESPACE::pugl_x11::puglX11TrapError;
 #endif
 
 static int hostErrorCount = 0;
+static std::string inputCommit;
+static std::string legacyText;
+static unsigned inputCommits = 0;
 
 static int hostErrorHandler(Display*, XErrorEvent*)
 {
@@ -46,9 +53,28 @@ static int hostErrorHandler(Display*, XErrorEvent*)
     return 0;
 }
 
-static DGL_NAMESPACE::PuglStatus onEvent(DGL_NAMESPACE::PuglView*, const DGL_NAMESPACE::PuglEvent*)
+static DGL_NAMESPACE::PuglStatus onEvent(DGL_NAMESPACE::PuglView*, const DGL_NAMESPACE::PuglEvent* const event)
 {
+    if (event->type == DGL_NAMESPACE::PUGL_TEXT_COMMIT)
+    {
+        inputCommit = event->textInput.utf8;
+        ++inputCommits;
+    }
+    if (event->type == DGL_NAMESPACE::PUGL_TEXT)
+        legacyText = event->text.string;
     return DGL_NAMESPACE::PUGL_SUCCESS;
+}
+
+static void queueKey(Display* const display, const ::Window window, const KeySym key)
+{
+    XEvent event = {};
+    event.xkey.type = KeyPress;
+    event.xkey.display = display;
+    event.xkey.window = window;
+    event.xkey.root = DefaultRootWindow(display);
+    event.xkey.same_screen = True;
+    event.xkey.keycode = XKeysymToKeycode(display, key);
+    XPutBackEvent(display, &event);
 }
 
 static ::Window makeTopLevel(Display* const display)
@@ -83,6 +109,36 @@ static bool waitViewable(DGL_NAMESPACE::PuglWorld* const world, Display* const d
 int main()
 {
     using namespace DGL_NAMESPACE;
+
+    std::setlocale(LC_CTYPE, "C");
+    setenv("LC_ALL", "C.UTF-8", 1);
+    const std::string expectedCommit = std::string(70, 'x') + "\xe6\x97\xa5\xe6\x9c\xac";
+    char composePath[] = "/tmp/daf-xcompose-XXXXXX";
+    const int composeFd = mkstemp(composePath);
+    DAF_ASSERT_NOT_EQUAL(composeFd, -1, "create a local XIM Compose table");
+    if (FILE* const compose = fdopen(composeFd, "w"))
+    {
+        std::fprintf(compose, "<F12> <a> : \"%s\"\n", expectedCommit.c_str());
+        std::fclose(compose);
+    }
+    else
+    {
+        close(composeFd);
+        unlink(composePath);
+        return 1;
+    }
+    setenv("XCOMPOSEFILE", composePath, 1);
+    setenv("XMODIFIERS", "@im=none", 1);
+
+#ifdef DGL_RUNTIME_BACKEND
+    PuglWorld* const standalone = puglNewWorldOnSystem(PUGL_PROGRAM, 0, true);
+#else
+    PuglWorld* const standalone = puglNewWorld(PUGL_PROGRAM, 0);
+#endif
+    DAF_ASSERT_NOT_EQUAL(standalone, nullptr, "standalone X11 world");
+    DAF_ASSERT_NOT_EQUAL(std::strcmp(std::setlocale(LC_CTYPE, nullptr), "C"), 0,
+                         "the standalone world initialized LC_CTYPE from the environment");
+    puglFreeWorld(standalone);
 
     Display* const host = XOpenDisplay(nullptr);
     DAF_ASSERT_NOT_EQUAL(host, nullptr, "an X server is reachable");
@@ -123,6 +179,22 @@ int main()
     DAF_ASSERT_EQUAL(puglGrabFocus(view), PUGL_SUCCESS, "the view takes focus from its own host window");
     XSync(display, False);
     DAF_ASSERT_EQUAL(focusOf(host), viewWindow, "the view has the focus");
+
+    // The local XIM Compose table supplies a multi-character result larger than the lookup buffer.
+    puglUpdate(world, 0.0);
+    puglSetTextInput(view, true, {14, 22, 1, 16});
+    queueKey(display, viewWindow, XK_F12);
+    puglUpdate(world, 0.0);
+    DAF_ASSERT_EQUAL(inputCommits, 0u, "the first Compose key is consumed without committing");
+    queueKey(display, viewWindow, XK_a);
+    puglUpdate(world, 0.0);
+    DAF_ASSERT_EQUAL(inputCommits, 1u, "XIM delivers the composition as one commit");
+    DAF_ASSERT_EQUAL(inputCommit, expectedCommit, "XIM buffer growth preserves the whole UTF-8 commit");
+    puglSetTextInput(view, false, {});
+    queueKey(display, viewWindow, XK_a);
+    puglUpdate(world, 0.0);
+    unlink(composePath);
+    DAF_ASSERT_EQUAL(legacyText, std::string("a"), "disabling the session restores character input");
 
     // 3. closing the plugin window withdraws the host's top level with the view in it: the
     //    keyboard must not be left with no window at all
@@ -213,8 +285,19 @@ int main()
 
     // a host may destroy its window, and the view's with it, before letting the view go
     hostErrorCount = 0;
+#ifdef DGL_RUNTIME_BACKEND
+    auto* const nativeView = static_cast<pugl_x11::PuglView*>(view);
+#else
+    auto* const nativeView = view;
+#endif
+    DAF_ASSERT_NOT_EQUAL(nativeView->impl->xic, nullptr, "the child has an XIM context before host teardown");
     XDestroyWindow(host, hostWindow);
     XSync(host, False);
+    XSync(display, False);
+    puglUpdate(world, 0.0);
+    DAF_ASSERT_EQUAL(puglGetNativeView(view), PuglNativeView(0), "DestroyNotify cleared the child window");
+    puglUnrealize(view);
+    DAF_ASSERT_EQUAL(nativeView->impl->xic, nullptr, "unrealize releases the XIM context after DestroyNotify");
     puglFreeView(view);
     puglFreeWorld(world);
     DAF_ASSERT_EQUAL(hostErrorCount, 0, "tearing down after the host destroyed the window reports nothing");

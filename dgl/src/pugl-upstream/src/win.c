@@ -12,9 +12,11 @@
 
 #include <dbt.h>
 #include <dwmapi.h>
+#include <imm.h>
 #include <windows.h>
 #include <windowsx.h>
 
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -69,46 +71,21 @@ typedef HRESULT(WINAPI* PFN_UnregisterScaleChangeEvent)(DWORD_PTR);
 LRESULT CALLBACK
 wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
 
-#ifdef UNICODE
-
-typedef wchar_t ArgStringChar;
-
-static ArgStringChar*
-puglArgStringNew(const char* const utf8)
+static wchar_t*
+puglWinUtf8ToWide(const char* const utf8)
 {
-  const int len = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+  const char* const text = utf8 ? utf8 : "";
+  const int len = MultiByteToWideChar(CP_UTF8, 0, text, -1, NULL, 0);
   if (len > 0) {
     wchar_t* result = (wchar_t*)calloc((size_t)len, sizeof(wchar_t));
-    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, result, len);
+    if (result) {
+      MultiByteToWideChar(CP_UTF8, 0, text, -1, result, len);
+    }
     return result;
   }
 
   return NULL;
 }
-
-static void
-puglArgStringFree(ArgStringChar* const utf8)
-{
-  free(utf8);
-}
-
-#else // !defined(UNICODE)
-
-typedef const char ArgStringChar;
-
-static ArgStringChar*
-puglArgStringNew(const char* const utf8)
-{
-  return utf8;
-}
-
-static void
-puglArgStringFree(ArgStringChar* const utf8)
-{
-  (void)utf8;
-}
-
-#endif
 
 static char*
 puglWideCharToUtf8(const wchar_t* const wstr, size_t* len)
@@ -147,11 +124,15 @@ puglWinModuleHandle(void)
 static bool
 puglRegisterWindowClass(const char* name)
 {
-  ArgStringChar* const nameArg = puglArgStringNew(name);
-  const HMODULE        module  = puglWinModuleHandle();
+  wchar_t* const nameArg = puglWinUtf8ToWide(name);
+  const HMODULE module  = puglWinModuleHandle();
+  if (!nameArg) {
+    return false;
+  }
 
-  WNDCLASSEX wc = PUGL_INIT_STRUCT;
-  if (GetClassInfoEx(module, nameArg, &wc)) {
+  WNDCLASSEXW wc = PUGL_INIT_STRUCT;
+  if (GetClassInfoExW(module, nameArg, &wc)) {
+    free(nameArg);
     return true; // Already registered
   }
 
@@ -164,8 +145,8 @@ puglRegisterWindowClass(const char* name)
   wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
   wc.lpszClassName = nameArg;
 
-  const bool success = !!RegisterClassEx(&wc);
-  puglArgStringFree(nameArg);
+  const bool success = !!RegisterClassExW(&wc);
+  free(nameArg);
   return success;
 }
 
@@ -599,6 +580,11 @@ puglUnrealize(PuglView* const view)
   ReleaseDC(impl->hwnd, impl->hdc);
   impl->hdc = NULL;
 
+  ++view->textInputGeneration;
+  impl->highSurrogate     = 0;
+  impl->imeComposing      = false;
+  impl->imePreedit        = false;
+  impl->imeConsumedResult = false;
   const PuglStatus st = puglWinStatus(DestroyWindow(impl->hwnd));
   impl->hwnd          = NULL;
   impl->fullscreen    = false;
@@ -668,11 +654,12 @@ puglFreeViewInternals(PuglView* view)
 void
 puglFreeWorldInternals(PuglWorld* world)
 {
-  const char* const    className    = world->strings[PUGL_CLASS_NAME];
-  ArgStringChar* const classNameArg = puglArgStringNew(className);
+  wchar_t* const className = puglWinUtf8ToWide(world->strings[PUGL_CLASS_NAME]);
 
-  UnregisterClass(classNameArg, NULL);
-  puglArgStringFree(classNameArg);
+  if (className) {
+    UnregisterClassW(className, puglWinModuleHandle());
+    free(className);
+  }
   if (world->impl->displayScaleEvent) {
     const HMODULE shcore = world->impl->displayScaleModule;
     const PFN_UnregisterScaleChangeEvent unregisterScale =
@@ -835,13 +822,17 @@ initScrollEvent(PuglEvent* event, PuglView* view, LPARAM lParam)
 static uint32_t
 puglDecodeUTF16(const wchar_t* buf, const int len)
 {
+  if (len <= 0) {
+    return 0;
+  }
+
   const uint32_t c0 = buf[0];
-  const uint32_t c1 = buf[0];
   if (c0 >= 0xD800U && c0 < 0xDC00U) {
     if (len < 2) {
       return 0xFFFD; // Surrogate, but length is only 1
     }
 
+    const uint32_t c1 = buf[1];
     if (c1 >= 0xDC00U && c1 <= 0xDFFFU) {
       return ((c0 & 0x03FFU) << 10U) + (c1 & 0x03FFU) + 0x10000U;
     }
@@ -849,7 +840,7 @@ puglDecodeUTF16(const wchar_t* buf, const int len)
     return 0xFFFD; // Unpaired surrogates
   }
 
-  return c0;
+  return c0 >= 0xDC00U && c0 <= 0xDFFFU ? 0xFFFD : c0;
 }
 
 static void
@@ -899,20 +890,223 @@ initKeyEvent(PuglKeyEvent* event,
   }
 }
 
-static void
+static bool
 initCharEvent(PuglEvent* event, PuglView* view, WPARAM wParam, LPARAM lParam)
 {
-  const wchar_t utf16[2] = {(wchar_t)(wParam & 0xFFFFU),
-                            (wchar_t)((wParam >> 16U) & 0xFFFFU)};
+  const wchar_t codeUnit = (wchar_t)wParam;
+  if (codeUnit >= 0xD800U && codeUnit < 0xDC00U) {
+    view->impl->highSurrogate = codeUnit;
+    return false;
+  }
+
+  wchar_t utf16[2] = {codeUnit, 0};
+  int length = 1;
+  if (codeUnit >= 0xDC00U && codeUnit <= 0xDFFFU && view->impl->highSurrogate) {
+    utf16[0] = view->impl->highSurrogate;
+    utf16[1] = codeUnit;
+    length   = 2;
+  }
+  view->impl->highSurrogate = 0;
 
   initKeyEvent(&event->key, view, true, wParam, lParam);
   event->type           = PUGL_TEXT;
-  event->text.character = puglDecodeUTF16(utf16, 2);
+  event->text.character = puglDecodeUTF16(utf16, length);
+  memset(event->text.string, 0, sizeof(event->text.string));
+  WideCharToMultiByte(CP_UTF8, 0, utf16, length, event->text.string,
+                      sizeof(event->text.string), NULL, NULL);
+  return true;
+}
 
-  if (!WideCharToMultiByte(
-        CP_UTF8, 0, utf16, 2, event->text.string, 8, NULL, NULL)) {
-    memset(event->text.string, 0, 8);
+static LONG
+puglWinTextCursorEnd(const LONG start, const LONG span)
+{
+  return span <= 0 ? start : start > LONG_MAX - span ? LONG_MAX : start + span;
+}
+
+static void
+puglWinPositionIme(const PuglView* const view)
+{
+  const HWND hwnd = view->impl->hwnd;
+  const HIMC context = ImmGetContext(hwnd);
+  if (!context) {
+    return;
   }
+
+  const PuglRect caret = view->textInputCursor;
+  const LONG bottom = puglWinTextCursorEnd(caret.y, caret.height);
+  COMPOSITIONFORM composition = {CFS_POINT, {caret.x, caret.y}, {0, 0, 0, 0}};
+  CANDIDATEFORM candidate = {0, CFS_EXCLUDE, {caret.x, bottom},
+    {caret.x, caret.y, puglWinTextCursorEnd(caret.x, caret.width), bottom}};
+  ImmSetCompositionWindow(context, &composition);
+  ImmSetCandidateWindow(context, &candidate);
+  ImmReleaseContext(hwnd, context);
+}
+
+static void
+puglPlatformUpdateTextInput(PuglView* const view, const bool wasEnabled)
+{
+  PuglInternals* const impl = view->impl;
+  const HWND hwnd = impl->hwnd;
+  if (view->textInputEnabled != wasEnabled) {
+    const bool cancel = !view->textInputEnabled && (impl->imeComposing || impl->imePreedit);
+    impl->imeComposing      = false;
+    impl->imePreedit        = false;
+    impl->imeConsumedResult = false;
+    impl->highSurrogate     = 0;
+    if (cancel && hwnd && GetFocus() == hwnd) {
+      const HIMC context = ImmGetContext(hwnd);
+      if (context) {
+        ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        ImmReleaseContext(hwnd, context);
+      }
+      return;
+    }
+  }
+
+  if (view->textInputEnabled && hwnd && GetFocus() == hwnd) {
+    puglWinPositionIme(view);
+  }
+}
+
+static void
+puglWinDispatchImeText(PuglView* const view,
+                       const PuglEventType type,
+                       const PuglEventFlags flags,
+                       const char* const text,
+                       const int32_t cursor)
+{
+  const PuglTextInputEvent input = {type, flags, text, cursor, cursor};
+  PuglEvent event;
+  event.textInput = input;
+  puglDispatchEvent(view, &event);
+}
+
+static void
+puglWinClearPreedit(PuglView* const view, const PuglEventFlags flags)
+{
+  if (view->impl->imePreedit) {
+    view->impl->imePreedit = false;
+    puglWinDispatchImeText(view, PUGL_TEXT_PREEDIT, flags, "", -1);
+  }
+}
+
+static char*
+puglWinGetImeString(const HIMC context, const DWORD kind, int32_t* const cursor)
+{
+  const LONG size = ImmGetCompositionStringW(context, kind, NULL, 0);
+  if (size < 0 || size % sizeof(wchar_t) != 0) {
+    return NULL;
+  }
+  if (!size) {
+    return (char*)calloc(1, 1);
+  }
+
+  wchar_t* const utf16 = (wchar_t*)malloc((size_t)size);
+  if (!utf16 || ImmGetCompositionStringW(context, kind, utf16, (DWORD)size) != size) {
+    free(utf16);
+    return NULL;
+  }
+
+  const int units = (int)(size / sizeof(wchar_t));
+  const int bytes = WideCharToMultiByte(CP_UTF8, 0, utf16, units, NULL, 0, NULL, NULL);
+  char* const text = bytes > 0 ? (char*)calloc((size_t)bytes + 1, 1) : NULL;
+  if (text) {
+    WideCharToMultiByte(CP_UTF8, 0, utf16, units, text, bytes, NULL, NULL);
+    if (cursor) {
+      LONG position = ImmGetCompositionStringW(context, GCS_CURSORPOS, NULL, 0);
+      if (position >= 0 && position <= units) {
+        // IMM positions are UTF-16 units. Do not split a supplementary character.
+        if (position > 0 && position < units &&
+            utf16[position] >= 0xDC00U && utf16[position] <= 0xDFFFU &&
+            utf16[position - 1] >= 0xD800U && utf16[position - 1] < 0xDC00U) {
+          --position;
+        }
+        *cursor = position ? WideCharToMultiByte(CP_UTF8, 0, utf16, position,
+                                                 NULL, 0, NULL, NULL) : 0;
+      }
+    }
+  }
+  free(utf16);
+  return text;
+}
+
+static char*
+puglWinInsertImeChar(char* const preedit,
+                    const wchar_t character,
+                    const bool keepCaret,
+                    int32_t* const cursor)
+{
+  char utf8[4];
+  const int bytes = character ? WideCharToMultiByte(CP_UTF8, 0, &character, 1,
+                                                    utf8, sizeof(utf8), NULL, NULL) : 0;
+  const size_t length = preedit ? strlen(preedit) : 0;
+  if (!bytes || length > (size_t)(INT32_MAX - bytes)) {
+    return preedit;
+  }
+
+  const size_t position = *cursor < 0 || (size_t)*cursor > length ? length : (size_t)*cursor;
+  char* const text = (char*)realloc(preedit, length + (size_t)bytes + 1);
+  if (!text) {
+    return preedit;
+  }
+
+  memmove(text + position + bytes, text + position, length - position);
+  memcpy(text + position, utf8, (size_t)bytes);
+  text[length + bytes] = '\0';
+  *cursor = (int32_t)position + (keepCaret ? 0 : bytes);
+  return text;
+}
+
+static LRESULT
+puglWinHandleImeComposition(PuglView* const view,
+                            const WPARAM wParam,
+                            const LPARAM changes,
+                            const PuglEventFlags flags)
+{
+  const HWND hwnd = view->impl->hwnd;
+  const uint32_t generation = view->textInputGeneration;
+  const HIMC context = ImmGetContext(hwnd);
+  const bool hasResult = (changes & GCS_RESULTSTR) != 0;
+  const bool insertChar = (changes & CS_INSERTCHAR) && !(changes & ~(CS_INSERTCHAR | CS_NOMOVECARET));
+  const bool hasPreedit = insertChar || (changes & (GCS_COMPSTR | GCS_COMPATTR | GCS_COMPCLAUSE | GCS_CURSORPOS));
+  int32_t cursor = -1;
+  char* const result = context && hasResult ? puglWinGetImeString(context, GCS_RESULTSTR, NULL) : NULL;
+  char* preedit = context && hasPreedit ? puglWinGetImeString(context, GCS_COMPSTR, &cursor) : NULL;
+  if (context) {
+    ImmReleaseContext(hwnd, context);
+  }
+
+  if (insertChar) {
+    preedit = puglWinInsertImeChar(preedit, (wchar_t)wParam, (changes & CS_NOMOVECARET) != 0, &cursor);
+  }
+
+  if (hasResult && !result) {
+    // An IME with no accessible result can still commit through WM_IME_CHAR.
+    view->impl->imeConsumedResult = false;
+    free(preedit);
+    return DefWindowProcW(hwnd, WM_IME_COMPOSITION, wParam, changes);
+  }
+  if (result) {
+    // Leaving WM_IME_COMPOSITION to DefWindowProc also generates character messages.
+    view->impl->imeConsumedResult = true;
+    if (*result) {
+      puglWinDispatchImeText(view, PUGL_TEXT_COMMIT, flags, result, -1);
+    }
+  }
+
+  // A commit callback can destroy the view or hand text input to another widget.
+  if ((PuglView*)GetWindowLongPtrW(hwnd, GWLP_USERDATA) == view &&
+      view->textInputEnabled && view->textInputGeneration == generation) {
+    if (preedit) {
+      view->impl->imePreedit = *preedit != '\0';
+      puglWinDispatchImeText(view, PUGL_TEXT_PREEDIT, flags, preedit, cursor);
+    } else if (hasResult || !(changes & ~CS_NOMOVECARET)) {
+      puglWinClearPreedit(view, flags);
+    }
+  }
+  free(result);
+  free(preedit);
+  return 0;
 }
 
 static bool
@@ -1138,7 +1332,7 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     if (LOWORD(lParam) == HTCLIENT) {
       SetCursor(view->impl->cursor);
     } else {
-      return DefWindowProc(view->impl->hwnd, message, wParam, lParam);
+      return DefWindowProcW(view->impl->hwnd, message, wParam, lParam);
     }
     break;
   case WM_SHOWWINDOW:
@@ -1161,7 +1355,7 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     PuglInternals* const impl = view->impl;
     const UINT dpi = LOWORD(wParam);
     if (view->parent || !dpi || !lParam) {
-      return DefWindowProc(impl->hwnd, message, wParam, lParam);
+      return DefWindowProcW(impl->hwnd, message, wParam, lParam);
     }
 
     const RECT* const suggested = (const RECT*)lParam;
@@ -1188,7 +1382,7 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     // Preserve WM_SIZE/WM_MOVE generation. In particular, WGL needs WM_SIZE to
     // resize its drawable; a Pugl configure event alone leaves the old buffer
     // dimensions and offsets/clips rendering after the native window shrinks.
-    DefWindowProc(view->impl->hwnd, message, wParam, lParam);
+    DefWindowProcW(view->impl->hwnd, message, wParam, lParam);
     break;
   case WM_SIZING:
     if (puglIsValidArea(view->sizeHints[PUGL_MIN_ASPECT]) &&
@@ -1332,8 +1526,48 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
   case WM_KEYUP:
     initKeyEvent(&event.key, view, false, wParam, lParam);
     break;
+  case WM_IME_SETCONTEXT:
+    return DefWindowProcW(view->impl->hwnd, message, wParam,
+      view->textInputEnabled ? lParam & ~ISC_SHOWUICOMPOSITIONWINDOW : lParam);
+  case WM_IME_STARTCOMPOSITION:
+    if (!view->textInputEnabled) {
+      return DefWindowProcW(view->impl->hwnd, message, wParam, lParam);
+    }
+    view->impl->imeComposing = true;
+    view->impl->imeConsumedResult = false;
+    puglWinPositionIme(view);
+    return 0;
+  case WM_IME_COMPOSITION:
+    return view->textInputEnabled
+      ? puglWinHandleImeComposition(view, wParam, lParam, event.any.flags)
+      : DefWindowProcW(view->impl->hwnd, message, wParam, lParam);
+  case WM_IME_ENDCOMPOSITION:
+    if (!view->textInputEnabled) {
+      return DefWindowProcW(view->impl->hwnd, message, wParam, lParam);
+    }
+    view->impl->imeComposing = false;
+    puglWinClearPreedit(view, event.any.flags);
+    return 0;
+  case WM_IME_NOTIFY: {
+    const HWND hwnd = view->impl->hwnd;
+    if (view->textInputEnabled && wParam == IMN_OPENCANDIDATE) {
+      puglWinPositionIme(view);
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+  }
+  case WM_IME_CHAR:
+    if (!view->textInputEnabled) {
+      return DefWindowProcW(view->impl->hwnd, message, wParam, lParam);
+    }
+    if (view->impl->imeConsumedResult) {
+      return 0;
+    }
+    // An IME that provides only a character can still use the usual key path.
+    // Fall through
   case WM_CHAR:
-    initCharEvent(&event, view, wParam, lParam);
+    if (!initCharEvent(&event, view, wParam, lParam)) {
+      return 0;
+    }
     break;
   case WM_SETFOCUS:
     // Remember where the focus came from, so an embedded view that took it on a
@@ -1342,11 +1576,24 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
         !IsChild(view->impl->hwnd, (HWND)wParam)) {
       view->impl->prevFocus = (HWND)wParam;
     }
+    if (view->textInputEnabled) {
+      view->impl->imeConsumedResult = false;
+      puglWinPositionIme(view);
+    }
     event.type = PUGL_FOCUS_IN;
     break;
-  case WM_KILLFOCUS:
+  case WM_KILLFOCUS: {
+    const HWND hwnd = view->impl->hwnd;
+    view->impl->highSurrogate = 0;
+    ++view->textInputGeneration;
+    view->impl->imeComposing = false;
+    puglWinClearPreedit(view, event.any.flags);
+    if ((PuglView*)GetWindowLongPtrW(hwnd, GWLP_USERDATA) != view) {
+      return 0;
+    }
     event.type = PUGL_FOCUS_OUT;
     break;
+  }
   case WM_SYSKEYDOWN:
     initKeyEvent(&event.key, view, true, wParam, lParam);
     break;
@@ -1365,7 +1612,7 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     event.any.type = PUGL_CLOSE;
     break;
   default:
-    return DefWindowProc(view->impl->hwnd, message, wParam, lParam);
+    return DefWindowProcW(view->impl->hwnd, message, wParam, lParam);
   }
 
   if (event.type == PUGL_CONFIGURE && view->impl->changingStyle) {
@@ -1569,12 +1816,12 @@ puglDispatchViewEvents(PuglView* view)
      can take the mark. Times are compared as GetTickCount wraps. */
   DWORD limit = GetTickCount();
   MSG   msg;
-  while (PeekMessage(&msg, view->impl->hwnd, 0, 0, PM_REMOVE)) {
+  while (PeekMessageW(&msg, view->impl->hwnd, 0, 0, PM_REMOVE)) {
     if (msg.message == PUGL_LOCAL_MARK_MSG) {
       limit = (DWORD)GetMessageTime();
     } else {
       TranslateMessage(&msg);
-      DispatchMessage(&msg);
+      DispatchMessageW(&msg);
       if ((LONG)((DWORD)GetMessageTime() - limit) > 0) {
         break;
       }
@@ -1997,7 +2244,7 @@ puglPlatformWait(PuglWorld* const* const worlds,
     const uint64_t generation = puglWinDispatchGeneration;
     for (const HWND window : windows) {
       MSG message;
-      if (window && PeekMessage(&message, window, 0, 0xFFFF, PM_NOREMOVE) &&
+      if (window && PeekMessageW(&message, window, 0, 0xFFFF, PM_NOREMOVE) &&
           message.message != WM_QUIT) {
         return;
       }
@@ -2083,7 +2330,7 @@ wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 #endif
       return handleMessage(view, message, wParam, lParam);
     } else {
-      return DefWindowProc(hwnd, message, wParam, lParam);
+      return DefWindowProcW(hwnd, message, wParam, lParam);
     }
   }
 }
@@ -2146,9 +2393,9 @@ puglApplyViewString(PuglView* const      view,
   }
 
   if (key == PUGL_WINDOW_TITLE) {
-    ArgStringChar* const titleArg = puglArgStringNew(value);
-    st = puglWinStatus(SetWindowText(view->impl->hwnd, titleArg));
-    puglArgStringFree(titleArg);
+    wchar_t* const titleArg = puglWinUtf8ToWide(value);
+    st = puglWinStatus(titleArg && SetWindowTextW(view->impl->hwnd, titleArg));
+    free(titleArg);
   }
 
   return st;
@@ -2499,24 +2746,26 @@ puglWinCreateWindow(PuglView* const   view,
   RECT            wr         = client;
   AdjustWindowRectEx(&wr, winFlags, FALSE, winExFlags);
 
-  ArgStringChar* const classNameArg = puglArgStringNew(className);
-  ArgStringChar* const titleArg     = puglArgStringNew(title);
+  wchar_t* const classNameArg = puglWinUtf8ToWide(className);
+  wchar_t* const titleArg     = puglWinUtf8ToWide(title);
 
   // Create window and get drawing context
-  *hwnd = CreateWindowEx(winExFlags,
-                         classNameArg,
-                         titleArg,
-                         winFlags,
-                         wr.left,
-                         wr.top,
-                         wr.right - wr.left,
-                         wr.bottom - wr.top,
-                         (HWND)parent,
-                         NULL,
-                         NULL,
-                         NULL);
-  puglArgStringFree(titleArg);
-  puglArgStringFree(classNameArg);
+  *hwnd = classNameArg && titleArg
+            ? CreateWindowExW(winExFlags,
+                              classNameArg,
+                              titleArg,
+                              winFlags,
+                              wr.left,
+                              wr.top,
+                              wr.right - wr.left,
+                              wr.bottom - wr.top,
+                              (HWND)parent,
+                              NULL,
+                              puglWinModuleHandle(),
+                              NULL)
+            : NULL;
+  free(titleArg);
+  free(classNameArg);
   if (!*hwnd) {
     return PUGL_REALIZE_FAILED;
   }

@@ -925,6 +925,7 @@ private:
     friend class Application;
     friend class ExternalEditorWindow;
     friend class TopLevelWidget;
+    friend class Widget;
    #ifdef DAF_NAMESPACE
     friend class DAF_NAMESPACE::PluginWindow;
    #endif

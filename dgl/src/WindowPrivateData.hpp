@@ -125,6 +125,9 @@ struct Window::PrivateData : IdleCallback {
         Fed by hostOfferedKey, see HostKeyFilter. */
     HostKeyFilter hostKeyFilter;
 
+    Widget* textInputOwner = nullptr;
+    Rectangle<int> textInputCursor;
+
     /** Scale factor to report to widgets on request, purely informational. */
     double scaleFactor;
     uint64_t completedDisplayCount = 0;
@@ -261,6 +264,11 @@ struct Window::PrivateData : IdleCallback {
 
     /** Whether any visible widget of this window wants the keyboard focus, see Widget::wantsKeyboardFocus. */
     bool anyWidgetWantsKeyboardFocus();
+
+    bool startTextInput(Widget& owner, const Rectangle<int>& cursor, bool replaceOwner);
+    void stopTextInput();
+    void stopTextInputIn(const Widget& ancestor);
+    void updateTextInputCursor();
 
     /** A key was offered to the UI through the plugin format (VST2/VST3 key calls) instead of the window.
         On Windows the host may dispatch the same key message to this window afterwards, which is then dropped.

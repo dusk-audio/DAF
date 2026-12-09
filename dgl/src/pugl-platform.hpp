@@ -165,6 +165,26 @@ bool puglBackendLeave(PuglView* const view)
 }
 
 // --------------------------------------------------------------------------------------------------------------------
+// DGL specific, text-input session and candidate rectangle
+
+void puglSetTextInput(PuglView* const view, const bool enabled, const PuglRect cursor)
+{
+    const PuglRect previous = view->textInputCursor;
+    const bool wasEnabled = view->textInputEnabled;
+    if (enabled == wasEnabled && cursor.x == previous.x && cursor.y == previous.y
+        && cursor.width == previous.width && cursor.height == previous.height)
+        return;
+
+    view->textInputCursor = cursor;
+    view->textInputEnabled = enabled;
+    if (enabled != wasEnabled)
+        ++view->textInputGeneration;
+   #if defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS) || defined(DGL_PUGL_X11) || defined(DGL_PUGL_WAYLAND)
+    puglPlatformUpdateTextInput(view, wasEnabled);
+   #endif
+}
+
+// --------------------------------------------------------------------------------------------------------------------
 // DGL specific, whether the view's OpenGL context is the one current on the calling thread
 
 bool puglBackendIsCurrent(PuglView* const view, const bool fallback)

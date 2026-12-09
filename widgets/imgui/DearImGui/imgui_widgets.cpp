@@ -5339,8 +5339,47 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
             bool cursor_is_visible = (!g.IO.ConfigInputTextCursorBlink) || (state->CursorAnim <= 0.0f) || ImFmod(state->CursorAnim, 1.20f) <= 0.80f;
             ImVec2 cursor_screen_pos = ImTrunc(draw_pos + cursor_offset - draw_scroll);
             ImRect cursor_screen_rect(cursor_screen_pos.x, cursor_screen_pos.y - g.FontSize + 0.5f, cursor_screen_pos.x + 1.0f, cursor_screen_pos.y - 1.5f);
-            if (cursor_is_visible && cursor_screen_rect.Overlaps(clip_rect))
+            const bool show_preedit = g.ActiveId == id && g.DafTextPreeditId == id
+                && !is_readonly && !is_password && !g.DafTextPreedit.empty();
+            if (!show_preedit && cursor_is_visible && cursor_screen_rect.Overlaps(clip_rect))
                 draw_window->DrawList->AddLine(cursor_screen_rect.Min, cursor_screen_rect.GetBL(), GetColorU32(ImGuiCol_Text));
+
+            if (show_preedit)
+            {
+                const char* preedit = g.DafTextPreedit.c_str();
+                const int length = g.DafTextPreedit.size();
+                const ImVec2 size = CalcTextSize(preedit, preedit + length);
+                const auto offset_x = [&](const int offset) {
+                    int end = ImMin(offset, length);
+                    while (end > 0 && (static_cast<unsigned char>(preedit[end]) & 0xc0) == 0x80)
+                        --end;
+                    return CalcTextSize(preedit, preedit + end).x;
+                };
+                const bool has_selection = g.DafTextPreeditBegin >= 0 && g.DafTextPreeditEnd >= 0;
+                const float selection_end = has_selection ? offset_x(g.DafTextPreeditEnd) : size.x;
+                const float caret_x = ImClamp(cursor_screen_pos.x + selection_end, clip_rect.x,
+                                            ImMax(clip_rect.x, clip_rect.z - 2.0f));
+                const ImVec2 origin(caret_x - selection_end, cursor_screen_pos.y - g.FontSize);
+                ImDrawList* draw_list = draw_window->DrawList;
+                draw_list->PushClipRect(ImVec2(clip_rect.x, clip_rect.y), ImVec2(clip_rect.z, clip_rect.w), true);
+                draw_list->AddRectFilled(origin, origin + size, GetColorU32(ImGuiCol_FrameBgActive));
+
+                if (has_selection)
+                {
+                    const float selection_begin = offset_x(g.DafTextPreeditBegin);
+                    const float begin = origin.x + ImMin(selection_begin, selection_end);
+                    const float end = origin.x + ImMax(selection_begin, selection_end);
+                    if (begin < end)
+                        draw_list->AddRectFilled(ImVec2(begin, origin.y), ImVec2(end, cursor_screen_pos.y), GetColorU32(ImGuiCol_TextSelectedBg));
+                    else
+                        draw_list->AddLine(ImVec2(caret_x, origin.y), ImVec2(caret_x, cursor_screen_pos.y), GetColorU32(ImGuiCol_Text));
+                }
+                const ImU32 color = GetColorU32(ImGuiCol_Text);
+                draw_list->AddText(g.Font, g.FontSize, origin, color, preedit, preedit + length);
+                draw_list->AddLine(ImVec2(origin.x, cursor_screen_pos.y - 1.0f),
+                                   ImVec2(origin.x + size.x, cursor_screen_pos.y - 1.0f), color);
+                draw_list->PopClipRect();
+            }
 
             // Notify OS of text input position for advanced IME (-1 x offset so that Windows IME can cover our cursor. Bit of an extra nicety.)
             if (!is_readonly)

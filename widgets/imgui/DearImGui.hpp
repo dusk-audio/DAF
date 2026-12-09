@@ -141,6 +141,7 @@ protected:
     void onDisplay() override;
     bool onKeyboard(const Widget::KeyboardEvent& event) override;
     bool onCharacterInput(const Widget::CharacterInputEvent&) override;
+    void onTextInput(const Widget::TextInputEvent&) override;
     bool onMouse(const Widget::MouseEvent& event) override;
     bool onMotion(const Widget::MotionEvent& event) override;
     bool onScroll(const Widget::ScrollEvent& event) override;

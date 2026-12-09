@@ -18,6 +18,7 @@
 #include "DearImGui.hpp"
 #include "Application.hpp"
 #include "ImGuiNativeCursor.hpp"
+#include "DearImGui/imgui_internal.h"
 
 #if !defined(DAF_OS_HAIKU) && !defined(DAF_OS_WASM)
 # include <map>
@@ -166,6 +167,9 @@ struct ImGuiWidget<BaseWidget>::PrivateData {
     double scaleFactor;
     float fontSize;
     double lastFrameTime;
+    ImGuiPlatformImeData imeData;
+    ImGuiID textInputId = 0;
+    uint32_t preeditGeneration = 0;
    #if !defined(DAF_OS_HAIKU) && !defined(DAF_OS_WASM)
     Window* const cursorWindow;
     ImGuiWindowCursor& windowCursor;
@@ -223,6 +227,13 @@ struct ImGuiWidget<BaseWidget>::PrivateData {
         io.GetClipboardTextFn = GetClipboardTextFn;
         io.SetClipboardTextFn = SetClipboardTextFn;
         io.ClipboardUserData = s->getTopLevelWidget();
+
+        ImGuiPlatformIO& platform = ImGui::GetPlatformIO();
+        platform.Platform_ImeUserData = this;
+        platform.Platform_SetImeDataFn = [](ImGuiContext* const ctx, ImGuiViewport*,
+                                           ImGuiPlatformImeData* const data) {
+            static_cast<PrivateData*>(ctx->PlatformIO.Platform_ImeUserData)->imeData = *data;
+        };
 
        #if defined(DGL_USE_OPENGL3) && !(defined(DGL_USE_GLES2) || defined(DGL_USE_GLES3))
         // DGL asks for a 3.2 core context on every platform, and a core context only has to accept
@@ -344,6 +355,30 @@ struct ImGuiWidget<BaseWidget>::PrivateData {
     float getDisplayY() const noexcept;
     double getTime() const noexcept;
 
+    void updateTextInput()
+    {
+        const ImGuiID nextId = imeData.WantVisible ? context->ActiveId : 0;
+        const bool changed = nextId != textInputId;
+        textInputId = nextId;
+        if (changed)
+        {
+            self->stopTextInput();
+            context->DafTextPreedit.clear();
+        }
+        const bool clicked = context->HoveredId == nextId && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+        if (nextId == 0)
+            return;
+
+        Point<int> origin;
+        if (const SubWidget* const sub = dynamic_cast<const SubWidget*>(self))
+            origin = sub->getAbsolutePos();
+
+        self->startTextInput(Rectangle<int>(origin.getX() + static_cast<int>(imeData.InputPos.x),
+                                            origin.getY() + static_cast<int>(imeData.InputPos.y),
+                                            1, static_cast<int>(imeData.InputLineHeight)),
+                             changed || clicked);
+    }
+
     inline double getTimeDelta() noexcept
     {
         const double time = getTime();
@@ -410,6 +445,8 @@ void ImGuiWidget<BaseWidget>::onDisplay()
     ImGuiIO& io(ImGui::GetIO());
 
     io.DeltaTime = imData->getTimeDelta();
+    if (!this->isTextInputActive() || imData->preeditGeneration != this->getTextInputGeneration())
+        imData->context->DafTextPreedit.clear();
 
     // Pick up a scale factor change, from the host or the windowing system, here: the font atlas
     // can only be rebuilt with the context current and outside of a frame.
@@ -435,6 +472,7 @@ void ImGuiWidget<BaseWidget>::onDisplay()
     });
    #endif
     ImGui::Render();
+    imData->updateTextInput();
 
     /*
     const GraphicsContext& gc(getGraphicsContext());
@@ -630,6 +668,27 @@ bool ImGuiWidget<BaseWidget>::onCharacterInput(const Widget::CharacterInputEvent
 }
 
 template <class BaseWidget>
+void ImGuiWidget<BaseWidget>::onTextInput(const Widget::TextInputEvent& event)
+{
+    ImGuiContext* const context = imData->context;
+    context->DafTextPreedit.clear();
+    if (event.preedit)
+    {
+        imData->preeditGeneration = this->getTextInputGeneration();
+        context->DafTextPreedit.append(event.text);
+        context->DafTextPreeditId = imData->textInputId;
+        context->DafTextPreeditBegin = event.cursorBegin;
+        context->DafTextPreeditEnd = event.cursorEnd;
+    }
+    else
+    {
+        ImGui::SetCurrentContext(context);
+        ImGui::GetIO().AddInputCharactersUTF8(event.text);
+    }
+    BaseWidget::repaint();
+}
+
+template <class BaseWidget>
 bool ImGuiWidget<BaseWidget>::onMouse(const Widget::MouseEvent& event)
 {
     if (BaseWidget::onMouse(event))
@@ -735,6 +794,7 @@ void ImGuiWidget<BaseWidget>::onFocusChanged(const Widget::FocusEvent& event)
     // ClearInputKeys() leaves queued presses that would restore keys on the next frame.
     // Preserve mouse events and state: embedded editors can lose keyboard focus during
     // a knob drag, which AddFocusEvent(false) would cancel.
+    imData->context->DafTextPreedit.clear();
     auto& events = imData->context->InputEventsQueue;
     int retained = 0;
     for (int i = 0; i < events.Size; ++i)

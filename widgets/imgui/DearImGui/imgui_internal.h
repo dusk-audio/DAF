@@ -2351,6 +2351,10 @@ struct ImGuiContext
     // Platform support
     ImGuiPlatformImeData    PlatformImeData;                    // Data updated by current frame
     ImGuiPlatformImeData    PlatformImeDataPrev;                // Previous frame data. When changed we call the platform_io.Platform_SetImeDataFn() handler.
+    ImGuiTextBuffer         DafTextPreedit;
+    ImGuiID                 DafTextPreeditId = 0;
+    int                     DafTextPreeditBegin = -1;
+    int                     DafTextPreeditEnd = -1;
 
     // Settings
     bool                    SettingsLoaded;

@@ -104,6 +104,26 @@ bool Widget::PrivateData::anyVisibleWantsKeyboardFocus()
 
 // -----------------------------------------------------------------------
 
+thread_local const Widget::PrivateData::KeyboardPropagation* Widget::PrivateData::KeyboardPropagation::current = nullptr;
+
+Widget::PrivateData::KeyboardPropagation::KeyboardPropagation(const KeyboardEvent& ev,
+                                                              const Widget* const offered) noexcept
+    : previous(current), event(ev), owner(offered)
+{
+    current = this;
+}
+
+Widget::PrivateData::KeyboardPropagation::~KeyboardPropagation()
+{
+    current = previous;
+}
+
+bool Widget::PrivateData::KeyboardPropagation::alreadyOffered(const KeyboardEvent& ev,
+                                                             const Widget* const widget) noexcept
+{
+    return current != nullptr && &current->event == &ev && current->owner == widget;
+}
+
 bool Widget::PrivateData::giveKeyboardEventForSubWidgets(const KeyboardEvent& ev)
 {
     if (! visible)
@@ -115,7 +135,7 @@ bool Widget::PrivateData::giveKeyboardEventForSubWidgets(const KeyboardEvent& ev
     {
         SubWidget* const widget(*rit);
 
-        if (widget->isVisible() && widget->onKeyboard(ev))
+        if (widget->isVisible() && !KeyboardPropagation::alreadyOffered(ev, widget) && widget->onKeyboard(ev))
             return true;
     }
 
@@ -275,6 +295,7 @@ TopLevelWidget* Widget::PrivateData::findTopLevelWidget(Widget* const pw)
 
 void Widget::PrivateData::clearTopLevelWidget(Widget* const w)
 {
+    w->stopTextInput();
     PrivateData* const pData(w->pData);
     pData->topLevelWidget = nullptr;
 

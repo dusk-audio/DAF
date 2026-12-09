@@ -15,6 +15,7 @@
  */
 
 #include "WidgetPrivateData.hpp"
+#include "WindowPrivateData.hpp"
 #include "../TopLevelWidget.hpp"
 #include "../Window.hpp"
 
@@ -31,6 +32,7 @@ Widget::Widget(Widget* const parentWidget)
 
 Widget::~Widget()
 {
+    stopTextInput();
     delete pData;
 }
 
@@ -45,6 +47,8 @@ void Widget::setVisible(bool visible)
         return;
 
     pData->visible = visible;
+    if (!visible && pData->topLevelWidget != nullptr)
+        getWindow().pData->stopTextInputIn(*this);
     repaint();
 
     // FIXME check case of hiding a previously visible widget, does it trigger a repaint?
@@ -160,6 +164,34 @@ void Widget::repaint() noexcept
 bool Widget::wantsKeyboardFocus()
 {
     return false;
+}
+
+bool Widget::startTextInput(const Rectangle<int>& cursor, const bool replaceOwner)
+{
+    if (pData->topLevelWidget == nullptr)
+        return false;
+
+    for (const Widget* widget = this; widget != nullptr; widget = widget->pData->parentWidget)
+        if (!widget->pData->visible)
+            return false;
+
+    return getWindow().pData->startTextInput(*this, cursor, replaceOwner);
+}
+
+void Widget::stopTextInput()
+{
+    if (Window* const window = pData->textInputWindow)
+        window->pData->stopTextInput();
+}
+
+bool Widget::isTextInputActive() const noexcept
+{
+    return pData->textInputWindow != nullptr;
+}
+
+uint32_t Widget::getTextInputGeneration() const noexcept
+{
+    return pData->textInputGeneration;
 }
 
 uint Widget::getId() const noexcept

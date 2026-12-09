@@ -328,12 +328,132 @@ static int runEmbeddedFocus()
     return 0;
 }
 
+struct NativeTextInput {
+    PuglEventType type;
+    std::string text;
+    int32_t begin;
+    int32_t end;
+    uint32_t character;
+};
+
+static int runTextInput()
+{
+    PuglWorld* const world = puglNewWorld(PUGL_MODULE, 0);
+    DAF_ASSERT_NOT_EQUAL(world, nullptr, "text input world exists");
+    NSWindow* const window = [[NSWindow alloc]
+        initWithContentRect:NSMakeRect(84, 142, 320, 240)
+                  styleMask:NSWindowStyleMaskTitled
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    [window setReleasedWhenClosed:NO];
+    NSView* const parent = [[NSView alloc] initWithFrame:NSMakeRect(19, 27, 200, 180)];
+    [[window contentView] addSubview:parent];
+
+    PuglView* const view = puglNewView(world);
+    DAF_ASSERT_NOT_EQUAL(view, nullptr, "text input view exists");
+    std::vector<NativeTextInput> events;
+    puglSetHandle(view, &events);
+    puglSetEventFunc(view, [](PuglView* const inputView, const PuglEvent* const event) {
+        auto& history = *static_cast<std::vector<NativeTextInput>*>(puglGetHandle(inputView));
+        if (event->type == PUGL_TEXT_PREEDIT || event->type == PUGL_TEXT_COMMIT)
+            history.push_back({event->type, event->textInput.utf8,
+                               event->textInput.cursorBegin, event->textInput.cursorEnd, 0});
+        if (event->type == PUGL_TEXT)
+            history.push_back({event->type, event->text.string, -1, -1, event->text.character});
+        return PUGL_SUCCESS;
+    });
+    puglSetBackend(view, puglStubBackend());
+    puglSetSizeHint(view, PUGL_DEFAULT_SIZE, 180, 120);
+    puglSetParent(view, reinterpret_cast<PuglNativeView>(parent));
+    DAF_ASSERT_EQUAL(puglRealize(view), PUGL_SUCCESS, "text input view realizes");
+    PuglWrapperView* const wrapper = view->impl->wrapperView;
+    const NSRange noRange = NSMakeRange(NSNotFound, 0);
+    const PuglRect caret = {32, 20, 5, 14};
+    puglSetTextInput(view, true, caret);
+
+    const NSPoint top = [wrapper convertPoint:NSZeroPoint toView:nil];
+    const double scale = puglGetScaleFactor(view);
+    const NSRect expected = [window convertRectToScreen:NSMakeRect(
+        top.x + caret.x / scale, top.y - (caret.y + caret.height) / scale,
+        caret.width / scale, caret.height / scale)];
+    NSRange actual = noRange;
+    const NSRect placed = [wrapper firstRectForCharacterRange:NSMakeRange(0, 0) actualRange:&actual];
+    DAF_ASSERT_EQUAL(NSEqualRects(placed, expected), YES, "IME caret is placed in screen points");
+    DAF_ASSERT_EQUAL(NSEqualRanges(actual, NSMakeRange(0, 0)), YES, "IME caret reports the actual range");
+
+    NSString* const marked = @"\u3042\U0001F642\u6F22";
+    NSAttributedString* const attributed = [[[NSAttributedString alloc] initWithString:marked] autorelease];
+    [wrapper setMarkedText:attributed selectedRange:NSMakeRange(1, 2) replacementRange:noRange];
+    DAF_ASSERT_EQUAL([wrapper hasMarkedText], YES, "AppKit sees the composition");
+    DAF_ASSERT_EQUAL(NSEqualRanges([wrapper markedRange], NSMakeRange(0, 4)), YES, "marked range uses UTF-16");
+    DAF_ASSERT_EQUAL(NSEqualRanges([wrapper selectedRange], NSMakeRange(1, 2)), YES, "selected range uses UTF-16");
+    NSAttributedString* const selection = [wrapper attributedSubstringForProposedRange:NSMakeRange(1, 2)
+                                                                          actualRange:&actual];
+    DAF_ASSERT_EQUAL([[selection string] isEqualToString:@"\U0001F642"], YES, "AppKit can query marked text");
+    DAF_ASSERT_EQUAL(events.size(), 1u, "marked text dispatches one preedit");
+    DAF_ASSERT_EQUAL(events.back().type, PUGL_TEXT_PREEDIT, "marked text uses preedit event");
+    DAF_ASSERT_EQUAL(events.back().text, [marked UTF8String], "preedit preserves UTF-8");
+    DAF_ASSERT_EQUAL(events.back().begin, 3, "selection begins at a UTF-8 byte offset");
+    DAF_ASSERT_EQUAL(events.back().end, 7, "selection ends after the supplementary character");
+
+    [wrapper setMarkedText:marked selectedRange:NSMakeRange(2, 0) replacementRange:noRange];
+    DAF_ASSERT_EQUAL(events.back().begin, 3, "surrogate boundary rounds back to the character start");
+    DAF_ASSERT_EQUAL(events.back().end, 3, "an insertion point remains a collapsed range");
+    [wrapper unmarkText];
+    DAF_ASSERT_EQUAL(events.size(), 3u, "unmark dispatches a single commit");
+    DAF_ASSERT_EQUAL(events.back().type, PUGL_TEXT_COMMIT, "unmark accepts the composition");
+    DAF_ASSERT_EQUAL(events.back().text, [marked UTF8String], "unmark commits the full marked string");
+    DAF_ASSERT_EQUAL(events.back().begin, -1, "the unmarked commit has no selection");
+    DAF_ASSERT_EQUAL([wrapper hasMarkedText], NO, "AppKit sees no remaining composition");
+    [wrapper unmarkText];
+    DAF_ASSERT_EQUAL(events.size(), 3u, "repeated unmark does not commit the text twice");
+
+    [wrapper setMarkedText:marked selectedRange:noRange replacementRange:noRange];
+    NSString* const committed = @"\u6F22\U0001F642";
+    [wrapper insertText:committed replacementRange:noRange];
+    DAF_ASSERT_EQUAL(events.size(), 5u, "commit delivers the full string in one event");
+    DAF_ASSERT_EQUAL(events[4].type, PUGL_TEXT_COMMIT, "opted-in commit has its own event");
+    DAF_ASSERT_EQUAL(events[4].text, [committed UTF8String], "commit uses the entire replacement string");
+    DAF_ASSERT_EQUAL([wrapper hasMarkedText], NO, "commit clears the native composition");
+
+    [wrapper setMarkedText:marked selectedRange:noRange replacementRange:noRange];
+    [wrapper loseTextInputFocus];
+    DAF_ASSERT_EQUAL(events.size(), 7u, "focus loss clears the active composition");
+    DAF_ASSERT_EQUAL(events.back().text.empty(), true, "focus loss leaves no preedit string");
+
+    [wrapper setMarkedText:marked selectedRange:noRange replacementRange:noRange];
+    [wrapper insertText:@"" replacementRange:noRange];
+    DAF_ASSERT_EQUAL(events.size(), 9u, "empty insertion clears the active composition");
+    DAF_ASSERT_EQUAL(events.back().type, PUGL_TEXT_PREEDIT, "empty insertion discards without committing");
+    DAF_ASSERT_EQUAL(events.back().text.empty(), true, "empty insertion clears the preedit string");
+
+    [wrapper setMarkedText:marked selectedRange:noRange replacementRange:noRange];
+    puglSetTextInput(view, false, {});
+    DAF_ASSERT_EQUAL([wrapper hasMarkedText], NO, "stopping input discards the native composition");
+    DAF_ASSERT_EQUAL(events.size(), 10u, "stopping input cancels without a callback");
+    [wrapper setMarkedText:@"\u3042\U0001F642" selectedRange:noRange replacementRange:noRange];
+    [wrapper unmarkText];
+    DAF_ASSERT_EQUAL(events.size(), 12u, "legacy clients receive one text event per unmarked code point");
+    DAF_ASSERT_EQUAL(events[10].type, PUGL_TEXT, "legacy commit uses the text event");
+    DAF_ASSERT_EQUAL(events[10].character, 0x3042u, "legacy text decodes a Japanese character");
+    DAF_ASSERT_EQUAL(events[11].character, 0x1F642u, "legacy text decodes a supplementary character");
+
+    puglFreeView(view);
+    [parent release];
+    [window close];
+    [window release];
+    puglFreeWorld(world);
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     @autoreleasepool
     {
         if (argc > 1 && std::strcmp(argv[1], "--focus") == 0)
             return runEmbeddedFocus();
+        if (argc > 1 && std::strcmp(argv[1], "--text-input") == 0)
+            return runTextInput();
         if (argc > 1 && std::strcmp(argv[1], "--free") == 0)
             return runRetirement(false);
         if (argc > 1 && std::strcmp(argv[1], "--unrealize") == 0)
@@ -352,7 +472,7 @@ int main(int argc, char** argv)
                     return runRetiringCallback(callback.which);
             return 1;
         }
-        if (runEmbeddedFocus() != 0 || runRetirement(false) != 0 || runRetirement(true) != 0)
+        if (runEmbeddedFocus() != 0 || runTextInput() != 0 || runRetirement(false) != 0 || runRetirement(true) != 0)
             return 1;
         for (const auto& callback : callbacks)
             if (runRetiringCallback(callback.which) != 0)
