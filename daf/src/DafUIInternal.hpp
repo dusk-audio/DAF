@@ -234,7 +234,7 @@ public:
         setWindowVisible(true);
         uiData->window->focus();
         uiData->app.addIdleCallback(cb);
-        uiData->app.exec();
+        uiData->app.exec(30);
         uiData->app.removeIdleCallback(cb);
     }
 

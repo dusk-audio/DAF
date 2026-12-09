@@ -27,6 +27,7 @@
 # include "WebView.hpp"
 #endif
 
+#include <functional>
 #include <vector>
 
 #ifdef DAF_NAMESPACE
@@ -587,10 +588,21 @@ public:
       Set the mouse cursor.
 
       This changes the system cursor that is displayed when the pointer is inside the window.
-      May fail if setting the cursor is not supported on this system,
-      for example if compiled on X11 without Xcursor support.
+      May fail if the backend cannot set the requested cursor.
     */
     bool setCursor(MouseCursor cursor);
+
+   /**
+      Schedule animation callbacks on the application's event thread as the display becomes
+      ready for another frame. A callback can update animation state and call repaint().
+      Missed refreshes are skipped. The time is in seconds on Application::getTime()'s
+      monotonic clock, and the refresh rate is in Hz, or zero when unknown.
+
+      Call on the event thread. A hidden window pauses callbacks, and compositors may also
+      pause callbacks for windows they consider fully covered. Pass an empty callback to
+      stop. Returns false if the window's backend cannot supply frame timing.
+    */
+    bool setFrameCallback(std::function<void(double time, double refreshRate)> callback);
 
    /**
       Add a callback function to be triggered on every idle cycle or on a specific timer frequency.
@@ -854,8 +866,6 @@ protected:
       This method is not used for embed windows, and not even made available in DAF_NAMESPACE::UI.
       For embed windows, closing is handled by the host/parent process and we have no control over it.
       As such, a close action on embed windows will always succeed and cannot be cancelled.
-
-      NOTE: This currently does not work under macOS.
     */
     virtual bool onClose();
 
@@ -875,7 +885,8 @@ protected:
     virtual void onReshape(uint width, uint height);
 
    /**
-      A function called when scale factor requested for this window changes.
+      A function called when the scale factor for this window changes.
+      Top-level monitor changes on Windows and macOS are reported after native event dispatch.
       The default implementation does nothing.
       WARNING function needs a proper name
     */
@@ -912,10 +923,14 @@ protected:
 private:
     PrivateData* const pData;
     friend class Application;
+    friend class ExternalEditorWindow;
     friend class TopLevelWidget;
    #ifdef DAF_NAMESPACE
     friend class DAF_NAMESPACE::PluginWindow;
    #endif
+
+    struct ExternalContent {};
+    explicit Window(Application& app, ExternalContent, Window* owner);
 
    /** @internal */
     explicit Window(Application& app,

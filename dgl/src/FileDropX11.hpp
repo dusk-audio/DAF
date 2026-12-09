@@ -169,13 +169,18 @@ struct PuglX11DropTarget : PuglDropHost
         view = nullptr;
     }
 
-    // whether a conversion nobody waits for any more is still running, which the tick drains
-    bool lingering() const noexcept
+    double nextDeadline() const noexcept
     {
-        for (size_t i = 0; i < PUGL_X11_DROP_TRANSFERS; ++i)
-            if (! transfers[i].current && busyTransfer(transfers[i]))
-                return true;
-        return false;
+        if (busy)
+            return 0.0;
+
+        double deadline = session.getDeadline();
+        for (const Transfer& transfer : transfers)
+            if (! transfer.current && busyTransfer(transfer) && transfer.deadline > 0.0
+                && (deadline == 0.0 || transfer.deadline < deadline))
+                deadline = transfer.deadline;
+
+        return deadline;
     }
 
     // ----------------------------------------------------------------------------------------------------------------
@@ -780,8 +785,25 @@ static void puglX11DropTick(PuglWorld* const world)
     }
 
     for (size_t i = 0; i < shared->targets.size(); ++i)
-        if (shared->targets[i]->session.getDeadline() > 0.0 || shared->targets[i]->lingering())
+        if (shared->targets[i]->nextDeadline() > 0.0)
             shared->targets[i]->postTick();
+}
+
+static double puglX11DropDeadline(const PuglWorld* const world)
+{
+    const PuglX11DropWorld* const shared = world->impl->drop;
+    if (shared == nullptr)
+        return 0.0;
+
+    double deadline = 0.0;
+    for (const PuglX11DropTarget* const target : shared->targets)
+    {
+        const double next = target->nextDeadline();
+        if (next > 0.0 && (deadline == 0.0 || next < deadline))
+            deadline = next;
+    }
+
+    return deadline;
 }
 
 static void puglX11DropDetach(PuglView* const view)

@@ -18,6 +18,7 @@
 #include "../TopLevelWidget.hpp"
 
 #include "pugl.hpp"
+#include "../ExternalEditorWindow.hpp"
 
 #include <cstdio>
 
@@ -34,7 +35,7 @@ Window::ScopedGraphicsContext::ScopedGraphicsContext(Window& win)
 {
     PuglView* const view = window.pData->view;
 
-    if (view == nullptr)
+    if (view == nullptr || window.pData->hasExternalContent)
         return;
 
     // Already current, as for a widget deleted during a plugin UI's teardown or a scope opened inside
@@ -57,7 +58,7 @@ Window::ScopedGraphicsContext::ScopedGraphicsContext(Window& win, Window& transi
       active(false),
       reenter(false)
 {
-    if (window.pData->view != nullptr)
+    if (window.pData->view != nullptr && !window.pData->hasExternalContent)
     {
         reenter = puglBackendIsCurrent(ppData->view, false) && puglBackendLeave(ppData->view);
         active = puglBackendEnter(window.pData->view);
@@ -94,7 +95,7 @@ void Window::ScopedGraphicsContext::reinit()
     DAF_SAFE_ASSERT_RETURN(!reenter,);
     DAF_SAFE_ASSERT_RETURN(ppData != nullptr,);
 
-    if (window.pData->view == nullptr)
+    if (window.pData->view == nullptr || window.pData->hasExternalContent)
         return;
 
     reenter = puglBackendIsCurrent(ppData->view, false) && puglBackendLeave(ppData->view);
@@ -108,6 +109,62 @@ Window::Window(Application& app)
     : pData(new PrivateData(app, this))
 {
     pData->initPost();
+}
+
+Window::Window(Application& app, ExternalContent, Window* const owner)
+    : pData(new PrivateData(app, this, true))
+{
+    if (owner != nullptr)
+    {
+        pData->externalOwner = owner;
+        pData->externalOwnerAlive = owner->pData->idleAlive;
+        if (pData->view != nullptr && owner->pData->view != nullptr
+            && app.getWindowSystem() == owner->getApp().getWindowSystem())
+            puglSetTransientParent(pData->view, owner->getNativeWindowHandle());
+    }
+
+    pData->initPost();
+}
+
+ExternalEditorWindow::ExternalEditorWindow(Application& app, Window* const owner)
+    : Window(app, ExternalContent{}, owner) {}
+
+bool ExternalEditorWindow::requestContentSize(const uint width, const uint height)
+{
+    if (!getNativeWindowHandle() || width <= 1 || height <= 1 || width > INT16_MAX || height > INT16_MAX)
+        return false;
+
+    if (!isResizable())
+        return getSize() == Size<uint>(width, height);
+
+    const auto minimum = pData->scaleGeometrySize(pData->minWidth, pData->minHeight);
+    const auto maximum = pData->effectiveMaximumSize(minimum);
+    if (width < minimum.getWidth() || height < minimum.getHeight()
+        || (maximum.getWidth() != 0 && width > maximum.getWidth())
+        || (maximum.getHeight() != 0 && height > maximum.getHeight()))
+        return false;
+
+    return onContentSizeRequest(width, height);
+}
+
+bool ExternalEditorWindow::focusContent()
+{
+    return isVisible() && puglFocusExternalContent(pData->view);
+}
+
+bool ExternalEditorWindow::onContentSizeRequest(const uint width, const uint height)
+{
+    setSize(width, height);
+    return true;
+}
+
+void ExternalEditorWindow::onContentResized(uint, uint) {}
+
+void ExternalEditorWindow::onContentVisibilityChanged(bool) {}
+
+void ExternalEditorWindow::onReshape(const uint width, const uint height)
+{
+    onContentResized(width, height);
 }
 
 Window::Window(Application& app, Window& transientParentWindow)
@@ -662,6 +719,7 @@ bool Window::startFileDrag(const char* const filename)
     if (!*alive) { if (operation) operation->cancel(); return false; }
     if (!operation) return false;
     pData->fileDrag = std::move(operation);
+    pData->appData->needsTimedIdle = true;
     return true;
 }
 
@@ -699,6 +757,27 @@ bool Window::setCursor(const MouseCursor cursor)
 {
     return pData->view != nullptr
         && puglSetCursor(pData->view, static_cast<PuglCursor>(cursor)) == PUGL_SUCCESS;
+}
+
+bool Window::setFrameCallback(std::function<void(double, double)> callback)
+{
+    if (!getApp().isMainThread() || pData->view == nullptr)
+        return false;
+
+    if (!callback)
+    {
+        pData->frameCallback.reset();
+        puglSetFrameCallbackEnabled(pData->view, false);
+        return true;
+    }
+
+    auto next = std::make_shared<std::function<void(double, double)>>(std::move(callback));
+    if (!puglSetFrameCallbackEnabled(pData->view, true))
+        return false;
+
+    pData->frameCallback = std::move(next);
+    puglWakeWorld(puglGetWorld(pData->view));
+    return true;
 }
 
 bool Window::addIdleCallback(IdleCallback* const callback, const uint timerFrequencyInMs)

@@ -21,6 +21,10 @@
 #include "WaylandInput.hpp"
 
 #include <cstddef>
+#include <stdint.h>
+#include <functional>
+#include <string>
+#include <vector>
 
 #ifdef DAF_NAMESPACE
 START_NAMESPACE_DAF
@@ -29,6 +33,8 @@ END_NAMESPACE_DAF
 #endif
 
 START_NAMESPACE_DGL
+
+struct DisplayInfo;
 
 // --------------------------------------------------------------------------------------------------------------------
 // build config sentinels
@@ -176,11 +182,35 @@ public:
     void idle();
 
    /**
-      Run the application event-loop until all Windows are closed.
-      idle() is called at regular intervals.
+      Run the event loop until this application's windows close or quit() is called.
+      The loop also serves other standalone applications created on the same thread.
+      It waits for native events, posted work, or the next timer.
       @note This function is meant for standalones only, *never* call this from plugins.
     */
-    void exec(uint idleTimeInMs = 30);
+    void exec();
+
+   /** Run the standalone loop with an explicit periodic idle interval in milliseconds. */
+    void exec(uint idleTimeInMs);
+
+   /**
+      Queue work for the application's event thread and wake a blocked exec().
+      This function is thread-safe while the application is alive. Returns false if the
+      callback is empty or the application cannot accept it.
+    */
+    bool post(std::function<void()> callback);
+
+   /** Return whether the caller is on the thread that created the application. */
+    bool isMainThread() const noexcept;
+
+   /**
+      Start a repeating timer on the event thread. A timer has no associated window.
+      Returns its identifier, or zero for an invalid interval or callback.
+      Missed ticks are skipped, and subsequent ticks keep the original schedule.
+    */
+    uint64_t addTimer(uint intervalInMs, std::function<void()> callback);
+
+   /** Stop a timer on the event thread. It is safe to stop a timer in its own callback. */
+    bool removeTimer(uint64_t timer);
 
    /**
       Quit the application.
@@ -188,6 +218,25 @@ public:
       This function is thread-safe.
     */
     void quit();
+
+   /**
+      Set the quit-request callback on the application's event thread. The callback
+      may start a prompt and respond later. An empty callback accepts requests automatically.
+      On Linux and macOS, SIGINT and SIGTERM go to the earliest-created standalone
+      application that has yet to begin quitting.
+      Windows cancels a session-end query while a response is pending. After accepting
+      and closing the application, the user can retry ending the Windows session.
+    */
+    void setQuitRequestCallback(std::function<void()> callback);
+
+   /**
+      Queue a quit request on the event thread. This is thread-safe while the application lives.
+      Repeated requests share the pending response.
+    */
+    void requestQuit();
+
+   /** Accept or decline the pending quit request on the event thread. */
+    void respondToQuitRequest(bool accept);
 
    /**
       Check if the application is about to quit.
@@ -222,6 +271,40 @@ public:
       Returns kWindowSystemAuto where the platform has no choice of one, and when none could be opened.
    */
     WindowSystem getWindowSystem() const noexcept;
+
+   /**
+      Enumerate current displays on this application's windowing system.
+      Include dgl/Display.hpp when calling this method.
+      May be called before creating a window, on the event thread.
+      Returns an empty list if the platform or connection cannot supply any displays.
+      On Wayland, positions, work areas and the identity of the primary display are unavailable.
+      On macOS desktop rectangles use the primary display's scale, like top-level window positions.
+    */
+    std::vector<DisplayInfo> getDisplays() const;
+
+   /**
+      Replace the display configuration callback, or clear it with an empty function.
+      The event loop delivers one callback for changes collected in an update.
+      Call getDisplays() from the callback to get the latest configuration.
+      On Windows, notifications are available to standalone applications and modules
+      with a DAF top-level window.
+    */
+    void setDisplayChangeCallback(std::function<void()> callback);
+
+    /** Set the standalone macOS About menu action. An empty function hides the item. */
+    void setAboutCallback(std::function<void()> callback);
+
+    /** Set the standalone macOS Settings menu action. An empty function hides the item. */
+    void setSettingsCallback(std::function<void()> callback);
+
+    /** Receive files from Finder and from the standalone macOS argc/argv constructor.
+        Files received before registration are delivered on the application loop. */
+    void setOpenFilesCallback(std::function<void(const std::vector<std::string>&)> callback);
+
+    /** Receive a standalone macOS Dock reopen request when there are no visible windows.
+        A request received before registration is delivered on the application loop. With a
+        callback installed, closing the last window leaves the application running. */
+    void setReopenCallback(std::function<void()> callback);
 
    /**
       Return callbacks for the host-managed input seat supplied at construction.
@@ -263,7 +346,8 @@ public:
       Add a callback function to be triggered on every idle cycle.
       You can add more than one, and remove them at anytime with removeIdleCallback().
       Idle callbacks trigger right after OS event handling and Window idle events (within the same cycle).
-      There are no guarantees in terms of timing, use Window::addIdleCallback for time-relative callbacks.
+      A standalone exec() can wait indefinitely between idle cycles. For periodic work, use
+      addTimer(), or set an explicit idle interval with exec(uint) for existing idle callbacks.
       Registrations added during dispatch start on the next idle call. Removing a registration
       cancels its pending call immediately; nested idle calls do not re-enter an active registration.
     */

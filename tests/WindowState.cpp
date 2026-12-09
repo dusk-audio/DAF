@@ -4,10 +4,16 @@
 #undef NDEBUG
 
 #include "dgl/Application.hpp"
+#include "dgl/Display.hpp"
+#include "dgl/ExternalEditorWindow.hpp"
 #include "dgl/Window.hpp"
+#include "ApplicationLoopChecks.hpp"
+#include "ApplicationQuitChecks.hpp"
+#include "FrameClockChecks.hpp"
 
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -46,6 +52,10 @@ public:
 
     unsigned notifications = 0;
     State reported = State::Restored;
+   #ifdef _WIN32
+    unsigned scaleChanges = 0;
+    double reportedScale = 0.0;
+   #endif
 
 protected:
     void onWindowStateChanged() override
@@ -53,6 +63,14 @@ protected:
         reported = state();
         ++notifications;
     }
+
+   #ifdef _WIN32
+    void onScaleFactorChanged(const double scale) override
+    {
+        reportedScale = scale;
+        ++scaleChanges;
+    }
+   #endif
 };
 
 #ifdef HAVE_X11
@@ -212,11 +230,122 @@ void checkTransition(Application& app, WindowManager& manager, StateWindow& wind
     });
 }
 
+void checkExternalEditor()
+{
+    class Editor : public ExternalEditorWindow
+    {
+    public:
+        using ExternalEditorWindow::ExternalEditorWindow;
+        DGL_NAMESPACE::Size<uint> configured;
+        bool visible = false;
+
+    protected:
+        void onContentResized(uint width, uint height) override { configured.setSize(width, height); }
+        void onContentVisibilityChanged(bool shown) override { visible = shown; }
+    };
+
+    Application app(true);
+    DGL_NAMESPACE::Window owner(app);
+    owner.show();
+    Editor editor(app, &owner);
+    assert(editor.getNativeWindowHandle());
+    WindowManager manager(editor.getNativeWindowHandle());
+    editor.setSize(320, 200);
+    editor.show();
+    waitFor(app, manager, "external editor visibility and size", [&] {
+        return editor.visible && editor.configured == DGL_NAMESPACE::Size<uint>(320, 200);
+    });
+    {
+        DGL_NAMESPACE::Window child(app, editor);
+        DGL_NAMESPACE::Window::ScopedGraphicsContext context(child, editor);
+        context.done();
+        context.reinit();
+    }
+    if (app.getWindowSystem() == Application::kWindowSystemX11)
+        assert(!editor.setFrameCallback([](double, double) {}));
+    assert(editor.requestContentSize(320, 200));
+    assert(!editor.requestContentSize(380, 240));
+    editor.setResizable(true);
+    editor.setGeometryConstraints(200, 160, false, false);
+    editor.setMaximumSize(480, 360);
+    assert(!editor.requestContentSize(180, 180));
+    assert(!editor.requestContentSize(600, 400));
+    assert(editor.requestContentSize(380, 240));
+    waitFor(app, manager, "external editor resize", [&] {
+        return editor.configured == DGL_NAMESPACE::Size<uint>(380, 240);
+    });
+    editor.setGeometryConstraints(320, 200, false, false);
+    editor.setMaximumSize(300, 360);
+    assert(editor.requestContentSize(320, 240));
+    assert(!editor.requestContentSize(321, 240));
+    assert(!editor.requestContentSize(320, 361));
+    editor.setMaximumSize(0, 0);
+    assert(editor.requestContentSize(380, 240));
+    assert(editor.getCompletedDisplayCount() == 0);
+    editor.close();
+    waitFor(app, manager, "external editor hidden", [&] { return !editor.visible; });
+    owner.close();
+}
+
+#ifdef _WIN32
+void checkNativeClose()
+{
+    class CloseWindow : public DGL_NAMESPACE::Window
+    {
+    public:
+        using Window::Window;
+        unsigned requests = 0;
+        bool accept = false;
+
+    protected:
+        bool onClose() override { ++requests; return accept; }
+    };
+
+    Application app(true);
+    CloseWindow window(app);
+    const HWND hwnd = reinterpret_cast<HWND>(window.getNativeWindowHandle());
+    assert(hwnd);
+    WindowManager manager(window.getNativeWindowHandle());
+    window.show();
+    waitFor(app, manager, "the close test window to show", [&] { return IsWindowVisible(hwnd); });
+
+    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+    waitFor(app, manager, "the refused WM_CLOSE", [&] { return window.requests == 1; });
+    assert(window.isVisible() && IsWindowVisible(hwnd) && !app.isQuitting());
+
+    window.accept = true;
+    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+    waitFor(app, manager, "the accepted WM_CLOSE", [&] { return window.requests == 2; });
+    assert(!window.isVisible() && !IsWindowVisible(hwnd) && app.isQuitting());
+}
+#endif
+
 } // namespace
 
 int main()
 {
+    checkApplicationEventLoop();
+    checkApplicationQuitRequests();
+    checkExternalEditor();
+   #ifdef _WIN32
+    checkNativeClose();
+   #endif
     Application app(true);
+    const auto displays = app.getDisplays();
+    assert(!displays.empty());
+    unsigned primaryCount = 0;
+    for (const DisplayInfo& display : displays)
+    {
+        assert(display.hasPosition && display.bounds.getWidth() > 0 && display.bounds.getHeight() > 0);
+        assert(display.scaleFactor > 0.0);
+       #if defined(_WIN32) || defined(__APPLE__)
+        assert(display.workArea.getWidth() > 0 && display.workArea.getHeight() > 0);
+       #endif
+        primaryCount += display.isPrimary;
+    }
+    assert(primaryCount == 1);
+    checkFrameCallbacks(app, false);
+
     StateWindow window(app);
     assert(window.getNativeWindowHandle());
     WindowManager manager(window.getNativeWindowHandle());
@@ -230,6 +359,36 @@ int main()
 
 #ifdef _WIN32
     const HWND hwnd = reinterpret_cast<HWND>(window.getNativeWindowHandle());
+    RECT original = {};
+    assert(GetWindowRect(hwnd, &original));
+    const double initialScale = window.getScaleFactor();
+    const unsigned initialDpi = static_cast<unsigned>(std::lround(initialScale * 96.0));
+    const unsigned testDpi = initialDpi * 3 / 2;
+    const double scaleRatio = static_cast<double>(testDpi) / initialDpi;
+
+    // The old maximum must not clamp the larger frame recommended at the new DPI.
+    window.setGeometryConstraints(120, 90, false, true, false);
+    window.setMaximumSize(static_cast<unsigned>(std::ceil(window.getWidth() / initialScale)),
+                          static_cast<unsigned>(std::ceil(window.getHeight() / initialScale)));
+    RECT suggested = original;
+    OffsetRect(&suggested, 12, 18);
+    suggested.right = suggested.left + static_cast<LONG>(std::lround((original.right - original.left) * scaleRatio));
+    suggested.bottom = suggested.top + static_cast<LONG>(std::lround((original.bottom - original.top) * scaleRatio));
+    const unsigned previousScaleChanges = window.scaleChanges;
+
+    SendMessageW(hwnd, WM_DPICHANGED, MAKEWPARAM(testDpi, testDpi), reinterpret_cast<LPARAM>(&suggested));
+    app.idle();
+    RECT applied = {};
+    assert(GetWindowRect(hwnd, &applied) && EqualRect(&applied, &suggested));
+    assert(window.scaleChanges == previousScaleChanges + 1);
+    assert(window.getScaleFactor() == testDpi / 96.0 && window.reportedScale == window.getScaleFactor());
+
+    SendMessageW(hwnd, WM_DPICHANGED, MAKEWPARAM(initialDpi, initialDpi), reinterpret_cast<LPARAM>(&original));
+    app.idle();
+    assert(GetWindowRect(hwnd, &applied) && EqualRect(&applied, &original));
+    assert(window.scaleChanges == previousScaleChanges + 2);
+    assert(window.getScaleFactor() == initialDpi / 96.0);
+
     WINDOWINFO info = {};
     info.cbSize = sizeof(info);
     assert(GetWindowInfo(hwnd, &info));

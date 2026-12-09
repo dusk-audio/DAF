@@ -17,6 +17,7 @@
 // that draws a few frames with OpenGL, on whichever backend the build and the environment give it.
 
 #include "Application.hpp"
+#include "Display.hpp"
 #include "OpenGL.hpp"
 #include "TopLevelWidget.hpp"
 #include "Window.hpp"
@@ -54,6 +55,11 @@ int main()
     using DGL_NAMESPACE::Window;
 
     Application app(true);
+    if (app.getDisplays().empty())
+    {
+        std::fprintf(stderr, "runtime-backend-consumer: no displays found\n");
+        return 1;
+    }
     Window window(app);
     window.setTitle("DAF runtime backend consumer");
     window.setSize(320, 200);

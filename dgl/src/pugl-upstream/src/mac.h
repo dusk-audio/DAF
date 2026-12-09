@@ -25,6 +25,7 @@
 
 // Receiving file drops, a DGL extension in FileDropMac.hpp, which DGL's unity build includes after this
 struct PuglMacDropTarget;
+struct PuglMacFrameClock;
 static NSDragOperation puglMacDropEntered(PuglWrapperView* wrapper, id<NSDraggingInfo> info);
 static NSDragOperation puglMacDropUpdated(PuglWrapperView* wrapper, id<NSDraggingInfo> info);
 static void puglMacDropExited(PuglWrapperView* wrapper);
@@ -34,9 +35,27 @@ static void puglMacDropDetach(PuglWrapperView* wrapper);
 static void puglMacDropFree(PuglWrapperView* wrapper);
 static bool puglMacDropDefersClose(PuglWrapperView* wrapper, PuglWindow* window);
 
+struct PuglMacActionHandler {
+  PuglMacAppActionFunc callback;
+  void*                userData;
+};
+
 struct PuglWorldInternalsImpl {
   NSApplication*            app;
-  NSAutoreleasePool*        autoreleasePool;
+  id                        screenParametersObserver;
+  uint64_t                  displayRevision;
+  CFRunLoopRef              runLoop;
+  CFRunLoopSourceRef        wakeSource;
+  bool*                     eventPumpAlive;
+  PuglWorldInternalsImpl*   nextProgram;
+  PuglNativeQuitRequestFunc quitRequest;
+  void*                     quitRequestData;
+  PuglMacQuitIdleFunc       quitIdle;
+  void*                     quitIdleData;
+  PuglMacActionHandler      actions[(unsigned)PuglMacAppAction::Count];
+  PuglMacOpenFilesFunc      openFiles;
+  void*                     openFilesData;
+  NSArray<NSURL*>*          startupFiles;
   struct mach_timebase_info timebaseInfo;
 };
 
@@ -47,6 +66,7 @@ struct PuglInternalsImpl {
   NSCursor*        cursor;
   PuglWindow*      window;
   NSEvent*         fileDragEvent;
+  PuglMacFrameClock* frameClock;
   uint32_t         mods;
   bool             fullscreen;
   bool             mouseTracked;

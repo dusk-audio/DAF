@@ -3,12 +3,14 @@
 
 #include "win.h"
 
+#include "../../pugl-extra/HandCursors.h"
 #include "internal.h"
 #include "macros.h"
 #include "platform.h"
 
 #include <pugl/pugl.h>
 
+#include <dbt.h>
 #include <dwmapi.h>
 #include <windows.h>
 #include <windowsx.h>
@@ -25,6 +27,9 @@
 #ifndef WM_MOUSEHWHEEL
 #  define WM_MOUSEHWHEEL 0x020E
 #endif
+#ifndef WM_DPICHANGED
+#  define WM_DPICHANGED 0x02E0
+#endif
 #ifndef WHEEL_DELTA
 #  define WHEEL_DELTA 120
 #endif
@@ -40,19 +45,26 @@
 #define PUGL_LOCAL_CLOSE_MSG (WM_USER + 50)
 #define PUGL_LOCAL_MARK_MSG (WM_USER + 51)
 #define PUGL_LOCAL_CLIENT_MSG (WM_USER + 52)
+#define PUGL_LOCAL_WAKE_MSG (WM_USER + 53)
+#define PUGL_LOCAL_DISPLAY_SCALE_MSG (WM_USER + 54)
 #define PUGL_USER_TIMER_MIN 9470
 
 #ifdef __cplusplus
 #  define PUGL_INIT_STRUCT \
     {                      \
     }
+static thread_local uint64_t puglWinDispatchGeneration;
 #else
 #  define PUGL_INIT_STRUCT {0}
 #endif
 
 typedef BOOL(WINAPI* PFN_SetProcessDPIAware)(void);
+typedef BOOL(WINAPI* PFN_SetProcessDpiAwarenessContext)(HANDLE);
+typedef UINT(WINAPI* PFN_GetDpiForWindow)(HWND);
 typedef HRESULT(WINAPI* PFN_GetProcessDpiAwareness)(HANDLE, DWORD*);
 typedef HRESULT(WINAPI* PFN_GetScaleFactorForMonitor)(HMONITOR, DWORD*);
+typedef HRESULT(WINAPI* PFN_RegisterScaleChangeEvent)(HANDLE, DWORD_PTR*);
+typedef HRESULT(WINAPI* PFN_UnregisterScaleChangeEvent)(DWORD_PTR);
 
 LRESULT CALLBACK
 wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
@@ -118,18 +130,25 @@ puglWinStatus(const BOOL success)
   return success ? PUGL_SUCCESS : PUGL_UNKNOWN_ERROR;
 }
 
+static HMODULE
+puglWinModuleHandle(void)
+{
+  HMODULE module = NULL;
+  if (!GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         (LPCTSTR)puglWinModuleHandle,
+                         &module)) {
+    module = GetModuleHandle(NULL);
+  }
+
+  return module;
+}
+
 static bool
 puglRegisterWindowClass(const char* name)
 {
   ArgStringChar* const nameArg = puglArgStringNew(name);
-
-  HMODULE module = NULL;
-  if (!GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                         (LPCTSTR)puglRegisterWindowClass,
-                         &module)) {
-    module = GetModuleHandle(NULL);
-  }
+  const HMODULE        module  = puglWinModuleHandle();
 
   WNDCLASSEX wc = PUGL_INIT_STRUCT;
   if (GetClassInfoEx(module, nameArg, &wc)) {
@@ -179,6 +198,24 @@ puglWinGetWindowExFlags(const PuglView* const view)
   return WS_EX_NOINHERITLAYOUT | (view->parent ? 0U : WS_EX_APPWINDOW);
 }
 
+static bool
+puglWinAdjustForFrame(const HWND hwnd, RECT* const rect)
+{
+  WINDOWINFO info = PUGL_INIT_STRUCT;
+  info.cbSize     = sizeof(info);
+
+  // Use the live non-client frame so the adjustment uses the window's DPI.
+  if (!hwnd || IsIconic(hwnd) || !GetWindowInfo(hwnd, &info)) {
+    return false;
+  }
+
+  rect->left   += info.rcWindow.left - info.rcClient.left;
+  rect->top    += info.rcWindow.top - info.rcClient.top;
+  rect->right  += info.rcWindow.right - info.rcClient.right;
+  rect->bottom += info.rcWindow.bottom - info.rcClient.bottom;
+  return true;
+}
+
 static RECT
 adjustedWindowRect(const PuglView* const view,
                    const long            x,
@@ -186,18 +223,8 @@ adjustedWindowRect(const PuglView* const view,
                    const long            width,
                    const long            height)
 {
-  RECT       rect = {x, y, x + width, y + height};
-  const HWND hwnd = view->impl->hwnd;
-  WINDOWINFO info = PUGL_INIT_STRUCT;
-  info.cbSize     = sizeof(info);
-
-  // Use the live non-client frame so the adjustment uses the window's DPI.
-  if (hwnd && !IsIconic(hwnd) && GetWindowInfo(hwnd, &info)) {
-    rect.left   += info.rcWindow.left - info.rcClient.left;
-    rect.top    += info.rcWindow.top - info.rcClient.top;
-    rect.right  += info.rcWindow.right - info.rcClient.right;
-    rect.bottom += info.rcWindow.bottom - info.rcClient.bottom;
-  } else {
+  RECT rect = {x, y, x + width, y + height};
+  if (!puglWinAdjustForFrame(view->impl->hwnd, &rect)) {
     AdjustWindowRectEx(&rect,
                        puglWinGetWindowFlags(view),
                        FALSE,
@@ -230,31 +257,218 @@ puglWinGetMonitor(const PuglView* const view)
 }
 
 static double
+puglWinGetMonitorScale(const HMONITOR monitor,
+                       const PFN_GetScaleFactorForMonitor getScale)
+{
+  DWORD scale = 100;
+  return getScale && SUCCEEDED(getScale(monitor, &scale)) && scale
+           ? (double)scale / 100.0
+           : 1.0;
+}
+
+static PFN_GetScaleFactorForMonitor
+puglWinMonitorScaleFunction(const HMODULE shcore)
+{
+  return shcore ? (PFN_GetScaleFactorForMonitor)GetProcAddress(
+                    shcore, "GetScaleFactorForMonitor")
+                : NULL;
+}
+
+static DWORD
+puglWinProcessDpiAwareness(const HMODULE shcore)
+{
+  if (shcore) {
+    const PFN_GetProcessDpiAwareness getAwareness =
+      (PFN_GetProcessDpiAwareness)GetProcAddress(shcore, "GetProcessDpiAwareness");
+    DWORD awareness = 0;
+    if (getAwareness && SUCCEEDED(getAwareness(NULL, &awareness))) {
+      return awareness;
+    }
+  }
+
+  return 0;
+}
+
+static double
 puglWinGetViewScaleFactor(const PuglView* const view)
 {
+  const HWND hwnd = puglWinGetWindow(view);
+  if (!view->parent && hwnd) {
+    const PFN_GetDpiForWindow getDpi = (PFN_GetDpiForWindow)GetProcAddress(
+      GetModuleHandle(TEXT("user32.dll")), "GetDpiForWindow");
+    const UINT dpi = getDpi ? getDpi(hwnd) : 0;
+    if (dpi) {
+      return (double)dpi / 96.0;
+    }
+  }
+
   const HMODULE shcore =
     LoadLibraryEx(TEXT("Shcore.dll"), NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (!shcore) {
     return 1.0;
   }
 
-  const PFN_GetProcessDpiAwareness GetProcessDpiAwareness =
-    (PFN_GetProcessDpiAwareness)GetProcAddress(shcore,
-                                               "GetProcessDpiAwareness");
+  const double scale = puglWinProcessDpiAwareness(shcore)
+                         ? puglWinGetMonitorScale(puglWinGetMonitor(view),
+                                                  puglWinMonitorScaleFunction(shcore))
+                         : 1.0;
+  FreeLibrary(shcore);
+  return scale;
+}
 
-  const PFN_GetScaleFactorForMonitor GetScaleFactorForMonitor =
-    (PFN_GetScaleFactorForMonitor)GetProcAddress(shcore,
-                                                 "GetScaleFactorForMonitor");
+static void
+puglWinEnableProgramDpiAwareness(void)
+{
+  const HMODULE user32 = GetModuleHandle(TEXT("user32.dll"));
+  const PFN_SetProcessDpiAwarenessContext setDpiContext =
+    (PFN_SetProcessDpiAwarenessContext)GetProcAddress(
+      user32, "SetProcessDpiAwarenessContext");
 
-  DWORD dpiAware    = 0;
-  DWORD scaleFactor = 100;
-  if (GetProcessDpiAwareness && GetScaleFactorForMonitor &&
-      !GetProcessDpiAwareness(NULL, &dpiAware) && dpiAware) {
-    GetScaleFactorForMonitor(puglWinGetMonitor(view), &scaleFactor);
+  // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 in older SDKs.
+  // Access denied means the manifest or an earlier call already set awareness.
+  if (setDpiContext &&
+      (setDpiContext((HANDLE)(INT_PTR)-4) || GetLastError() == ERROR_ACCESS_DENIED)) {
+    return;
+  }
+
+  const PFN_SetProcessDPIAware setDpiAware =
+    (PFN_SetProcessDPIAware)GetProcAddress(user32, "SetProcessDPIAware");
+  if (setDpiAware) {
+    setDpiAware();
+  }
+}
+
+static bool
+puglWinIsDisplayNotification(const UINT message, const WPARAM wParam)
+{
+  return message == WM_DISPLAYCHANGE || message == WM_SETTINGCHANGE ||
+         (message == WM_DEVICECHANGE && wParam == DBT_DEVNODES_CHANGED);
+}
+
+static const TCHAR puglWinDisplayClass[] = TEXT("DAFDisplayNotifications");
+
+static LRESULT
+puglWinHandleSessionMessage(PuglWorldInternals* const impl,
+                             const UINT message,
+                             const WPARAM wParam,
+                             const LPARAM lParam)
+{
+  if (message == WM_QUERYENDSESSION) {
+    if (!impl->quitRequest || !impl->canDeferQuit || (lParam & ENDSESSION_CRITICAL)) {
+      return TRUE;
+    }
+
+    // Windows requires an immediate answer. Leave the event loop available
+    // for the application's prompt and cancel this system query while it runs.
+    return impl->quitRequest(impl->quitRequestData, false) ? FALSE : TRUE;
+  }
+
+  if (wParam && impl->quitRequest) {
+    impl->quitRequest(impl->quitRequestData, true);
+  }
+  return 0;
+}
+
+static LRESULT CALLBACK
+puglWinWorldProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+  if (message == PUGL_LOCAL_WAKE_MSG) {
+    return 0;
+  }
+
+  if (message == WM_NCCREATE) {
+    const CREATESTRUCT* create = (const CREATESTRUCT*)lParam;
+    SetWindowLongPtr(hwnd, GWLP_USERDATA, (LONG_PTR)create->lpCreateParams);
+  } else if (message == WM_QUERYENDSESSION || message == WM_ENDSESSION) {
+    PuglWorldInternals* const impl =
+      (PuglWorldInternals*)GetWindowLongPtr(hwnd, GWLP_USERDATA);
+    if (impl) {
+#ifdef __cplusplus
+      ++puglWinDispatchGeneration;
+#endif
+      return puglWinHandleSessionMessage(impl, message, wParam, lParam);
+    }
+  } else if (message == PUGL_LOCAL_DISPLAY_SCALE_MSG ||
+             puglWinIsDisplayNotification(message, wParam)) {
+    PuglWorldInternals* const impl =
+      (PuglWorldInternals*)GetWindowLongPtr(hwnd, GWLP_USERDATA);
+    if (impl) {
+      ++impl->displayRevision;
+#ifdef __cplusplus
+      ++puglWinDispatchGeneration;
+#endif
+    }
+  }
+
+  return DefWindowProc(hwnd, message, wParam, lParam);
+}
+
+static HWND
+puglWinCreateWorldWindow(PuglWorldInternals* const impl, const HWND parent)
+{
+  const HMODULE module = puglWinModuleHandle();
+  WNDCLASS wc = PUGL_INIT_STRUCT;
+  wc.lpfnWndProc = puglWinWorldProc;
+  wc.hInstance = module;
+  wc.lpszClassName = puglWinDisplayClass;
+
+  if (!RegisterClass(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+    return NULL;
+  }
+
+  const HWND listener = CreateWindowEx(
+    parent ? 0 : WS_EX_TOOLWINDOW, puglWinDisplayClass, TEXT(""), WS_POPUP,
+    0, 0, 0, 0, parent, NULL, module, impl);
+  if (!listener) {
+    UnregisterClass(puglWinDisplayClass, module);
+  }
+
+  return listener;
+}
+
+static void CALLBACK
+puglWinRelayDisplayScale(void* const window, BOOLEAN PUGL_UNUSED(timedOut))
+{
+  PostMessage((HWND)window, PUGL_LOCAL_DISPLAY_SCALE_MSG, 0, 0);
+}
+
+static void
+puglWinRegisterDisplayScale(PuglWorldInternals* const impl)
+{
+  const HMODULE shcore =
+    LoadLibraryEx(TEXT("Shcore.dll"), NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!shcore) {
+    return;
+  }
+
+  const PFN_RegisterScaleChangeEvent registerScale =
+    (PFN_RegisterScaleChangeEvent)GetProcAddress(shcore, "RegisterScaleChangeEvent");
+  const PFN_UnregisterScaleChangeEvent unregisterScale =
+    (PFN_UnregisterScaleChangeEvent)GetProcAddress(shcore, "UnregisterScaleChangeEvent");
+  if (registerScale && unregisterScale) {
+    // Relay through the UI queue so all worlds share one wait without a handle limit.
+    const HANDLE event = CreateEvent(NULL, FALSE, FALSE, NULL);
+    if (event) {
+      if (SUCCEEDED(registerScale(event, &impl->displayScaleCookie))) {
+        if (RegisterWaitForSingleObject(&impl->displayScaleWait,
+                                        event,
+                                        puglWinRelayDisplayScale,
+                                        impl->wakeWindow,
+                                        INFINITE,
+                                        WT_EXECUTEDEFAULT)) {
+          impl->displayScaleEvent  = event;
+          impl->displayScaleModule = shcore;
+          return;
+        }
+
+        unregisterScale(impl->displayScaleCookie);
+      }
+
+      CloseHandle(event);
+    }
   }
 
   FreeLibrary(shcore);
-  return (double)scaleFactor / 100.0;
 }
 
 PuglWorldInternals*
@@ -267,17 +481,16 @@ puglInitWorldInternals(PuglWorldType type, PuglWorldFlags PUGL_UNUSED(flags))
   }
 
   if (type == PUGL_PROGRAM) {
-    HMODULE user32 =
-      LoadLibraryEx(TEXT("user32.dll"), NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (user32) {
-      PFN_SetProcessDPIAware SetProcessDPIAware =
-        (PFN_SetProcessDPIAware)GetProcAddress(user32, "SetProcessDPIAware");
-      if (SetProcessDPIAware) {
-        SetProcessDPIAware();
-      }
-
-      FreeLibrary(user32);
+    puglWinEnableProgramDpiAwareness();
+    impl->wakeWindow = puglWinCreateWorldWindow(impl, HWND_MESSAGE);
+    if (!impl->wakeWindow) {
+      free(impl);
+      return NULL;
     }
+
+    // A hidden top-level window receives broadcasts even with no open views.
+    impl->displayListener = puglWinCreateWorldWindow(impl, NULL);
+    puglWinRegisterDisplayScale(impl);
   }
 
   LARGE_INTEGER frequency;
@@ -418,6 +631,8 @@ puglShow(PuglView* view, const PuglShowCommand command)
   return st;
 }
 
+static void puglWinPauseFrameClock(PuglView* view);
+
 PuglStatus
 puglHide(PuglView* view)
 {
@@ -425,14 +640,18 @@ puglHide(PuglView* view)
     return PUGL_BAD_CALL;
   }
 
+  puglWinPauseFrameClock(view);
   ShowWindow(view->impl->hwnd, SW_HIDE);
   return PUGL_SUCCESS;
 }
+
+static bool puglPlatformSetFrameCallback(PuglView* view, bool enabled);
 
 void
 puglFreeViewInternals(PuglView* view)
 {
   if (view) {
+    puglPlatformSetFrameCallback(view, false);
     // DGL: see puglUnrealize
     puglWinForgetDropTarget(view);
 
@@ -454,6 +673,31 @@ puglFreeWorldInternals(PuglWorld* world)
 
   UnregisterClass(classNameArg, NULL);
   puglArgStringFree(classNameArg);
+  if (world->impl->displayScaleEvent) {
+    const HMODULE shcore = world->impl->displayScaleModule;
+    const PFN_UnregisterScaleChangeEvent unregisterScale =
+      (PFN_UnregisterScaleChangeEvent)GetProcAddress(shcore, "UnregisterScaleChangeEvent");
+    unregisterScale(world->impl->displayScaleCookie);
+    UnregisterWaitEx(world->impl->displayScaleWait, INVALID_HANDLE_VALUE);
+    CloseHandle(world->impl->displayScaleEvent);
+    FreeLibrary(shcore);
+  }
+  if (world->impl->displayListener) {
+    DestroyWindow(world->impl->displayListener);
+  }
+  if (world->impl->wakeWindow) {
+    DestroyWindow(world->impl->wakeWindow);
+    UnregisterClass(puglWinDisplayClass, puglWinModuleHandle());
+  }
+  for (unsigned i = 0; i < 2; ++i) {
+    const HCURSOR cursor = world->impl->handCursors[i];
+    if (cursor) {
+      if (GetCursor() == cursor) {
+        SetCursor(LoadCursor(NULL, IDC_ARROW));
+      }
+      DestroyCursor(cursor);
+    }
+  }
   puglWinSettleDropOle();
   free(world->impl);
 }
@@ -880,6 +1124,15 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     event.any.flags |= PUGL_IS_SEND_EVENT;
   }
 
+  PuglWorldInternals* const world = view->world->impl;
+  if (!view->parent && view->world->type == PUGL_PROGRAM &&
+      (message == WM_QUERYENDSESSION || message == WM_ENDSESSION)) {
+    return puglWinHandleSessionMessage(world, message, wParam, lParam);
+  }
+  if (!view->parent && puglWinIsDisplayNotification(message, wParam)) {
+    ++world->displayRevision;
+  }
+
   switch (message) {
   case WM_SETCURSOR:
     if (LOWORD(lParam) == HTCLIENT) {
@@ -894,6 +1147,8 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
                    NULL,
                    NULL,
                    RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_INTERNALPAINT);
+    } else {
+      puglWinPauseFrameClock(view);
     }
 
     view->impl->mapped = wParam;
@@ -902,6 +1157,32 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
   case WM_DISPLAYCHANGE:
     view->impl->scaleFactor = puglWinGetViewScaleFactor(view);
     break;
+  case WM_DPICHANGED: {
+    PuglInternals* const impl = view->impl;
+    const UINT dpi = LOWORD(wParam);
+    if (view->parent || !dpi || !lParam) {
+      return DefWindowProc(impl->hwnd, message, wParam, lParam);
+    }
+
+    const RECT* const suggested = (const RECT*)lParam;
+    const bool changingStyle = impl->changingStyle;
+    impl->scaleFactor = (double)dpi / 96.0;
+    ++world->displayRevision;
+
+    // Apply the suggested frame before DGL refreshes the old-DPI size hints.
+    // Publish one configure even if only the DPI changes.
+    impl->changingStyle = true;
+    SetWindowPos(impl->hwnd,
+                 NULL,
+                 suggested->left,
+                 suggested->top,
+                 suggested->right - suggested->left,
+                 suggested->bottom - suggested->top,
+                 SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOSENDCHANGING);
+    impl->changingStyle = changingStyle;
+    handleConfigure(view, &event);
+    break;
+  }
   case WM_WINDOWPOSCHANGED:
     handleConfigure(view, &event);
     // Preserve WM_SIZE/WM_MOVE generation. In particular, WGL needs WM_SIZE to
@@ -1303,27 +1584,22 @@ puglDispatchViewEvents(PuglView* view)
   return PUGL_SUCCESS;
 }
 
-/* DGL: a program also dispatches the messages of its thread's OLE window
-   while a drop target of the thread holds OLE: a drag from another process
-   reaches the target as calls COM delivers to that window, and stalls while
-   nothing dispatches them. The thread's other messages, thread messages and
-   other windows' alike, are left to the application, and a module leaves the
-   OLE window to its host, which pumps the thread. Bounded by the time the
-   pass started, compared as GetTickCount wraps. A peek filtered by window
-   still returns WM_QUIT, so the pass looks before it takes, and leaves a
-   quit queued for the loop it is meant for. */
+/* DGL: a program also dispatches its display listener and its thread's OLE
+   window. COM delivers external drag calls to the OLE window, so dispatch
+   those while a drop target holds OLE. Modules leave this to their host.
+   Bound each pass by its start time, compare as GetTickCount wraps and leave
+   any WM_QUIT queued for the application. */
 static void
-puglDispatchOleEvents(void)
+puglDispatchAuxiliaryEvents(const HWND hwnd)
 {
-  const HWND ole = puglWinDropOleWindow();
-  if (!ole) {
+  if (!hwnd) {
     return;
   }
 
   const DWORD limit = GetTickCount();
   MSG         msg;
-  while (PeekMessage(&msg, ole, 0, 0, PM_NOREMOVE) && msg.message != WM_QUIT) {
-    if (!PeekMessage(&msg, ole, msg.message, msg.message, PM_REMOVE)) {
+  while (PeekMessage(&msg, hwnd, 0, 0, PM_NOREMOVE) && msg.message != WM_QUIT) {
+    if (!PeekMessage(&msg, hwnd, msg.message, msg.message, PM_REMOVE)) {
       break;
     }
 
@@ -1347,12 +1623,401 @@ puglDispatchWinEvents(PuglWorld* world)
   }
 
   if (world->type == PUGL_PROGRAM) {
-    puglDispatchOleEvents();
+    puglDispatchAuxiliaryEvents(world->impl->wakeWindow);
+    puglDispatchAuxiliaryEvents(world->impl->displayListener);
+    puglDispatchAuxiliaryEvents(puglWinDropOleWindow());
   }
 
   puglWinSettleDropOle();
   return PUGL_SUCCESS;
 }
+
+#ifdef __cplusplus
+static void
+puglPlatformSetNativeQuitRequestHandler(PuglWorld* const world,
+                                         const PuglNativeQuitRequestFunc callback,
+                                         void* const data,
+                                         const bool canDefer)
+{
+  world->impl->quitRequest     = callback;
+  world->impl->quitRequestData = data;
+  world->impl->canDeferQuit    = canDefer;
+}
+
+static bool
+puglPlatformWake(const PuglWorld* const world) noexcept
+{
+  const HWND window = world->impl->wakeWindow;
+  return window && PostMessage(window, PUGL_LOCAL_WAKE_MSG, 0, 0);
+}
+
+struct PuglWinFrameClock {
+  PuglWorld* world = nullptr;
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::thread thread;
+  HMONITOR monitor = NULL;
+  uint64_t displayRevision = 0;
+  uint64_t visibilityGeneration = 0;
+  double lastTime = 0.0;
+  double time = 0.0;
+  double rate = 0.0;
+  bool active = false;
+  bool stop = false;
+};
+
+static IDXGIOutput*
+puglWinFindFrameOutput(HMODULE const dxgi, const HMONITOR monitor, double& rate)
+{
+  using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
+  const auto createFactory = dxgi ? (CreateFactory)GetProcAddress(dxgi, "CreateDXGIFactory1") : nullptr;
+  // IID_IDXGIFactory1 from dxgi.h, kept here so dynamic loading needs no dxguid import.
+  static const GUID factoryId =
+    {0x770AAE78, 0xF26F, 0x4DBA, {0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87}};
+  IDXGIFactory1* factory = nullptr;
+  if (!createFactory || FAILED(createFactory(factoryId, (void**)&factory))) {
+    return nullptr;
+  }
+
+  IDXGIOutput* matched = nullptr;
+  IDXGIAdapter1* adapter = nullptr;
+  for (UINT a = 0; !matched && SUCCEEDED(factory->EnumAdapters1(a, &adapter)); ++a) {
+    IDXGIOutput* output = nullptr;
+    for (UINT o = 0; SUCCEEDED(adapter->EnumOutputs(o, &output)); ++o) {
+      DXGI_OUTPUT_DESC desc = PUGL_INIT_STRUCT;
+      if (SUCCEEDED(output->GetDesc(&desc)) && desc.AttachedToDesktop && desc.Monitor == monitor) {
+        matched = output;
+        DXGI_ADAPTER_DESC1 adapterDesc = PUGL_INIT_STRUCT;
+        // A virtual adapter can advertise an emulated mode unrelated to its vblank cadence.
+        if (SUCCEEDED(adapter->GetDesc1(&adapterDesc)) &&
+            !(adapterDesc.Flags & (DXGI_ADAPTER_FLAG_REMOTE | DXGI_ADAPTER_FLAG_SOFTWARE)) &&
+            adapterDesc.VendorId != 0x1414U) {
+          DEVMODEW mode = PUGL_INIT_STRUCT;
+          mode.dmSize = sizeof(mode);
+          if (EnumDisplaySettingsW(desc.DeviceName, ENUM_CURRENT_SETTINGS, &mode) &&
+              (mode.dmFields & DM_DISPLAYFREQUENCY) && mode.dmDisplayFrequency > 1U) {
+            rate = mode.dmDisplayFrequency;
+          }
+        }
+        break;
+      }
+      output->Release();
+    }
+    adapter->Release();
+  }
+  factory->Release();
+  return matched;
+}
+
+// Owns the monitor wait and its native samples exclusively on the worker thread.
+class PuglWinFrameSource {
+public:
+  explicit PuglWinFrameSource(PuglWorld* const world)
+    : world_(world)
+    , dxgi_(LoadLibraryExW(L"dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32))
+  {}
+
+  ~PuglWinFrameSource()
+  {
+    if (output_) {
+      output_->Release();
+    }
+    if (dxgi_) {
+      FreeLibrary(dxgi_);
+    }
+  }
+
+  void reset(const HMONITOR monitor)
+  {
+    if (output_) {
+      output_->Release();
+    }
+    modeRate_ = 0.0;
+    output_ = puglWinFindFrameOutput(dxgi_, monitor, modeRate_);
+    refresh_ = 0;
+    fastReturns_ = 0;
+    observedRate_ = 0.0;
+    observationStart_ = 0.0;
+    observations_ = 0;
+    lastSample_ = 0.0;
+  }
+
+  bool sample(double& time, double& rate)
+  {
+    if (output_) {
+      const double start = puglGetTime(world_);
+      const HRESULT status = output_->WaitForVBlank();
+      time = puglGetTime(world_);
+      if (SUCCEEDED(status) && time - start >= 0.001) {
+        fastReturns_ = 0;
+        return observe(time, modeRate_, rate);
+      }
+      if (SUCCEEDED(status) && ++fastReturns_ < 3) {
+        return false;
+      }
+      // Disconnected or virtual outputs can fail to provide a blocking vblank wait.
+      output_->Release();
+      output_ = nullptr;
+      observedRate_ = 0.0;
+      observationStart_ = 0.0;
+    }
+
+    DWM_TIMING_INFO timing = PUGL_INIT_STRUCT;
+    timing.cbSize = sizeof(timing);
+    if (FAILED(DwmFlush()) || FAILED(DwmGetCompositionTimingInfo(NULL, &timing)) ||
+        !timing.cRefresh || !timing.qpcVBlank) {
+      return false;
+    }
+    const bool advanced = timing.cRefresh > refresh_;
+    refresh_ = timing.cRefresh;
+    time = (double)timing.qpcVBlank / world_->impl->timerFrequency - world_->startTime;
+    // DWM's nominal refresh is session-wide. Report its measured composition cadence
+    // given by genuine refresh timestamps, independently of UI callback delivery.
+    return advanced && observe(time, 0.0, rate);
+  }
+
+private:
+  bool observe(const double time, const double modeRate, double& rate)
+  {
+    if (time <= lastSample_) {
+      return false;
+    }
+    lastSample_ = time;
+    if (modeRate > 0.0) {
+      rate = modeRate;
+      return true;
+    }
+
+    if (observationStart_ == 0.0) {
+      observationStart_ = time;
+      observations_ = 0;
+    } else {
+      ++observations_;
+      const double elapsed = time - observationStart_;
+      if (elapsed >= 0.5) {
+        observedRate_ = observations_ / elapsed;
+        observationStart_ = time;
+        observations_ = 0;
+      }
+    }
+    rate = observedRate_;
+    return true;
+  }
+
+  PuglWorld* const world_;
+  const HMODULE dxgi_;
+  IDXGIOutput* output_ = nullptr;
+  uint64_t refresh_ = 0;
+  double modeRate_ = 0.0;
+  double observedRate_ = 0.0;
+  double observationStart_ = 0.0;
+  double lastSample_ = 0.0;
+  unsigned observations_ = 0;
+  unsigned fastReturns_ = 0;
+};
+
+// Hold the clock mutex while changing visibility, so an in-flight sample can
+// never be delivered after a hide followed by a show.
+static void
+puglWinSetFrameVisibility(PuglWinFrameClock* const clock, const bool visible)
+{
+  if (clock->active != visible) {
+    clock->active = visible;
+    ++clock->visibilityGeneration;
+    clock->time = 0.0;
+    if (visible) {
+      clock->lastTime = MAX(clock->lastTime, puglGetTime(clock->world));
+    }
+    clock->changed.notify_one();
+  }
+}
+
+static void
+puglWinPauseFrameClock(PuglView* const view)
+{
+  if (PuglWinFrameClock* const clock = view->impl->frameClock) {
+    const std::lock_guard<std::mutex> lock(clock->mutex);
+    puglWinSetFrameVisibility(clock, false);
+  }
+}
+
+static void
+puglWinRunFrameClock(PuglWinFrameClock* const clock)
+{
+  PuglWinFrameSource source(clock->world);
+  uint64_t previousGeneration = 0;
+  std::unique_lock<std::mutex> lock(clock->mutex);
+  while (!clock->stop) {
+    clock->changed.wait(lock, [clock] { return clock->stop || clock->active; });
+    if (clock->stop) {
+      break;
+    }
+
+    const uint64_t generation = clock->visibilityGeneration;
+    const HMONITOR monitor = clock->monitor;
+    lock.unlock();
+    if (generation != previousGeneration) {
+      source.reset(monitor);
+      previousGeneration = generation;
+    }
+    const double start = puglGetTime(clock->world);
+    double time = 0.0, rate = 0.0;
+    const bool sampled = source.sample(time, rate);
+    const double now = puglGetTime(clock->world);
+    lock.lock();
+    if (clock->stop || generation != clock->visibilityGeneration) {
+      continue;
+    }
+
+    if (sampled && time > clock->lastTime) {
+      const bool needsWake = clock->time == 0.0;
+      clock->rate = rate;
+      clock->lastTime = clock->time = time;
+      // Keep waiting for the next native frame while the UI consumes this one.
+      // A busy UI takes the most recent sample without accumulating messages.
+      if (needsWake) {
+        puglPlatformWake(clock->world);
+      }
+    } else if (now - start < 0.001) {
+      // A failed or nonblocking wait should not cause a busy loop.
+      clock->changed.wait_for(lock, std::chrono::milliseconds(4), [clock, generation] {
+        return clock->stop || generation != clock->visibilityGeneration;
+      });
+    }
+  }
+}
+
+static bool
+puglPlatformSetFrameCallback(PuglView* const view, const bool enabled)
+{
+  PuglWinFrameClock*& clock = view->impl->frameClock;
+  if (enabled && !clock) {
+    DWM_TIMING_INFO timing = PUGL_INIT_STRUCT;
+    timing.cbSize = sizeof(timing);
+    // A nominal mode alone does not establish a compositor clock. Some virtual
+    // desktops report a refresh rate while leaving the actual counter unset.
+    if (FAILED(DwmGetCompositionTimingInfo(NULL, &timing)) || !timing.cRefresh) {
+      return false;
+    }
+
+    auto next = std::unique_ptr<PuglWinFrameClock>(new (std::nothrow) PuglWinFrameClock);
+    if (!next) {
+      return false;
+    }
+    next->world = view->world;
+    try {
+      next->thread = std::thread(puglWinRunFrameClock, next.get());
+    } catch (const std::system_error&) {
+      return false;
+    }
+    clock = next.release();
+  } else if (!enabled && clock) {
+    {
+      const std::lock_guard<std::mutex> lock(clock->mutex);
+      clock->stop = true;
+      clock->changed.notify_one();
+    }
+    clock->thread.join();
+    delete clock;
+    clock = nullptr;
+  }
+  return true;
+}
+
+static bool
+puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
+{
+  PuglWinFrameClock* const clock = view->impl->frameClock;
+  if (!clock) {
+    return false;
+  }
+
+  const HWND window = view->impl->hwnd;
+  const HWND root = window ? GetAncestor(window, GA_ROOT) : NULL;
+  DWORD cloaked = 0;
+  if (root) {
+    DwmGetWindowAttribute(root, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+  }
+  const bool visible = root && IsWindowVisible(window) && !IsIconic(root) && !cloaked;
+  const HMONITOR monitor = visible ? MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) : NULL;
+
+  const std::lock_guard<std::mutex> lock(clock->mutex);
+  const uint64_t revision = view->world->impl->displayRevision;
+  if (clock->monitor != monitor || clock->displayRevision != revision) {
+    puglWinSetFrameVisibility(clock, false);
+    clock->monitor = monitor;
+    clock->displayRevision = revision;
+  }
+  puglWinSetFrameVisibility(clock, visible);
+  if (!visible) {
+    return false;
+  }
+
+  time = clock->time;
+  refreshRate = clock->rate;
+  clock->time = 0.0;
+  return time != 0.0;
+}
+
+static void
+puglPlatformWait(PuglWorld* const* const worlds,
+                 const size_t            count,
+                 const double            timeout)
+{
+  if (timeout == 0.0) {
+    return;
+  }
+
+  const DWORD  startTime = GetTickCount();
+  const double delayMs   = ceil(timeout * 1000.0);
+  const DWORD  delay     = timeout < 0.0             ? INFINITE
+                           : delayMs >= INFINITE - 1 ? INFINITE - 1
+                                                     : (DWORD)delayMs;
+  const DWORD wakeMask = QS_ALLINPUT | QS_ALLPOSTMESSAGE;
+  const bool pending = HIWORD(GetQueueStatus(wakeMask)) != 0;
+  if (pending) {
+    // A message can already be queued for a world serviced earlier in this
+    // pass. Check only our windows so a retained host message can't spin us.
+    std::vector<HWND> windows;
+    for (size_t i = 0; i < count; ++i) {
+      windows.push_back(worlds[i]->impl->wakeWindow);
+    }
+    for (size_t i = 0; i < count; ++i) {
+      const PuglWorld* const world = worlds[i];
+      windows.push_back(world->impl->displayListener);
+      for (size_t j = 0; j < world->numViews; ++j) {
+        windows.push_back(world->views[j]->impl->hwnd);
+      }
+    }
+    windows.push_back(puglWinDropOleWindow());
+
+    // Peeking can deliver sent messages, so use only HWNDs from here on.
+    // A nonzero message range keeps QS_ALLPOSTMESSAGE set for any post that
+    // arrives during this scan, even after we check its destination window.
+    const uint64_t generation = puglWinDispatchGeneration;
+    for (const HWND window : windows) {
+      MSG message;
+      if (window && PeekMessage(&message, window, 0, 0xFFFF, PM_NOREMOVE) &&
+          message.message != WM_QUIT) {
+        return;
+      }
+      if (puglWinDispatchGeneration != generation) {
+        return; // A callback can change the next deadline or quit the loop.
+      }
+    }
+    for (size_t i = 0; i < count; ++i) {
+      if (windows[i] && !IsWindow(windows[i])) {
+        return;
+      }
+    }
+  }
+
+  const DWORD elapsed = GetTickCount() - startTime;
+  const DWORD remaining = delay == INFINITE ? INFINITE : elapsed < delay ? delay - elapsed : 0;
+  MsgWaitForMultipleObjectsEx(
+    0, NULL, remaining, wakeMask, pending ? 0 : MWMO_INPUTAVAILABLE);
+}
+#endif
 
 PuglStatus
 puglUpdate(PuglWorld* world, double timeout)
@@ -1413,6 +2078,9 @@ wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
     return 0;
   default:
     if (view && hwnd == view->impl->hwnd) {
+#ifdef __cplusplus
+      ++puglWinDispatchGeneration;
+#endif
       return handleMessage(view, message, wParam, lParam);
     } else {
       return DefWindowProc(hwnd, message, wParam, lParam);
@@ -1686,6 +2354,39 @@ puglPaste(PuglView* const view)
   return puglDispatchEvent(view, &offerEvent);
 }
 
+static HCURSOR
+puglWinCreateHandCursor(const unsigned hand)
+{
+  // Windows uses MSB-first 32x32 monochrome cursor masks.
+  enum { size = PUGL_HAND_CURSOR_SIZE * 2, stride = size / 8 };
+  BYTE andMask[size * stride];
+  BYTE xorMask[size * stride];
+  memset(andMask, 0xFF, sizeof(andMask));
+  memset(xorMask, 0, sizeof(xorMask));
+
+  for (unsigned y = 0; y < size; ++y) {
+    for (unsigned x = 0; x < size; ++x) {
+      const char pixel = puglHandCursorPixels[hand][y / 2][x / 2];
+      const unsigned index = y * stride + x / 8;
+      const BYTE bit = (BYTE)(0x80U >> (x % 8));
+      if (pixel == 'X' || pixel == '.') {
+        andMask[index] &= (BYTE)~bit;
+      }
+      if (pixel == '.') {
+        xorMask[index] |= bit;
+      }
+    }
+  }
+
+  return CreateCursor(puglWinModuleHandle(),
+                      PUGL_HAND_CURSOR_HOTSPOT * 2,
+                      PUGL_HAND_CURSOR_HOTSPOT * 2,
+                      size,
+                      size,
+                      andMask,
+                      xorMask);
+}
+
 static const TCHAR* const cursor_ids[] = {
   IDC_ARROW,    // ARROW
   IDC_IBEAM,    // CARET
@@ -1705,15 +2406,23 @@ puglSetCursor(PuglView* view, PuglCursor cursor)
 {
   PuglInternals* const impl  = view->impl;
   const unsigned       index = (unsigned)cursor;
-  const unsigned       count = sizeof(cursor_ids) / sizeof(cursor_ids[0]);
 
-  if (index >= count) {
+  if (index >= PUGL_NUM_CURSORS) {
     return PUGL_BAD_PARAMETER;
   }
 
-  const TCHAR* const id  = cursor_ids[index];
-  const HCURSOR      cur = id ? LoadCursor(NULL, id) : NULL;
-  if (id && !cur) {
+  HCURSOR cur = NULL;
+  if (cursor == PUGL_CURSOR_GRAB || cursor == PUGL_CURSOR_GRABBING) {
+    const unsigned hand = cursor == PUGL_CURSOR_GRABBING;
+    HCURSOR* const cached = &view->world->impl->handCursors[hand];
+    if (!*cached) {
+      *cached = puglWinCreateHandCursor(hand);
+    }
+    cur = *cached;
+  } else if (cursor != PUGL_CURSOR_NONE) {
+    cur = LoadCursor(NULL, cursor_ids[index]);
+  }
+  if (!cur && cursor != PUGL_CURSOR_NONE) {
     return PUGL_FAILURE;
   }
 
@@ -1783,10 +2492,11 @@ puglWinCreateWindow(PuglView* const   view,
   const unsigned  winExFlags = puglWinGetWindowExFlags(view);
   const PuglArea  size       = puglGetInitialSize(view);
   const PuglPoint pos        = puglGetInitialPosition(view, size);
-  RECT            wr         = {(long)pos.x,
+  const RECT      client     = {(long)pos.x,
                                 (long)pos.y,
                                 (long)pos.x + size.width,
                                 (long)pos.y + size.height};
+  RECT            wr         = client;
   AdjustWindowRectEx(&wr, winFlags, FALSE, winExFlags);
 
   ArgStringChar* const classNameArg = puglArgStringNew(className);
@@ -1798,7 +2508,7 @@ puglWinCreateWindow(PuglView* const   view,
                          titleArg,
                          winFlags,
                          wr.left,
-                         wr.right,
+                         wr.top,
                          wr.right - wr.left,
                          wr.bottom - wr.top,
                          (HWND)parent,
@@ -1811,7 +2521,12 @@ puglWinCreateWindow(PuglView* const   view,
     return PUGL_REALIZE_FAILED;
   }
 
-  SetWindowPos(view->impl->hwnd,
+  // The newly created frame now reflects the selected monitor's DPI.
+  RECT adjusted = client;
+  if (puglWinAdjustForFrame(*hwnd, &adjusted)) {
+    wr = adjusted;
+  }
+  SetWindowPos(*hwnd,
                HWND_TOP,
                wr.left,
                wr.top,

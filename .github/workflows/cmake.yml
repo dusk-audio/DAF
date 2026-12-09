@@ -79,6 +79,12 @@ jobs:
           dpf_path: .
           suffix: _22_04
           target: ${{ matrix.target }}
+      - name: Test display enumeration
+        run: |
+          sudo apt-get install -yq xvfb
+          cmake -S tests/displays -B build-displays -DCMAKE_BUILD_TYPE=Release -DDGL_BACKEND=x11
+          cmake --build build-displays -j "$(nproc)"
+          xvfb-run -a ctest --test-dir build-displays --output-on-failure --no-tests=error
 
   # ---------------------------------------------------------------------------
   # DGL_BACKEND=both (dgl/src/runtime-backend.md) through CMake: every library
@@ -171,7 +177,7 @@ jobs:
   # armhf is not carried over: this fork ships arm64 only (no 32-bit ARM
   # product), and GitHub offers no armhf runner.
   #
-  # Scope: this is a build check. Making arm64 binaries *loadable* on older
+  # Scope: native builds and display enumeration. Making arm64 binaries *loadable* on older
   # distros is a glibc-floor packaging concern, handled in the product repos by
   # building inside an older-glibc container — deliberately not done here.
   #
@@ -215,7 +221,7 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -yqq \
               build-essential cmake pkg-config gperf \
               libasound2-dev libdbus-1-dev libgl1-mesa-dev libglib2.0-dev \
-              liblo-dev libx11-dev libxcursor-dev libxext-dev libxrandr-dev \
+              liblo-dev libx11-dev libxcursor-dev libxext-dev libxrandr-dev xvfb \
               && { ok=1; break; }
             echo "apt attempt $i failed; retrying in 20s"; sleep 20
           done
@@ -236,6 +242,11 @@ jobs:
               .
       - name: Build
         run: make -j $(nproc)
+      - name: Test display enumeration
+        run: |
+          cmake -S tests/displays -B build-displays -DCMAKE_BUILD_TYPE=Release -DDGL_BACKEND=x11
+          cmake --build build-displays -j "$(nproc)"
+          xvfb-run -a ctest --test-dir build-displays --output-on-failure --no-tests=error
       - name: Show built files
         run: ls -l bin/
 
@@ -269,6 +280,12 @@ jobs:
           cmake -S tests/window-state -B build-window-state -DCMAKE_BUILD_TYPE=Release
           cmake --build build-window-state -j "$(sysctl -n hw.logicalcpu)"
           ctest --test-dir build-window-state --output-on-failure
+      - name: Embed CLAP and VST3 editors
+        run: |
+          cmake -S tests/plugin-editor-host -B build-editor-host -DCMAKE_BUILD_TYPE=Release \
+            -DDAF_EDITOR_TEST_PLUGIN_DIR="$PWD/build/bin"
+          cmake --build build-editor-host -j "$(sysctl -n hw.logicalcpu)"
+          ctest --test-dir build-editor-host --output-on-failure --no-tests=error
       - name: Package bundles
         run: ./utils/package-osx-bundles.sh
       # the script writes the per-format packages and the product installer to build/, next to bin/
@@ -302,6 +319,11 @@ jobs:
        cmake -S tests/window-state -B build-window-state -G"Visual Studio 17 2022" -A"x64"
        cmake --build build-window-state --config Release
        ctest --test-dir build-window-state -C Release --output-on-failure --no-tests=error
+    - name: Embed CLAP and VST3 editors
+      run: |
+       cmake -S tests/plugin-editor-host -B build-editor-host -G"Visual Studio 17 2022" -A"x64" "-DDAF_EDITOR_TEST_PLUGIN_DIR=$pwd/build/bin"
+       cmake --build build-editor-host --config Release
+       ctest --test-dir build-editor-host -C Release --output-on-failure --no-tests=error
     - name: Show built files
       working-directory: build/bin
       run: tree

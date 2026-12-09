@@ -88,7 +88,8 @@ the clipboard and file dialogs, on native windowing for X11, Wayland, macOS and 
   Dear ImGui; see [widgets/README.md](widgets/README.md).
 - **High-DPI**: windows know their scale factor and can scale their content automatically. Host
   scale changes reach the UI, including in AU hosts that resize the view or move it between a
-  standard and a Retina display.
+  standard and a Retina display. Applications can enumerate [displays and work areas](dgl/src/displays.md)
+  and listen for configuration changes.
 - **File drag and drop**: a top-level window can receive files dragged from other applications
   (`Window::setAcceptingFileDrops()`, then `onFileDragEnter()` to `onFileDrop()`) on X11, Wayland,
   macOS and Windows, and start a drag of a file into other applications (`Window::startFileDrag()`)
@@ -438,6 +439,7 @@ affected `bin/` bundles, otherwise objects and binaries from the other backend a
 - [FEATURES.md](FEATURES.md): what each plugin format supports, and why where it does not.
 - [dgl/src/runtime-backend.md](dgl/src/runtime-backend.md): choosing X11 or Wayland at runtime.
 - [dgl/src/drop-targets.md](dgl/src/drop-targets.md): receiving file drops.
+- [dgl/src/external-editors.md](dgl/src/external-editors.md): hosting third-party plug-in editors.
 - [widgets/README.md](widgets/README.md): the Dear ImGui bridge and the Dusk widget kit.
 - [LICENSING.md](LICENSING.md): the licences of the format headers and bundled libraries.
 

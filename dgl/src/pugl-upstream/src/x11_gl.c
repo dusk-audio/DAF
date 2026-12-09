@@ -22,6 +22,19 @@ typedef struct {
   GLXContext  ctx;
 } PuglX11GlSurface;
 
+#if defined(DGL_OPENGL) && defined(GLX_OML_sync_control)
+static GLXContext
+puglX11GlContext(const PuglView* const view)
+{
+  if (view->backend != puglGlBackend()) {
+    return NULL;
+  }
+
+  const PuglX11GlSurface* const surface = (const PuglX11GlSurface*)view->impl->surface;
+  return surface ? surface->ctx : NULL;
+}
+#endif
+
 static int
 puglX11GlHintValue(const int value)
 {

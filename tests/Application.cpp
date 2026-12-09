@@ -24,6 +24,9 @@
 #include "dgl/src/pugl.cpp"
 #include "dgl/src/Application.cpp"
 #include "dgl/src/ApplicationPrivateData.cpp"
+#include "dgl/src/Geometry.cpp"
+#include "ApplicationLoopChecks.hpp"
+#include "ApplicationQuitChecks.hpp"
 
 #ifdef DGL_USING_WAYLAND
 # include "wayland-connection.hpp"
@@ -57,11 +60,120 @@ struct MutatingIdleCallback : IdleCallback
 
 END_NAMESPACE_DGL
 
+#ifdef DGL_USING_X11
+static int testX11DisplayChanges()
+{
+    const char* const expected = std::getenv("DAF_TEST_EXPECT_BACKEND");
+    if (expected == nullptr || std::strcmp(expected, "x11") != 0)
+        return 0;
+
+    const std::unique_ptr<Display, decltype(&XCloseDisplay)> control(XOpenDisplay(nullptr), XCloseDisplay);
+    DAF_ASSERT_NOT_EQUAL(control.get(), nullptr, "the X11 test server is reachable");
+    Display* const display = control.get();
+    const ::Window root = DefaultRootWindow(display);
+    XWindowAttributes attrs = {};
+    DAF_ASSERT_NOT_EQUAL(XGetWindowAttributes(display, root, &attrs), 0, "the test server has a root window");
+    if (attrs.all_event_masks & SubstructureRedirectMask)
+        return 0;
+
+    const Atom desktop = XInternAtom(display, "_NET_CURRENT_DESKTOP", False);
+    const Atom workArea = XInternAtom(display, "_NET_WORKAREA", False);
+    int propertyCount = 0;
+    const std::unique_ptr<Atom, decltype(&XFree)> properties(XListProperties(display, root, &propertyCount), XFree);
+    for (int i = 0; i < propertyCount; ++i)
+        if (properties.get()[i] == desktop || properties.get()[i] == workArea)
+            return 0;
+
+    using DGL_NAMESPACE::Application;
+    using DGL_NAMESPACE::Rectangle;
+    unsigned changes = 0;
+    Application app(true, Application::kTypeAuto, Application::kWindowSystemX11);
+    const auto before = app.getDisplays();
+    DAF_ASSERT_NOT_EQUAL(before.empty(), true, "X11 enumerates its displays before opening a window");
+    if (attrs.width <= 40 || attrs.height <= 30 ||
+        before.size() != 1 || before.front().bounds != Rectangle<int>(0, 0, attrs.width, attrs.height))
+        return 0;
+
+    const struct WorkAreaProperties {
+        Display* display;
+        ::Window root;
+        Atom desktop, workArea;
+        ~WorkAreaProperties()
+        {
+            XDeleteProperty(display, root, desktop);
+            XDeleteProperty(display, root, workArea);
+            XSync(display, False);
+        }
+    } cleanup{display, root, desktop, workArea};
+    const auto publish = [&](const Atom atom, const unsigned long* const values, const int count) {
+        XChangeProperty(display, root, atom, XA_CARDINAL, 32, PropModeReplace,
+                        reinterpret_cast<const unsigned char*>(values), count);
+        XSync(display, False);
+    };
+    const auto waitForChange = [&](const unsigned wanted) {
+        for (unsigned attempt = 0; changes < wanted && attempt < 200; ++attempt)
+        {
+            app.idle();
+            d_msleep(5);
+        }
+        return changes == wanted;
+    };
+    app.setDisplayChangeCallback([&] { ++changes; });
+
+    DAF_ASSERT_EQUAL(before.front().workArea.isValid(), false, "the work area is initially unavailable");
+    const auto width = static_cast<unsigned long>(attrs.width);
+    const auto height = static_cast<unsigned long>(attrs.height);
+    const unsigned long areas[] = {0, 30, width, height - 30, 40, 0, width - 40, height};
+    publish(workArea, areas, 8);
+    DAF_ASSERT_EQUAL(waitForChange(1), true, "changing the root work area triggers a display callback");
+    DAF_ASSERT_EQUAL(app.getDisplays().front().workArea == Rectangle<int>(0, 30, attrs.width, attrs.height - 30),
+                     true, "X11 reports the first desktop's work area");
+
+    const unsigned long current = 1;
+    publish(desktop, &current, 1);
+    DAF_ASSERT_EQUAL(waitForChange(2), true, "changing desktops triggers a display callback");
+    DAF_ASSERT_EQUAL(app.getDisplays().front().workArea == Rectangle<int>(40, 0, attrs.width - 40, attrs.height),
+                     true, "X11 reports the current desktop's work area");
+    return 0;
+}
+#endif
+
 int main()
 {
     using DGL_NAMESPACE::Application;
     using DGL_NAMESPACE::ApplicationQuitter;
     using DGL_NAMESPACE::IdleCallbackCounter;
+
+   #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND) || defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+    checkApplicationEventLoop();
+    checkApplicationQuitRequests();
+   #endif
+    {
+        using namespace std::chrono;
+        const steady_clock::time_point deadline{};
+        assert(DGL_NAMESPACE::nextTimerTick(deadline, deadline + milliseconds(27), milliseconds(10))
+               == deadline + milliseconds(30));
+    }
+
+   #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND) || defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+    {
+        using namespace std::chrono;
+        Application app(true);
+        unsigned ticks = 0;
+        const auto timer = app.addTimer(200, [&] {
+            if (++ticks == 1)
+                std::this_thread::sleep_for(milliseconds(230));
+        });
+        assert(timer);
+        std::this_thread::sleep_for(milliseconds(210));
+        app.idle();
+        assert(ticks == 1);
+        // The deadline that passed during the callback must not trigger a catch-up tick.
+        app.idle();
+        assert(ticks == 1);
+        assert(app.removeTimer(timer));
+    }
+   #endif
 
     {
         Application app(Application::ExternalWaylandDisplay{nullptr});
@@ -69,6 +181,7 @@ int main()
                          "a null borrowed display must not fall back to another connection");
         DAF_ASSERT_EQUAL(app.isStandalone(), false, "a borrowed display belongs to a module");
         DAF_ASSERT_EQUAL(app.getClassName(), nullptr, "a failed application has no class name");
+        DAF_ASSERT_EQUAL(app.getDisplays().empty(), true, "a failed application has no displays");
         DAF_ASSERT_EQUAL(app.getWaylandInput().data, nullptr, "a failed application exposes no input callbacks");
         DAF_ASSERT_EQUAL(app.activateWaylandSurface(&app, "unused-token"), false,
                          "failed initialization cannot activate a foreign surface");
@@ -260,6 +373,27 @@ int main()
     // regular usage
     {
         Application app(true);
+       #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND) || defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+        const auto displays = app.getDisplays();
+        assert(!displays.empty());
+        unsigned primaryCount = 0;
+        for (const DGL_NAMESPACE::DisplayInfo& display : displays)
+        {
+            assert(display.bounds.getWidth() > 0 && display.bounds.getHeight() > 0);
+            assert(display.scaleFactor > 0.0);
+            primaryCount += display.isPrimary;
+            if (app.getWindowSystem() == Application::kWindowSystemWayland)
+            {
+                assert(!display.hasPosition && !display.isPrimary && !display.workArea.isValid());
+                assert(display.bounds.getX() == 0 && display.bounds.getY() == 0);
+            }
+            else
+            {
+                assert(display.hasPosition);
+            }
+        }
+        assert(primaryCount == (app.getWindowSystem() == Application::kWindowSystemWayland ? 0u : 1u));
+       #endif
         DAF_ASSERT_EQUAL(app.getWaylandInput().data, nullptr, "standalone input belongs to its own event loop");
         if (app.getWindowSystem() != Application::kWindowSystemWayland)
             DAF_ASSERT_EQUAL(app.activateWaylandSurface(&app, "unused-token"), false,
@@ -277,6 +411,11 @@ int main()
         DAF_ASSERT_EQUAL(app.isQuitting(), true, "app MUST be set as quitting after quit()");
         DAF_ASSERT_EQUAL(idleCounter.counter, 2, "app MUST have triggered only 2 idle callbacks in its lifetime");
     }
+
+#ifdef DGL_USING_X11
+    if (testX11DisplayChanges() != 0)
+        return 1;
+#endif
 
     // A UI can unregister and delete its Window while handling an idle call.
     // Exercise the public Application path, not only the registry in isolation.
@@ -305,6 +444,15 @@ int main()
         DAF_ASSERT_EQUAL(survivor.counter, 0, "destroying the Application cancels pending callbacks");
     }
 
+    {
+        std::unique_ptr<Application> app(new Application(true));
+        DGL_NAMESPACE::MutatingIdleCallback closer;
+        closer.action = [&] { app.reset(); };
+        app->addIdleCallback(&closer);
+        app->exec(0);
+        assert(!app);
+    }
+
     // standalone exec, must not block forever due to quit() called from another thread
     {
         Application app(true);
@@ -312,7 +460,8 @@ int main()
         IdleCallbackCounter idleCounter;
         app.addIdleCallback(&idleCounter);
         app.exec();
-        DAF_ASSERT_EQUAL(appQuitter.isThreadRunning(), false, "app quit triggered because we told it so");
+        DAF_ASSERT_EQUAL(app.isQuitting(), true, "the worker's quit request stopped the event loop");
+        DAF_ASSERT_EQUAL(appQuitter.stopThread(-1), true, "the quit thread can be joined");
         DAF_ASSERT_NOT_EQUAL(idleCounter.counter, 0, "app idle callbacks MUST have been triggered");
     }
 
@@ -323,7 +472,8 @@ int main()
         IdleCallbackCounter idleCounter;
         app.addIdleCallback(&idleCounter);
         app.exec(0);
-        DAF_ASSERT_EQUAL(appQuitter.isThreadRunning(), false, "app quit triggered because we told it so");
+        DAF_ASSERT_EQUAL(app.isQuitting(), true, "the worker's quit request stopped the event loop");
+        DAF_ASSERT_EQUAL(appQuitter.stopThread(-1), true, "the quit thread can be joined");
         DAF_ASSERT_NOT_EQUAL(idleCounter.counter, 0, "app idle callbacks MUST have been triggered");
     }
 

@@ -146,9 +146,10 @@ static bool conversionLingers(DGL_NAMESPACE::PuglWorld* const world)
     const DGL_NAMESPACE::PuglWorld* const x11 = world;
    #endif
     if (x11->impl->drop != nullptr)
-        for (size_t i = 0; i < x11->impl->drop->targets.size(); ++i)
-            if (x11->impl->drop->targets[i]->lingering())
-                return true;
+        for (const auto* const target : x11->impl->drop->targets)
+            for (const auto& transfer : target->transfers)
+                if (!transfer.current && (transfer.requested || transfer.incremental))
+                    return true;
     return false;
 }
 

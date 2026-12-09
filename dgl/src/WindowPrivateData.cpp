@@ -18,6 +18,7 @@
 #include "TopLevelWidgetPrivateData.hpp"
 
 #include "pugl.hpp"
+#include "../ExternalEditorWindow.hpp"
 #include <cfloat>
 #include <string>
 
@@ -106,15 +107,33 @@ static PuglView* puglNewViewWithParentWindow(PuglWorld* const world, const uintp
 
 // -----------------------------------------------------------------------
 
-Window::PrivateData::PrivateData(Application& a, Window* const s)
+static PuglView* puglNewTopLevelView(PuglWorld* const world, const bool externalContent)
+{
+    if (world == nullptr)
+        return nullptr;
+
+   #if defined(DGL_RUNTIME_BACKEND)
+    if (externalContent && !puglWorldIsX11(world))
+        return nullptr;
+   #elif !defined(DGL_USING_X11) && !defined(DAF_OS_MAC) && !defined(DAF_OS_WINDOWS)
+    if (externalContent)
+        return nullptr;
+   #else
+    (void)externalContent;
+   #endif
+    return puglNewView(world);
+}
+
+Window::PrivateData::PrivateData(Application& a, Window* const s, const bool externalContent)
     : app(a),
       appData(a.pData),
       self(s),
-      view(appData->world != nullptr ? puglNewView(appData->world) : nullptr),
+      view(puglNewTopLevelView(appData->world, externalContent)),
       topLevelWidgets(),
       isClosed(true),
       isVisible(false),
       isEmbed(false),
+      hasExternalContent(externalContent),
       followsPuglScaleFactor(true),
       usesScheduledRepaints(false),
       usesSizeRequest(false),
@@ -313,7 +332,8 @@ Window::PrivateData::~PrivateData()
     }
 
    #ifndef DAF_TEST_WINDOW_CPP
-    destroyContext();
+    if (!hasExternalContent)
+        destroyContext();
    #endif
     puglFreeView(view);
 }
@@ -328,11 +348,12 @@ void Window::PrivateData::initPre(const uint width, const uint height, const boo
 
     if (view == nullptr)
     {
-        d_stderr2("Failed to create Pugl view, everything will fail!");
+        if (!hasExternalContent)
+            d_stderr2("Failed to create Pugl view, everything will fail!");
         return;
     }
 
-    puglSetMatchingBackendForCurrentBuild(view);
+    puglSetMatchingBackendForCurrentBuild(view, hasExternalContent);
     puglSetHandle(view, this);
 
     puglSetViewHint(view, PUGL_RESIZABLE, resizable ? PUGL_TRUE : PUGL_FALSE);
@@ -387,6 +408,10 @@ void Window::PrivateData::close()
     isClosed = true;
     hide();
     appData->oneWindowClosed();
+
+    const auto ownerAlive = externalOwnerAlive.lock();
+    if (ownerAlive && *ownerAlive && externalOwner->isVisible() && !externalOwner->getApp().isQuitting())
+        externalOwner->focus();
 }
 
 // -----------------------------------------------------------------------
@@ -487,10 +512,18 @@ void Window::PrivateData::focus()
     if (view == nullptr)
         return;
 
+    const auto alive = idleAlive;
     if (! isEmbed)
         puglRaiseWindow(view);
+    if (!*alive)
+        return;
 
     puglGrabFocus(view);
+    if (*alive && hasExternalContent)
+    {
+        externalFocusPending = true;
+        puglWakeWorld(appData->world);
+    }
 }
 
 void Window::PrivateData::hostOfferedKeyUsed(const bool used)
@@ -600,19 +633,24 @@ Size<uint> Window::PrivateData::scaleGeometrySize(const uint width, const uint h
     return Size<uint>(scaleSizeLimit(width, factor), scaleSizeLimit(height, factor));
 }
 
+Size<uint> Window::PrivateData::effectiveMaximumSize(const Size<uint>& minimum) const noexcept
+{
+    const Size<uint> maximum = scaleGeometrySize(maxWidth, maxHeight);
+    return Size<uint>(maxWidth != 0 ? std::max(maximum.getWidth(), minimum.getWidth()) : 0,
+                      maxHeight != 0 ? std::max(maximum.getHeight(), minimum.getHeight()) : 0);
+}
+
 void Window::PrivateData::updateGeometryConstraints()
 {
     if (view == nullptr)
         return;
 
     const Size<uint> minimum = scaleGeometrySize(minWidth, minHeight);
-    const Size<uint> maximum = scaleGeometrySize(maxWidth, maxHeight);
+    const Size<uint> maximum = effectiveMaximumSize(minimum);
     const bool scaleWithOutput = autoScaling && maxWidth != 0 && followsPuglScaleFactor
                               && getenv("DAF_SCALE_FACTOR") == nullptr;
     puglSetGeometryConstraints(view, minimum.getWidth(), minimum.getHeight(), keepAspectRatio,
-                               maxWidth != 0 ? std::max(maximum.getWidth(), minimum.getWidth()) : 0,
-                               maxHeight != 0 ? std::max(maximum.getHeight(), minimum.getHeight()) : 0,
-                               scaleWithOutput);
+                               maximum.getWidth(), maximum.getHeight(), scaleWithOutput);
 }
 
 // -----------------------------------------------------------------------
@@ -637,6 +675,7 @@ bool Window::PrivateData::setScaleFactor(const double newScaleFactor)
 
     const double oldScaleFactor = scaleFactor;
     scaleFactor = newScaleFactor;
+    nativeScaleChangePending = false;
 
     /* An auto-scaling window is sized as its unscaled minimum times the scale factor, and pugl was
        handed that product as the minimum size. Both now carry the old factor: rescale them by the
@@ -672,6 +711,46 @@ const GraphicsContext& Window::PrivateData::getGraphicsContext() const noexcept
 void Window::PrivateData::idleCallback()
 {
     const std::shared_ptr<bool> alive(idleAlive);
+    if (hasExternalContent)
+    {
+        if (reshapePending)
+        {
+            reshapePending = false;
+            self->onReshape(reshapeWidth, reshapeHeight);
+            if (!*alive) return;
+        }
+        const bool visible = isVisible && view != nullptr && puglGetVisible(view);
+        if (reportedExternalVisibility != visible)
+        {
+            reportedExternalVisibility = visible;
+            static_cast<ExternalEditorWindow*>(self)->onContentVisibilityChanged(visible);
+            if (!*alive) return;
+        }
+        if (externalFocusPending)
+        {
+            externalFocusPending = false;
+            if (visible && puglHasFocus(view))
+                puglFocusExternalContent(view);
+            if (!*alive) return;
+        }
+    }
+    if (const auto callback = frameCallback)
+    {
+        double time = 0.0, refreshRate = 0.0;
+        if (!waitingForClipboardEvents && puglTakeFrame(view, time, refreshRate))
+        {
+            (*callback)(time, refreshRate);
+            if (!*alive) return;
+        }
+    }
+
+    if (nativeScaleChangePending)
+    {
+        nativeScaleChangePending = false;
+        self->onScaleFactorChanged(scaleFactor);
+        if (!*alive) return;
+    }
+
     if (!isEmbed && view != nullptr)
     {
         const PuglViewStyleFlags state = puglGetViewStyle(view) & kWindowStateMask;
@@ -697,6 +776,7 @@ void Window::PrivateData::idleCallback()
         const bool active = drag->idle();
         if (!*alive) return;
         if (!active) fileDrag.reset();
+        if (active) appData->needsTimedIdle = true;
     }
 
 #ifdef DGL_USE_FILE_BROWSER
@@ -704,6 +784,7 @@ void Window::PrivateData::idleCallback()
     {
         const bool ready = fileBrowserIdle(fileBrowserHandle);
         if (!*alive) return;
+        if (!ready) appData->needsTimedIdle = true;
         if (ready)
         {
             const char* const path = fileBrowserGetPath(fileBrowserHandle);
@@ -721,7 +802,15 @@ void Window::PrivateData::idleCallback()
 
 #ifdef DGL_USE_WEB_VIEW
     if (webViewHandle != nullptr)
+    {
         webViewIdle(webViewHandle);
+       #if defined(DAF_OS_LINUX) && defined(HAVE_X11)
+        // The child uses shared memory for messages and sends no native window event.
+        // A message callback can pump the application loop or destroy this window.
+        if (*alive && webViewHandle != nullptr)
+            appData->needsTimedIdle = true;
+       #endif
+    }
 #endif
 }
 
@@ -784,6 +873,9 @@ bool Window::PrivateData::openFileBrowser(const FileBrowserOptions& options)
                                          #endif
                                           );
 
+    if (fileBrowserHandle != nullptr)
+        appData->needsTimedIdle = true;
+
     return fileBrowserHandle != nullptr;
 }
 #endif // DGL_USE_FILE_BROWSER
@@ -820,6 +912,10 @@ bool Window::PrivateData::createWebView(const char* const url, const DGL_NAMESPA
                                   autoScaling ? autoScaleFactor : scaleFactor,
                                   options);
 
+   #if defined(DAF_OS_LINUX) && defined(HAVE_X11)
+    if (webViewHandle != nullptr)
+        appData->needsTimedIdle = true;
+   #endif
     return webViewHandle != nullptr;
 }
 #endif // DGL_USE_WEB_VIEW
@@ -921,19 +1017,39 @@ void Window::PrivateData::onPuglConfigure(const uint width, const uint height)
     DGL_DBGp("PUGL: onReshape : %d %d\n", width, height);
 
    #ifdef DGL_USING_WAYLAND
-    if (DGL_VIEW_IS_WAYLAND(view) && followsPuglScaleFactor)
+    const bool followsDisplayScale = DGL_VIEW_IS_WAYLAND(view);
+   #elif defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+    const bool followsDisplayScale = !isEmbed;
+   #endif
+   #if defined(DGL_USING_WAYLAND) || defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+    if (followsPuglScaleFactor && followsDisplayScale)
     {
         const double nextScaleFactor = DGL_NAMESPACE::getScaleFactor(view) * nativeScaleMultiplier;
 
         if (d_isNotEqual(scaleFactor, nextScaleFactor))
         {
             scaleFactor = nextScaleFactor;
+           #ifdef DGL_USING_WAYLAND
             if (autoScaling && maxWidth != 0)
                 updateGeometryConstraints();
             self->onScaleFactorChanged(scaleFactor);
+           #else
+            if (autoScaling)
+                updateGeometryConstraints();
+            // The callback runs after native dispatch, so it can retire the window.
+            nativeScaleChangePending = true;
+           #endif
         }
     }
    #endif
+
+    if (hasExternalContent)
+    {
+        reshapePending = true;
+        reshapeWidth = width;
+        reshapeHeight = height;
+        return;
+    }
 
     // No graphics context work here: pugl dispatches configure events without entering the view's
     // context, so the context is created from the expose handler instead (see onPuglExpose).
@@ -992,6 +1108,9 @@ void Window::PrivateData::onPuglConfigure(const uint width, const uint height)
 
 void Window::PrivateData::onPuglExpose()
 {
+    if (hasExternalContent)
+        return;
+
     // DGL_DBG("PUGL: onPuglExpose\n");
 
    #ifndef DAF_TEST_WINDOW_CPP
@@ -1040,34 +1159,41 @@ void Window::PrivateData::onPuglExpose()
 #endif
 }
 
-void Window::PrivateData::onPuglClose()
+bool Window::PrivateData::onPuglClose()
 {
     DGL_DBG("PUGL: onClose\n");
 
-#ifndef DAF_OS_MAC
+    const auto alive = idleAlive;
     // if we are running as standalone we can prevent closing in certain conditions
     if (appData->isStandalone)
     {
         // a child window is active, gives focus to it
         if (modal.child != nullptr)
-            return modal.child->focus();
+        {
+            modal.child->focus();
+            return false;
+        }
 
         // ask window if we should close
-        if (! self->onClose())
-            return;
+        if (!self->onClose() || !*alive)
+            return false;
     }
-#endif
 
     if (modal.enabled)
         stopModal();
+    if (!*alive)
+        return false;
 
     if (modal.child != nullptr)
     {
         modal.child->close();
+        if (!*alive)
+            return false;
         modal.child = nullptr;
     }
 
     close();
+    return *alive;
 }
 
 void Window::PrivateData::onPuglFocus(const bool focus, const CrossingMode mode)
@@ -1080,7 +1206,13 @@ void Window::PrivateData::onPuglFocus(const bool focus, const CrossingMode mode)
     if (modal.child != nullptr)
         return modal.child->focus();
 
+    if (hasExternalContent)
+        externalFocusPending = focus;
+
+    const auto alive = idleAlive;
     self->onFocus(focus, mode);
+    if (!*alive)
+        return;
 
 #ifndef DAF_TEST_WINDOW_CPP
     Widget::FocusEvent ev;
@@ -1490,8 +1622,12 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
 
     ///< View will be closed, a #PuglCloseEvent
     case PUGL_CLOSE:
+       #ifdef DAF_OS_MAC
+        return pData->onPuglClose() ? PUGL_SUCCESS : PUGL_FAILURE;
+       #else
         pData->onPuglClose();
         break;
+       #endif
 
     ///< Keyboard focus entered view, a #PuglFocusEvent
     case PUGL_FOCUS_IN:

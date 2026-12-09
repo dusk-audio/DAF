@@ -35,6 +35,9 @@ UNIT_TESTS   += AUMidiInputQueue AUMidiPacketList
 
 ifeq ($(MACOS),true)
 UNIT_TESTS   += CocoaRetiredView FileDragCocoa FileDropCocoa
+ifeq ($(HAVE_STUB),true)
+UNIT_TESTS   += CocoaApplication.stub
+endif
 endif
 
 ifeq ($(WINDOWS),true)
@@ -390,6 +393,10 @@ clean:
 ../build/tests/WindowState.opengl$(APP_EXT): ../build/tests/WindowState.cpp.opengl.o ../build/libdgl-opengl.a
 	@echo "Linking WindowState (OpenGL)"
 	$(SILENT)$(CXX) $^ $(LINK_FLAGS) $(DGL_SYSTEM_LIBS) $(OPENGL_LIBS) -o $@
+
+../build/tests/CocoaApplication.stub$(APP_EXT): ../build/tests/CocoaApplication.cpp.stub.o ../build/libdgl-stub.a
+	@echo "Linking CocoaApplication (Stub)"
+	$(SILENT)$(CXX) $^ $(LINK_FLAGS) $(DGL_SYSTEM_LIBS) -o $@
 
 ../build/tests/KnobEventHandler.stub$(APP_EXT): ../build/tests/KnobEventHandler.cpp.stub.o ../build/libdgl-stub.a
 	@echo "Linking KnobEventHandler (Stub)"

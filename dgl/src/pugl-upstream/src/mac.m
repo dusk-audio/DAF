@@ -29,6 +29,17 @@ typedef NSUInteger NSEventSubtype;
 typedef NSUInteger NSWindowStyleMask;
 #endif
 
+class PuglMacAutoreleaseScope {
+public:
+  PuglMacAutoreleaseScope() : pool([NSAutoreleasePool new]) {}
+  ~PuglMacAutoreleaseScope() { [pool drain]; }
+  PuglMacAutoreleaseScope(const PuglMacAutoreleaseScope&) = delete;
+  PuglMacAutoreleaseScope& operator=(const PuglMacAutoreleaseScope&) = delete;
+
+private:
+  NSAutoreleasePool* const pool;
+};
+
 typedef struct {
   const char* uti;
   const char* mimeType;
@@ -1287,12 +1298,25 @@ flagDiffers(const uint32_t lhs, const uint32_t rhs, const uint32_t mask)
   (void)sender;
 
   if (window && window->puglview) {
-    puglDispatchSimpleEvent(window->puglview, PUGL_CLOSE);
+    // The close callback can destroy the view and detach this delegate.
+    PuglWindow* const closingWindow = [window retain];
+    [self retain];
+    const PuglStatus status = puglDispatchSimpleEvent(closingWindow->puglview, PUGL_CLOSE);
+    [closingWindow release];
+    [self release];
+    return status == PUGL_SUCCESS;
   }
   return YES;
 }
 
 - (void)windowDidMove:(NSNotification*)notification
+{
+  (void)notification;
+
+  [window dispatchCurrentConfiguration];
+}
+
+- (void)windowDidChangeBackingProperties:(NSNotification*)notification
 {
   (void)notification;
 
@@ -1446,23 +1470,614 @@ puglMacDetachWindow(PuglWindow* const window)
   }
 }
 
+static PuglWorldInternals* puglMacPrograms;
+
+@interface PuglApplicationDelegate : NSObject <NSApplicationDelegate> {
+@public
+  PuglWorldInternals* pendingQuit;
+  NSMenu*             installedMenu;
+  NSMenuItem*         installedAppItem;
+  bool                createdMainMenu;
+  NSMenuItem*         aboutItem;
+  NSMenuItem*         settingsItem;
+  NSMenuItem*         actionsSeparator;
+  NSMutableArray*     pendingFiles;
+  bool                pendingReopen;
+}
+- (void)dispatchQuitIdle:(id)unused;
+- (void)installMenu:(NSApplication*)app;
+- (void)removeMenu:(NSApplication*)app;
+- (void)updateMenu;
+- (void)deliverPendingEvents;
+@end
+
+static PuglApplicationDelegate* puglMacApplicationDelegate;
+static bool puglMacFinishedLaunching;
+static thread_local bool puglMacWakeDispatched;
+
+static PuglWorldInternals*
+puglMacQueueProgramQuit(void)
+{
+  for (PuglWorldInternals* owner = puglMacPrograms; owner; owner = owner->nextProgram) {
+    if (owner->quitRequest && owner->quitRequest(owner->quitRequestData, false)) {
+      return owner;
+    }
+  }
+  return NULL;
+}
+
+@implementation PuglApplicationDelegate
+
+- (id)init
+{
+  self = [super init];
+  if (self) {
+    pendingFiles = [NSMutableArray new];
+  }
+  return self;
+}
+
+- (void)dealloc
+{
+  [pendingFiles release];
+  [installedAppItem release];
+  [installedMenu release];
+  [super dealloc];
+}
+
+static NSMenuItem*
+puglMacAddMenuItem(NSMenu* const menu, NSString* const title, id target,
+                   const SEL action, NSString* const key, const NSEventModifierFlags modifiers)
+{
+  NSMenuItem* const item = [menu addItemWithTitle:title action:action keyEquivalent:key];
+  [item setTarget:target];
+  [item setKeyEquivalentModifierMask:modifiers];
+  return item;
+}
+
+- (void)installMenu:(NSApplication*)app
+{
+  NSMenu* const existingMenu = [app mainMenu];
+  if ([existingMenu numberOfItems]) {
+    return;
+  }
+
+  NSBundle* const bundle = [NSBundle mainBundle];
+  NSString* name = [bundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
+  if (![name length]) {
+    name = [bundle objectForInfoDictionaryKey:@"CFBundleName"];
+  }
+  if (![name length]) {
+    name = [[NSProcessInfo processInfo] processName];
+  }
+
+  createdMainMenu = !existingMenu;
+  installedMenu = existingMenu ? [existingMenu retain] : [[NSMenu alloc] initWithTitle:@""];
+  installedAppItem = [[installedMenu addItemWithTitle:name action:NULL keyEquivalent:@""] retain];
+  NSMenu* const menu = [[[NSMenu alloc] initWithTitle:name] autorelease];
+  [installedAppItem setSubmenu:menu];
+
+  const NSEventModifierFlags command = NSEventModifierFlagCommand;
+  aboutItem = puglMacAddMenuItem(menu, [@"About " stringByAppendingString:name],
+                                self, @selector(showAbout:), @"", 0);
+  settingsItem = puglMacAddMenuItem(menu, @"Settings\u2026", self, @selector(showSettings:), @",", command);
+  actionsSeparator = [NSMenuItem separatorItem];
+  [menu addItem:actionsSeparator];
+  puglMacAddMenuItem(menu, [@"Hide " stringByAppendingString:name], app, @selector(hide:), @"h", command);
+  puglMacAddMenuItem(menu, @"Hide Others", app, @selector(hideOtherApplications:), @"h",
+                     command | NSEventModifierFlagOption);
+  puglMacAddMenuItem(menu, @"Show All", app, @selector(unhideAllApplications:), @"", 0);
+  [menu addItem:[NSMenuItem separatorItem]];
+  puglMacAddMenuItem(menu, [@"Quit " stringByAppendingString:name], self, @selector(quitFromMenu:), @"q", command);
+
+  [self updateMenu];
+  if (createdMainMenu) {
+    [app setMainMenu:installedMenu];
+  }
+}
+
+- (void)removeMenu:(NSApplication*)app
+{
+  // Remove only the item we installed, including when AppKit keeps an empty menu around.
+  [[installedAppItem menu] removeItem:installedAppItem];
+  if (createdMainMenu && [app mainMenu] == installedMenu && ![installedMenu numberOfItems]) {
+    [app setMainMenu:nil];
+  }
+}
+
+- (void)updateMenu
+{
+  const PuglWorldInternals* const owner = puglMacPrograms;
+  const bool about = owner && owner->actions[(unsigned)PuglMacAppAction::About].callback;
+  const bool settings = owner && owner->actions[(unsigned)PuglMacAppAction::Settings].callback;
+  [aboutItem setHidden:!about];
+  [settingsItem setHidden:!settings];
+  [actionsSeparator setHidden:!about && !settings];
+}
+
+static bool
+puglMacDispatchAppAction(PuglWorldInternals* const owner, const PuglMacAppAction action)
+{
+  if (owner) {
+    const PuglMacActionHandler handler = owner->actions[(unsigned)action];
+    if (handler.callback) {
+      handler.callback(handler.userData, action);
+      return true;
+    }
+  }
+  return false;
+}
+
+- (void)showAbout:(id)sender
+{
+  (void)sender;
+  puglMacDispatchAppAction(puglMacPrograms, PuglMacAppAction::About);
+}
+
+- (void)showSettings:(id)sender
+{
+  (void)sender;
+  puglMacDispatchAppAction(puglMacPrograms, PuglMacAppAction::Settings);
+}
+
+- (void)quitFromMenu:(id)sender
+{
+  if (!puglMacQueueProgramQuit()) {
+    [NSApp terminate:sender];
+  }
+}
+
+static void
+puglMacSendOpenFiles(PuglWorldInternals* const owner, NSArray<NSURL*>* const urls)
+{
+  std::vector<std::string> files;
+  for (NSURL* url in urls) {
+    if ([url isFileURL]) {
+      if (const char* const path = [[url path] fileSystemRepresentation]) {
+        files.emplace_back(path);
+      }
+    }
+  }
+  if (!files.empty()) {
+    owner->openFiles(owner->openFilesData, files);
+  }
+}
+
+- (void)application:(NSApplication*)app openURLs:(NSArray<NSURL*>*)urls
+{
+  (void)app;
+  PuglWorldInternals* const owner = puglMacPrograms;
+  if (owner && owner->openFiles) {
+    puglMacSendOpenFiles(owner, urls);
+  } else if ([urls count]) {
+    [pendingFiles addObject:[[urls copy] autorelease]];
+  }
+}
+
+- (void)application:(NSApplication*)app openFiles:(NSArray<NSString*>*)files
+{
+  // Older AppKit versions deliver document opens as paths instead of URLs.
+  NSMutableArray<NSURL*>* const urls = [NSMutableArray arrayWithCapacity:[files count]];
+  for (NSString* const file in files) {
+    [urls addObject:[NSURL fileURLWithPath:file]];
+  }
+  [self application:app openURLs:urls];
+  [app replyToOpenOrPrint:NSApplicationDelegateReplySuccess];
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication*)app hasVisibleWindows:(BOOL)visible
+{
+  (void)app;
+  if (visible) {
+    return YES;
+  }
+  pendingReopen = !puglMacDispatchAppAction(puglMacPrograms, PuglMacAppAction::Reopen);
+  return NO;
+}
+
+- (void)deliverPendingEvents
+{
+  PuglWorldInternals* const owner = puglMacPrograms;
+  if (owner && owner->openFiles && [pendingFiles count]) {
+    NSArray* const pending = [[pendingFiles copy] autorelease];
+    [pendingFiles removeAllObjects];
+    for (NSArray<NSURL*>* urls in pending) {
+      puglMacSendOpenFiles(owner, urls);
+    }
+  }
+  if (pendingReopen) {
+    pendingReopen = !puglMacDispatchAppAction(puglMacPrograms, PuglMacAppAction::Reopen);
+  }
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)app
+{
+  (void)app;
+
+  if (pendingQuit) {
+    return NSTerminateLater;
+  }
+
+  // The hook only queues work. The application callback runs after AppKit receives our reply.
+  pendingQuit = puglMacQueueProgramQuit();
+  if (!pendingQuit) {
+    return NSTerminateNow;
+  }
+
+  // An earlier request from the application menu might already be queued.
+  CFRunLoopSourceSignal(pendingQuit->wakeSource);
+  CFRunLoopWakeUp(pendingQuit->runLoop);
+  return NSTerminateLater;
+}
+
+- (void)dispatchQuitIdle:(id)unused
+{
+  (void)unused;
+  if (!pendingQuit || !pendingQuit->quitIdle) {
+    return;
+  }
+
+  [self retain];
+  [NSObject cancelPreviousPerformRequestsWithTarget:self selector:_cmd object:nil];
+  PuglWorldInternals* const owner = pendingQuit;
+  const double next = owner->quitIdle(owner->quitIdleData);
+  if (pendingQuit == owner && next >= 0.0) {
+    [self performSelector:_cmd withObject:nil afterDelay:next inModes:@[NSModalPanelRunLoopMode]];
+  }
+  [self release];
+}
+
+@end
+
+static void
+puglMacRegisterProgram(PuglWorldInternals* const impl)
+{
+  PuglWorldInternals** tail = &puglMacPrograms;
+  while (*tail) {
+    tail = &(*tail)->nextProgram;
+  }
+  *tail = impl;
+
+  if (!puglMacApplicationDelegate && ![impl->app delegate]) {
+    puglMacApplicationDelegate = [PuglApplicationDelegate new];
+    [impl->app setDelegate:puglMacApplicationDelegate];
+    [impl->app setActivationPolicy:NSApplicationActivationPolicyRegular];
+    [puglMacApplicationDelegate installMenu:impl->app];
+  }
+}
+
+static bool
+puglMacRespondToQuitRequest(PuglWorldInternals* const impl, const bool accept)
+{
+  PuglApplicationDelegate* const delegate = puglMacApplicationDelegate;
+  if (!delegate || delegate->pendingQuit != impl) {
+    return false;
+  }
+
+  delegate->pendingQuit = NULL;
+  [NSObject cancelPreviousPerformRequestsWithTarget:delegate
+                                           selector:@selector(dispatchQuitIdle:)
+                                             object:nil];
+  [impl->app replyToApplicationShouldTerminate:accept];
+  return accept;
+}
+
+static void
+puglMacUnregisterProgram(PuglWorldInternals* const impl)
+{
+  PuglWorldInternals** entry = &puglMacPrograms;
+  while (*entry && *entry != impl) {
+    entry = &(*entry)->nextProgram;
+  }
+  if (*entry) {
+    *entry = impl->nextProgram;
+  }
+
+  puglMacRespondToQuitRequest(impl, false);
+  if (!puglMacPrograms && puglMacApplicationDelegate) {
+    [puglMacApplicationDelegate removeMenu:impl->app];
+    if ([impl->app delegate] == puglMacApplicationDelegate) {
+      [impl->app setDelegate:nil];
+    }
+    [puglMacApplicationDelegate autorelease];
+    puglMacApplicationDelegate = nil;
+  } else {
+    [puglMacApplicationDelegate updateMenu];
+    [puglMacApplicationDelegate deliverPendingEvents];
+  }
+}
+
+static void
+puglMacPerformWake(void* const info)
+{
+  puglMacWakeDispatched = true;
+  PuglWorldInternals* const impl = (PuglWorldInternals*)info;
+  if (!puglMacApplicationDelegate || puglMacApplicationDelegate->pendingQuit != impl ||
+      !impl->quitIdle) {
+    return;
+  }
+
+  // AppKit can wait for a termination reply in a nested loop. The outer DGL loop cannot pump its
+  // queued callbacks there, so dispatch those callbacks when its wake source fires in that mode.
+  const CFStringRef mode = CFRunLoopCopyCurrentMode(impl->runLoop);
+  const bool modal = mode && CFEqual(mode, (CFStringRef)NSModalPanelRunLoopMode);
+  if (mode) {
+    CFRelease(mode);
+  }
+  if (modal) {
+    [puglMacApplicationDelegate dispatchQuitIdle:nil];
+  }
+}
+
+static void
+puglPlatformSetNativeQuitRequestHandler(PuglWorld* const world,
+                                       const PuglNativeQuitRequestFunc request,
+                                       void* const userData,
+                                       const bool PUGL_UNUSED(canDefer))
+{
+  if (world->type == PUGL_PROGRAM) {
+    world->impl->quitRequest = request;
+    world->impl->quitRequestData = userData;
+    if (!request) {
+      puglMacRespondToQuitRequest(world->impl, false);
+    }
+  }
+}
+
+static bool
+puglPlatformRespondToNativeQuitRequest(PuglWorld* const world, const bool accept)
+{
+  return puglMacRespondToQuitRequest(world->impl, accept);
+}
+
+void
+puglSetMacQuitIdleHandler(PuglWorld* const world, const PuglMacQuitIdleFunc callback, void* const userData)
+{
+  world->impl->quitIdle = callback;
+  world->impl->quitIdleData = userData;
+}
+
+void
+puglSetMacAppActionHandler(PuglWorld* const world, const PuglMacAppAction action,
+                           const PuglMacAppActionFunc callback, void* const userData)
+{
+  const PuglMacAutoreleaseScope pool;
+  world->impl->actions[(unsigned)action] = {callback, userData};
+  if (world->impl == puglMacPrograms) {
+    [puglMacApplicationDelegate updateMenu];
+    [puglMacApplicationDelegate deliverPendingEvents];
+  }
+}
+
+void
+puglSetMacOpenFilesHandler(PuglWorld* const world, const PuglMacOpenFilesFunc callback, void* const userData)
+{
+  const PuglMacAutoreleaseScope pool;
+  PuglWorldInternals* const impl = world->impl;
+  impl->openFiles = callback;
+  impl->openFilesData = userData;
+  if (callback && impl->startupFiles) {
+    NSArray<NSURL*>* const files = [impl->startupFiles autorelease];
+    impl->startupFiles = nil;
+    puglMacSendOpenFiles(impl, files);
+  }
+  if (impl == puglMacPrograms) {
+    [puglMacApplicationDelegate deliverPendingEvents];
+  }
+}
+
+void
+puglMacCollectStartupFiles(PuglWorld* const world, const int argc, char* argv[])
+{
+  if (!world || !argv || world->type != PUGL_PROGRAM) {
+    return;
+  }
+
+  @autoreleasepool {
+    NSMutableArray<NSURL*>* const urls = [NSMutableArray array];
+    NSFileManager* const manager = [NSFileManager defaultManager];
+    bool positionalOnly = false;
+    for (int i = 1; i < argc; ++i) {
+      const char* const argument = argv[i];
+      if (!argument || !argument[0]) {
+        continue;
+      }
+      if (!positionalOnly && argument[0] == '-') {
+        positionalOnly = !strcmp(argument, "--");
+        continue;
+      }
+      NSString* const path = [manager stringWithFileSystemRepresentation:argument length:strlen(argument)];
+      if (path && [manager fileExistsAtPath:path]) {
+        [urls addObject:[NSURL fileURLWithPath:path]];
+      }
+    }
+    [world->impl->startupFiles release];
+    world->impl->startupFiles = [urls count] ? [urls copy] : nil;
+  }
+}
+
+static bool
+puglPlatformWake(const PuglWorld* const world) noexcept
+{
+  if (!world->impl->wakeSource) {
+    return false;
+  }
+
+  CFRunLoopSourceSignal(world->impl->wakeSource);
+  CFRunLoopWakeUp(world->impl->runLoop);
+  return true;
+}
+
+struct PuglMacFrameClock {
+  PuglWorld* world = nullptr;
+  CVDisplayLinkRef link = nullptr;
+  CGDirectDisplayID display = 0;
+  std::atomic<uint64_t> time{0};
+};
+
+static CVReturn
+puglMacDisplayLinkFrame(CVDisplayLinkRef,
+                       const CVTimeStamp*,
+                       const CVTimeStamp* const output,
+                       CVOptionFlags,
+                       CVOptionFlags*,
+                       void* const data)
+{
+  auto* const clock = static_cast<PuglMacFrameClock*>(data);
+  if ((output->flags & kCVTimeStampHostTimeValid) && output->hostTime &&
+      !clock->time.exchange(output->hostTime)) {
+    puglPlatformWake(clock->world);
+  }
+  return kCVReturnSuccess;
+}
+
+static void
+puglMacStopFrameClock(PuglMacFrameClock* const clock)
+{
+  if (clock->link && CVDisplayLinkIsRunning(clock->link)) {
+    CVDisplayLinkStop(clock->link);
+  }
+  clock->time.store(0);
+}
+
+static bool
+puglPlatformSetFrameCallback(PuglView* const view, const bool enabled)
+{
+  PuglMacFrameClock*& clock = view->impl->frameClock;
+  if (enabled && !clock) {
+    clock = new (std::nothrow) PuglMacFrameClock;
+    if (!clock) {
+      return false;
+    }
+    clock->world = view->world;
+    if (CVDisplayLinkCreateWithActiveCGDisplays(&clock->link) != kCVReturnSuccess ||
+        CVDisplayLinkSetOutputCallback(clock->link, puglMacDisplayLinkFrame, clock) != kCVReturnSuccess) {
+      if (clock->link) {
+        CVDisplayLinkRelease(clock->link);
+      }
+      delete clock;
+      clock = nullptr;
+      return false;
+    }
+  } else if (!enabled && clock) {
+    puglMacStopFrameClock(clock);
+    CVDisplayLinkRelease(clock->link);
+    delete clock;
+    clock = nullptr;
+  }
+  return true;
+}
+
+static bool
+puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
+{
+  const PuglMacAutoreleaseScope pool;
+  PuglMacFrameClock* const clock = view->impl->frameClock;
+  NSView* const wrapper = view->impl->wrapperView;
+  NSWindow* const window = [wrapper window];
+  NSScreen* const screen = [window screen];
+  if (!clock) {
+    return false;
+  }
+  if (!screen || ![window isVisible] || [window isMiniaturized] ||
+      [wrapper isHiddenOrHasHiddenAncestor] ||
+      !([window occlusionState] & NSWindowOcclusionStateVisible)) {
+    puglMacStopFrameClock(clock);
+    return false;
+  }
+
+  const auto display = [[[screen deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue];
+  if (clock->display != display) {
+    puglMacStopFrameClock(clock);
+    if (CVDisplayLinkSetCurrentCGDisplay(clock->link, display) != kCVReturnSuccess) {
+      return false;
+    }
+    clock->display = display;
+  }
+  if (!CVDisplayLinkIsRunning(clock->link) && CVDisplayLinkStart(clock->link) != kCVReturnSuccess) {
+    return false;
+  }
+
+  const uint64_t tick = clock->time.exchange(0);
+  if (!tick) {
+    return false;
+  }
+  const auto& base = view->world->impl->timebaseInfo;
+  time = (double)tick * base.numer / base.denom / 1.0e9;
+  const CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(clock->link);
+  refreshRate = period.timeValue > 0 && !(period.flags & kCVTimeIsIndefinite)
+                  ? (double)period.timeScale / period.timeValue : 0.0;
+  return true;
+}
+
+static void
+puglPlatformWait(PuglWorld* const* const worlds, const size_t count, const double timeout)
+{
+  @autoreleasepool {
+    NSApplication* const app = worlds[0]->impl->app;
+    // A peer's update or the AppKit event peek can dispatch our wake source. Give all worlds
+    // another pass before blocking, even if the source did not put an event in AppKit's queue.
+    if (!puglMacWakeDispatched &&
+        ![app nextEventMatchingMask:NSAnyEventMask
+                          untilDate:[NSDate distantPast]
+                             inMode:NSDefaultRunLoopMode
+                            dequeue:NO] &&
+        !puglMacWakeDispatched) {
+      CFRunLoopRunInMode(kCFRunLoopDefaultMode, timeout < 0.0 ? DBL_MAX : timeout, true);
+    }
+    puglMacWakeDispatched = false;
+  }
+  (void)count;
+}
+
 PuglWorldInternals*
 puglInitWorldInternals(PuglWorldType type, PuglWorldFlags PUGL_UNUSED(flags))
 {
+  const PuglMacAutoreleaseScope pool;
   PuglWorldInternals* impl =
     (PuglWorldInternals*)calloc(1, sizeof(PuglWorldInternals));
+  if (!impl) {
+    return NULL;
+  }
 
   impl->app = [NSApplication sharedApplication];
 
   if (mach_timebase_info(&impl->timebaseInfo)) {
+    free(impl);
     return NULL;
   }
 
   if (type == PUGL_PROGRAM) {
-    impl->autoreleasePool = [NSAutoreleasePool new];
+    impl->runLoop = CFRunLoopGetCurrent();
+    CFRetain(impl->runLoop);
+    CFRunLoopSourceContext context = {};
+    context.info = impl;
+    context.perform = puglMacPerformWake;
+    impl->wakeSource = CFRunLoopSourceCreate(NULL, 0, &context);
+    if (!impl->wakeSource) {
+      CFRelease(impl->runLoop);
+      free(impl);
+      return NULL;
+    }
+    CFRunLoopAddSource(impl->runLoop, impl->wakeSource, kCFRunLoopCommonModes);
+    CFRunLoopAddSource(impl->runLoop, impl->wakeSource, (CFStringRef)NSModalPanelRunLoopMode);
 
-    [impl->app setActivationPolicy:NSApplicationActivationPolicyRegular];
+    puglMacRegisterProgram(impl);
   }
+
+  impl->screenParametersObserver = [[[NSNotificationCenter defaultCenter]
+    addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                object:impl->app
+                 queue:nil
+            usingBlock:^(NSNotification* notification) {
+              (void)notification;
+              ++impl->displayRevision;
+              if (impl->wakeSource) {
+                puglMacWakeDispatched = true;
+                CFRunLoopSourceSignal(impl->wakeSource);
+                CFRunLoopWakeUp(impl->runLoop);
+              }
+            }] retain];
 
   return impl;
 }
@@ -1470,10 +2085,21 @@ puglInitWorldInternals(PuglWorldType type, PuglWorldFlags PUGL_UNUSED(flags))
 void
 puglFreeWorldInternals(PuglWorld* world)
 {
-  if (world->impl->autoreleasePool) {
-    [world->impl->autoreleasePool drain];
+  const PuglMacAutoreleaseScope pool;
+  if (world->impl->wakeSource) {
+    if (world->impl->eventPumpAlive) {
+      *world->impl->eventPumpAlive = false;
+    }
+    puglMacUnregisterProgram(world->impl);
+    CFRunLoopSourceInvalidate(world->impl->wakeSource);
+    CFRelease(world->impl->wakeSource);
+    CFRelease(world->impl->runLoop);
   }
 
+  [[NSNotificationCenter defaultCenter] removeObserver:world->impl->screenParametersObserver];
+  [world->impl->screenParametersObserver release];
+
+  [world->impl->startupFiles release];
   free(world->impl);
 }
 
@@ -1486,9 +2112,12 @@ puglGetNativeWorld(PuglWorld* world)
 PuglInternals*
 puglInitViewInternals(PuglWorld* PUGL_UNUSED(world))
 {
+  const PuglMacAutoreleaseScope pool;
   PuglInternals* impl = (PuglInternals*)calloc(1, sizeof(PuglInternals));
 
-  impl->cursor = [NSCursor arrowCursor];
+  if (impl) {
+    impl->cursor = [[NSCursor arrowCursor] retain];
+  }
 
   return impl;
 }
@@ -1575,6 +2204,7 @@ puglGetAncestorCenter(const PuglView* const view)
 PuglStatus
 puglRealize(PuglView* view)
 {
+  const PuglMacAutoreleaseScope pool;
   PuglInternals* impl = view->impl;
   PuglStatus     st   = PUGL_SUCCESS;
 
@@ -1798,6 +2428,7 @@ puglUnrealize(PuglView* const view)
 PuglStatus
 puglShow(PuglView* view, const PuglShowCommand command)
 {
+  const PuglMacAutoreleaseScope pool;
   PuglInternals* impl = view->impl;
   PuglStatus     st   = impl->wrapperView ? PUGL_SUCCESS : puglRealize(view);
   if (st || !impl->wrapperView) {
@@ -1833,6 +2464,7 @@ puglShow(PuglView* view, const PuglShowCommand command)
 PuglStatus
 puglHide(PuglView* view)
 {
+  const PuglMacAutoreleaseScope pool;
   NSView* const wrapper = view->impl->wrapperView;
   if (view->parent && wrapper) {
     NSWindow* const window = [wrapper window];
@@ -1857,6 +2489,7 @@ puglFreeViewInternals(PuglView* view)
 {
   if (view) {
     if (view->impl) {
+      puglPlatformSetFrameCallback(view, false);
       puglMacDetachWindow(view->impl->window);
       [view->impl->wrapperView detachPuglView];
     }
@@ -1885,6 +2518,7 @@ puglFreeViewInternals(PuglView* view)
 
       [view->impl->fileDragEvent release];
       view->impl->fileDragEvent = nil;
+      [view->impl->cursor release];
       free(view->impl);
     }
   }
@@ -2026,6 +2660,7 @@ puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
 PuglStatus
 puglStartTimer(PuglView* view, uintptr_t id, double timeout)
 {
+  const PuglMacAutoreleaseScope pool;
   puglStopTimer(view, id);
 
   NSNumber* idNumber = [NSNumber numberWithUnsignedLong:id];
@@ -2046,6 +2681,7 @@ puglStartTimer(PuglView* view, uintptr_t id, double timeout)
 PuglStatus
 puglStopTimer(PuglView* view, uintptr_t id)
 {
+  const PuglMacAutoreleaseScope pool;
   NSNumber* idNumber = [NSNumber numberWithUnsignedLong:id];
   NSTimer*  timer    = view->impl->wrapperView->userTimers[idNumber];
 
@@ -2104,22 +2740,38 @@ puglUpdate(PuglWorld* world, const double timeout)
     }
 
     if (world->type == PUGL_PROGRAM) {
+      bool alive = true;
+      world->impl->eventPumpAlive = &alive;
+      NSApplication* const app = world->impl->app;
+      if (!puglMacFinishedLaunching && puglMacApplicationDelegate &&
+          [app delegate] == puglMacApplicationDelegate) {
+        puglMacFinishedLaunching = true;
+        [app finishLaunching];
+      }
+
       NSDate* date =
         ((timeout < 0) ? [NSDate distantFuture]
                        : [NSDate dateWithTimeIntervalSinceNow:timeout]);
 
-      for (NSEvent* ev = NULL;
-           (ev = [world->impl->app nextEventMatchingMask:NSAnyEventMask
-                                               untilDate:date
-                                                  inMode:NSDefaultRunLoopMode
-                                                 dequeue:YES]);) {
-        [world->impl->app sendEvent:ev];
+      while (alive) {
+        NSEvent* const ev = [app nextEventMatchingMask:NSAnyEventMask
+                                             untilDate:date
+                                                inMode:NSDefaultRunLoopMode
+                                               dequeue:YES];
+        if (!ev || !alive) {
+          break;
+        }
+        [app sendEvent:ev];
 
         if (timeout < 0) {
           // Now that we've got an event, mark the date to avoid looping forever
           date = [NSDate date];
         }
       }
+      if (!alive) {
+        return PUGL_SUCCESS;
+      }
+      world->impl->eventPumpAlive = NULL;
     }
 
     for (size_t i = 0; i < world->numViews; ++i) {
@@ -2496,6 +3148,10 @@ puglGetNsCursor(const PuglCursor cursor)
     return [NSCursor closedHandCursor];
   case PUGL_CURSOR_NONE:
     return emptyCursor();
+  case PUGL_CURSOR_GRAB:
+    return [NSCursor openHandCursor];
+  case PUGL_CURSOR_GRABBING:
+    return [NSCursor closedHandCursor];
   }
 
   return NULL;
@@ -2504,12 +3160,15 @@ puglGetNsCursor(const PuglCursor cursor)
 PuglStatus
 puglSetCursor(PuglView* view, PuglCursor cursor)
 {
+  const PuglMacAutoreleaseScope pool;
   PuglInternals* const impl = view->impl;
   NSCursor* const      cur  = puglGetNsCursor(cursor);
   if (!cur) {
     return PUGL_FAILURE;
   }
 
+  [cur retain];
+  [impl->cursor release];
   impl->cursor = cur;
 
   if (impl->mouseTracked) {

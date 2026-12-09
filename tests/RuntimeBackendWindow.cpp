@@ -20,8 +20,11 @@
 // each of them took that backend's branch. Last, it checks that an Application asking for a backend gets
 // that one or none.
 
+#undef NDEBUG
+
 #include "tests.hpp"
 #include "runtime-backend.hpp"
+#include "ApplicationLoopChecks.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -92,6 +95,7 @@ END_NAMESPACE_DGL
 #undef puglPaste
 #undef puglX11UpdateWithoutExposures
 #undef puglWaylandUpdateWithoutExposures
+#include "FrameClockChecks.hpp"
 
 #ifdef HAVE_DBUS
 # include <dbus/dbus.h>
@@ -687,6 +691,10 @@ int main()
     }
 
     DGL_NAMESPACE::Application app(true);
+    // Measure cadence on the default output. The scale-2 Weston run below exercises
+    // geometry and uses a larger software-rendered framebuffer that can miss refreshes.
+    if (std::getenv("DAF_TEST_WAYLAND_SCALE") == nullptr)
+        checkFrameCallbacks(app, expected == kWayland);
     DAF_NAMESPACE::PluginWindow win(app);
     const auto initialSize = win.getSize();
     if (expected == kWayland && std::getenv("DAF_TEST_WAYLAND_SCALE") != nullptr)
@@ -924,6 +932,10 @@ int main()
     }
 
     win.close();
+
+    if (expected == kWayland && isSet("DISPLAY"))
+        checkApplicationEventLoop(DGL_NAMESPACE::Application::kWindowSystemWayland,
+                                  DGL_NAMESPACE::Application::kWindowSystemX11);
 
     d_stdout("RuntimeBackendWindow: window on %s took that backend's portal handle, file browser, web view, "
              "clipboard and scale", backendName(expected));

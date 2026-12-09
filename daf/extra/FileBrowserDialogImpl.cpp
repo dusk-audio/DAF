@@ -67,6 +67,8 @@
 # undef HAVE_MNTENT
 # undef MAX
 # undef MIN
+// X11/Xos.h's compatibility macro collides with C++20 calendar member names.
+# undef index
 #endif
 
 #ifdef FILE_BROWSER_DIALOG_DGL_NAMESPACE

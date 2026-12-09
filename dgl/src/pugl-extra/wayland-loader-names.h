@@ -27,6 +27,7 @@
 #define wl_display_dispatch_pending        (*dgl_wl_display_dispatch_pending())
 #define wl_display_dispatch_queue_pending  (*dgl_wl_display_dispatch_queue_pending())
 #define wl_display_flush                   (*dgl_wl_display_flush())
+#define wl_display_get_error               (*dgl_wl_display_get_error())
 #define wl_display_get_fd                  (*dgl_wl_display_get_fd())
 #define wl_display_prepare_read            (*dgl_wl_display_prepare_read())
 #define wl_display_prepare_read_queue      (*dgl_wl_display_prepare_read_queue())

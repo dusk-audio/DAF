@@ -28,7 +28,9 @@ typedef struct {
   Atom PUGL_CLIENT_MSG;
   Atom NET_ACTIVE_WINDOW;
   Atom NET_CLOSE_WINDOW;
+  Atom NET_CURRENT_DESKTOP;
   Atom NET_FRAME_EXTENTS;
+  Atom NET_WORKAREA;
   Atom NET_WM_NAME;
   Atom NET_WM_PID;
   Atom NET_WM_PING;
@@ -73,9 +75,16 @@ typedef struct {
 
 struct PuglWorldInternalsImpl {
   Display*     display;
+  int          wakeFds[2];
   PuglX11Atoms atoms;
   XIM          xim;
   double       scaleFactor;
+  uint64_t     displayRevision;
+#ifdef HAVE_XRANDR
+  int          randrEventBase;
+  int          randrMajor;
+  int          randrMinor;
+#endif
   PuglTimer*   timers;
   size_t       numTimers;
   XID          serverTimeCounter;
@@ -94,9 +103,16 @@ struct PuglInternalsImpl {
   long             frameExtentLeft;
   long             frameExtentTop;
   int              screen;
-  const char*      cursorName;
+  PuglCursor       cursor;
   bool             mapped;
   bool             iconified;
+  bool             frameRequested;
+  bool             frameObscured;
+  bool             frameSequenceKnown;
+  int64_t          frameSequence;
+  double           frameRate;
+  double           frameProbeTime;
+  double           frameRateProbeTime;
   unsigned long    iconifySerial;
   unsigned long    restoreSerial;
   struct PuglX11DropTarget* drop;
@@ -108,6 +124,7 @@ puglX11Configure(PuglView* view);
 // Receiving file drops, see FileDropX11.hpp
 static bool puglX11DropFilter(PuglWorld* world, const XEvent* event);
 static void puglX11DropTick(PuglWorld* world);
+static double puglX11DropDeadline(const PuglWorld* world);
 static void puglX11DropDetach(PuglView* view);
 static void puglX11DropFreeWorld(PuglWorld* world);
 

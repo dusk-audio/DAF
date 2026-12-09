@@ -220,7 +220,7 @@ int main()
     Application app(true);
     NanoImageExample win(app);
     win.show();
-    app.exec();
+    app.exec(30);
 
     return 0;
 }

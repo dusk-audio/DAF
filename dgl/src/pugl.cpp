@@ -14,7 +14,7 @@
  * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
-// pugl-extra/wayland_cairo.c, included at the end of this unity build, calls memfd_create() and
+// pugl-extra/wayland.c, included by this unity build, calls memfd_create() and
 // mkostemp(), which glibc only declares under _GNU_SOURCE. g++ and clang++ pass -D_GNU_SOURCE for
 // C++ on Linux themselves, but that is a driver default rather than a guarantee, and the define has
 // to be in place before the first system header of the translation unit, hence here.
@@ -23,6 +23,10 @@
 #endif
 
 #include "pugl.hpp"
+
+#if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND) || defined(DAF_OS_WINDOWS)
+# include "pugl-extra/HandCursors.h"
+#endif
 
 // --------------------------------------------------------------------------------------------------------------------
 // include base headers
@@ -55,6 +59,15 @@
 #include <vector>
 #include <ctime>
 
+#if defined(DAF_OS_LINUX) || defined(DAF_OS_MAC)
+# include <csignal>
+#endif
+
+#if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
+# include <climits>
+# include <poll.h>
+#endif
+
 #if defined(DAF_OS_HAIKU)
 # include <Application.h>
 # include <Window.h>
@@ -80,10 +93,15 @@
 #  include <EGL/egl.h>
 # endif
 #elif defined(DAF_OS_WINDOWS)
+# include <condition_variable>
+# include <mutex>
+# include <system_error>
+# include <thread>
 # include <wctype.h>
 # include <winsock2.h>
 # include <windows.h>
 # include <windowsx.h>
+# include <dxgi.h>
 # include <ole2.h>
 # include <shellapi.h>
 # include <shlobj.h>
@@ -103,6 +121,8 @@
 // build and both for a runtime-backend one. Each block below holds the system headers of one backend.
 #if defined(DGL_USING_X11)
 # include <dlfcn.h>
+# include <errno.h>
+# include <fcntl.h>
 # include <limits.h>
 # include <unistd.h>
 # include <sys/select.h>
@@ -313,6 +333,136 @@ START_NAMESPACE_DGL
 # endif
 # include "pugl-platform.hpp"
 #endif
+
+// --------------------------------------------------------------------------------------------------------------------
+// DGL specific, display configuration
+
+std::vector<DGL_NAMESPACE::PuglDisplayInfo> puglGetDisplays(const PuglWorld* const world)
+{
+    if (world == nullptr)
+        return {};
+
+   #ifdef DGL_RUNTIME_BACKEND
+    return puglIsWayland(world) ? pugl_wl::puglPlatformDisplays(asWayland(world))
+                               : pugl_x11::puglPlatformDisplays(asX11(world));
+   #else
+    return puglPlatformDisplays(world);
+   #endif
+}
+
+uint64_t puglGetDisplayRevision(const PuglWorld* const world) noexcept
+{
+    if (world == nullptr)
+        return 0;
+
+   #ifdef DGL_RUNTIME_BACKEND
+    return puglIsWayland(world) ? pugl_wl::puglPlatformDisplayRevision(asWayland(world))
+                               : pugl_x11::puglPlatformDisplayRevision(asX11(world));
+   #else
+    return puglPlatformDisplayRevision(world);
+   #endif
+}
+
+bool puglSetFrameCallbackEnabled(PuglView* const view, const bool enabled)
+{
+   #if defined(DGL_RUNTIME_BACKEND)
+    return puglIsWayland(view) ? pugl_wl::puglPlatformSetFrameCallback(asWayland(view), enabled)
+                               : pugl_x11::puglPlatformSetFrameCallback(asX11(view), enabled);
+   #elif defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND) || defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+    return puglPlatformSetFrameCallback(view, enabled);
+   #else
+    (void)view;
+    return !enabled;
+   #endif
+}
+
+bool puglTakeFrame(PuglView* const view, double& time, double& refreshRate)
+{
+   #if defined(DGL_RUNTIME_BACKEND)
+    return puglIsWayland(view) ? pugl_wl::puglPlatformTakeFrame(asWayland(view), time, refreshRate)
+                               : pugl_x11::puglPlatformTakeFrame(asX11(view), time, refreshRate);
+   #elif defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND) || defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+    return puglPlatformTakeFrame(view, time, refreshRate);
+   #else
+    (void)view;
+    (void)time;
+    (void)refreshRate;
+    return false;
+   #endif
+}
+
+bool puglWakeWorld(const PuglWorld* const world) noexcept
+{
+    if (world == nullptr)
+        return false;
+
+   #if defined(DGL_RUNTIME_BACKEND)
+    return puglIsWayland(world) ? pugl_wl::puglPlatformWake(asWayland(world))
+                               : pugl_x11::puglPlatformWake(asX11(world));
+   #elif defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND) || defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+    return puglPlatformWake(world);
+   #else
+    return true;
+   #endif
+}
+
+void puglWaitForWorlds(PuglWorld* const* const worlds, const size_t count, double timeout)
+{
+    if (count == 0 || timeout == 0.0)
+        return;
+
+   #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
+    std::vector<pollfd> fds;
+    for (size_t i = 0; i < count; ++i)
+    {
+       #ifdef DGL_RUNTIME_BACKEND
+        const double backendTimeout = puglIsWayland(worlds[i])
+            ? pugl_wl::puglPlatformCollectWaitFds(asWayland(worlds[i]), fds)
+            : pugl_x11::puglPlatformCollectWaitFds(asX11(worlds[i]), fds);
+       #else
+        const double backendTimeout = puglPlatformCollectWaitFds(worlds[i], fds);
+       #endif
+        if (backendTimeout >= 0.0 && (timeout < 0.0 || backendTimeout < timeout))
+            timeout = backendTimeout;
+    }
+    if (timeout != 0.0)
+    {
+        const int milliseconds = timeout < 0.0 ? -1
+            : static_cast<int>(std::min<double>(INT_MAX, std::ceil(timeout * 1000.0)));
+        poll(fds.data(), static_cast<nfds_t>(fds.size()), milliseconds);
+    }
+   #elif defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+    puglPlatformWait(worlds, count, timeout);
+   #else
+    // These backends do not expose a shared native wait.
+    puglUpdate(worlds[0], timeout < 0.0 ? 0.03 : timeout);
+   #endif
+}
+
+void puglSetNativeQuitRequestHandler(PuglWorld* const world, const PuglNativeQuitRequestFunc request,
+                                     void* const userData, const bool canDefer)
+{
+   #if defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+    if (world != nullptr)
+        puglPlatformSetNativeQuitRequestHandler(world, request, userData, canDefer);
+   #else
+    (void)world;
+    (void)request;
+    (void)userData;
+    (void)canDefer;
+   #endif
+}
+
+bool puglRespondToNativeQuitRequest(PuglWorld* const world, const bool accept)
+{
+   #ifdef DAF_OS_MAC
+    return world != nullptr && puglPlatformRespondToNativeQuitRequest(world, accept);
+   #else
+    (void)world;
+    (void)accept;
+    return false;
+   #endif
+}
 
 // --------------------------------------------------------------------------------------------------------------------
 // DGL specific, borrowed Wayland connection

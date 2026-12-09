@@ -47,6 +47,9 @@ END_NAMESPACE_DGL
 START_NAMESPACE_DGL
 static std::function<void(PuglView*)> configureOnHide;
 static WebViewHandle destroyedWebView = nullptr;
+static WebViewHandle timedWebView = nullptr;
+static Application* timedWebViewApp = nullptr;
+static unsigned webViewIdleCount = 0;
 static bool resizedAfterDestroy = false;
 static PuglStatus testHide(PuglView* const view)
 {
@@ -58,6 +61,16 @@ static void testWebViewDestroy(const WebViewHandle handle)
 {
     destroyedWebView = handle;
 }
+static void testWebViewIdle(const WebViewHandle handle)
+{
+    if (handle == timedWebView)
+    {
+        if (++webViewIdleCount == 1)
+            timedWebViewApp->idle();
+    }
+    else
+        webViewIdle(handle);
+}
 static void testWebViewResize(const WebViewHandle handle, uint, uint, double)
 {
     if (handle != nullptr && handle == destroyedWebView)
@@ -66,6 +79,7 @@ static void testWebViewResize(const WebViewHandle handle, uint, uint, double)
 END_NAMESPACE_DGL
 # define puglHide testHide
 # define webViewDestroy testWebViewDestroy
+# define webViewIdle testWebViewIdle
 # define webViewResize testWebViewResize
 #endif
 
@@ -74,6 +88,7 @@ END_NAMESPACE_DGL
 #undef puglRealize
 #undef puglHide
 #undef webViewDestroy
+#undef webViewIdle
 #undef webViewResize
 
 #ifdef DGL_OPENGL
@@ -235,6 +250,36 @@ public:
         return pData->followsPuglScaleFactor;
     }
 
+   #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
+    unsigned closeRequests = 0;
+    bool acceptClose = true;
+
+    bool sendCloseRequest()
+    {
+        USE_NAMESPACE_DGL;
+       #ifdef DGL_USING_X11
+        if (DGL_VIEW_IS_X11(pData->view))
+        {
+            Display* const display = static_cast<Display*>(puglGetNativeWorld(puglGetWorld(pData->view)));
+            XEvent event = {};
+            event.xclient.type = ClientMessage;
+            event.xclient.display = display;
+            event.xclient.window = getNativeWindowHandle();
+            event.xclient.message_type = XInternAtom(display, "WM_PROTOCOLS", False);
+            event.xclient.format = 32;
+            event.xclient.data.l[0] = static_cast<long>(XInternAtom(display, "WM_DELETE_WINDOW", False));
+            event.xclient.data.l[1] = CurrentTime;
+            const bool sent = XSendEvent(display, event.xclient.window, False, NoEventMask, &event) != 0;
+            XFlush(display);
+            return sent;
+        }
+       #endif
+        // Wayland has no client request to synthesize xdg_toplevel.close on the wire.
+        const PuglEvent event = {{PUGL_CLOSE, 0}};
+        return puglSendEvent(pData->view, &event) == PUGL_SUCCESS;
+    }
+   #endif
+
    #ifdef DGL_USING_X11
     bool runsWithoutX11WindowManager() const
     {
@@ -258,6 +303,14 @@ public:
    #endif
 
 protected:
+   #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
+    bool onClose() override
+    {
+        ++closeRequests;
+        return acceptClose;
+    }
+   #endif
+
     void onScaleFactorChanged(const double scaleFactor) override
     {
         ++scaleFactorChanges;
@@ -299,6 +352,38 @@ int main()
     using DGL_NAMESPACE::Application;
     using DGL_NAMESPACE::ApplicationQuitter;
     using DGL_NAMESPACE::Window;
+
+   #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
+    {
+        Application app(true);
+        DAF_NAMESPACE::PluginWindow win(app, 300, 200, 1.0);
+        DAF_ASSERT_NOT_EQUAL(win.getNativeWindowHandle(), 0u, "close test opens a native window");
+        win.show();
+        app.idle();
+
+        const auto requestClose = [&](const unsigned expected) {
+            if (!win.sendCloseRequest())
+                return false;
+            for (unsigned attempt = 0; win.closeRequests < expected && attempt < 200; ++attempt)
+            {
+                app.idle();
+                if (win.closeRequests < expected)
+                    d_msleep(5);
+            }
+            return win.closeRequests == expected;
+        };
+
+        win.acceptClose = false;
+        DAF_ASSERT_EQUAL(requestClose(1), true, "native close reaches the window exactly once");
+        DAF_ASSERT_EQUAL(win.isVisible(), true, "refusing native close keeps the window open");
+        DAF_ASSERT_EQUAL(app.isQuitting(), false, "refusing native close keeps the application running");
+
+        win.acceptClose = true;
+        DAF_ASSERT_EQUAL(requestClose(2), true, "the next native close reaches the window");
+        DAF_ASSERT_EQUAL(win.isVisible(), false, "accepting native close hides the window");
+        DAF_ASSERT_EQUAL(app.isQuitting(), true, "accepting close of the last window quits the application");
+    }
+   #endif
 
     {
         Application app(true);
@@ -497,6 +582,36 @@ int main()
     }
 
    #ifdef DGL_USE_WEB_VIEW
+   # if defined(DAF_OS_LINUX) && defined(DGL_USING_X11)
+    {
+        Application app(true);
+        if (app.getWindowSystem() == Application::kWindowSystemX11)
+        {
+            DAF_NAMESPACE::PluginWindow window(app, 200, 200, 1.0);
+            app.idle();
+            char webView;
+            DGL_NAMESPACE::timedWebView = reinterpret_cast<DGL_NAMESPACE::WebViewHandle>(&webView);
+            DGL_NAMESPACE::timedWebViewApp = &app;
+            window.installWebView(DGL_NAMESPACE::timedWebView);
+            DGL_NAMESPACE::configureOnHide = nullptr;
+
+            ClosingIdle check;
+            check.step = [&] {
+                if (DGL_NAMESPACE::webViewIdleCount >= 3)
+                    app.quit();
+            };
+            app.addIdleCallback(&check);
+            bool timedOut = false;
+            const auto watchdog = app.addTimer(500, [&] { timedOut = true; app.quit(); });
+            app.exec();
+            app.removeTimer(watchdog);
+            app.removeIdleCallback(&check);
+            DGL_NAMESPACE::timedWebView = nullptr;
+            DGL_NAMESPACE::timedWebViewApp = nullptr;
+            DAF_ASSERT_EQUAL(timedOut, false, "the standalone event loop services a web view between native events");
+        }
+    }
+   # endif
     // An embedded window destroys its web view before it hides, and nothing the hide sets off reaches it. A
     // Wayland host embeds through an Application of its own on the shared display (see RuntimeBackendWindow),
     // so the destructor is covered where a child can share its parent's Application.

@@ -3,6 +3,7 @@
 #include "Application.hpp"
 #include "Window.hpp"
 #include "DearImGui.hpp"
+#include "ImGuiNativeCursor.hpp"
 
 #include <cstdio>
 
@@ -12,6 +13,7 @@ struct State
 {
     bool ctrl = false, shift = false, alt = false, super = false;
     bool up = false, a = false, mouse = false;
+    bool enter = false, keypadEnter = false;
     int characters = 0;
 };
 
@@ -57,6 +59,13 @@ public:
         onMouse(event);
     }
 
+    void move(double x)
+    {
+        MotionEvent event;
+        event.absolutePos = event.pos = {x, 20};
+        onMotion(event);
+    }
+
     State frame()
     {
         onDisplay();
@@ -74,6 +83,8 @@ private:
         state.super = io.KeySuper;
         state.up = ImGui::IsKeyPressed(ImGuiKey_UpArrow, false);
         state.a = ImGui::IsKeyDown(ImGuiKey_A);
+        state.enter = ImGui::IsKeyDown(ImGuiKey_Enter);
+        state.keypadEnter = ImGui::IsKeyDown(ImGuiKey_KeypadEnter);
         state.mouse = io.MouseDown[0];
         state.characters = io.InputQueueCharacters.Size;
     }
@@ -159,6 +170,134 @@ int main()
         check(view.frame().mouse, "keyboard focus loss cancelled a mouse drag");
         view.mouse(false);
         check(!view.frame().mouse, "mouse release did not finish the drag");
+    }
+    {
+        Harness view(window);
+        view.frame();
+        view.key(DGL::kKeyPadEnter, 0, true);
+        const auto keypad = view.frame();
+        check(keypad.keypadEnter && !keypad.enter, "keypad Enter press reached the wrong ImGui key");
+        view.key(DGL::kKeyPadEnter, 0, false);
+        check(!view.frame().keypadEnter, "keypad Enter release was discarded");
+        view.key(DGL::kKeyEnter, 0, true);
+        const auto enter = view.frame();
+        check(enter.enter && !enter.keypadEnter, "main Enter press reached the wrong ImGui key");
+    }
+    {
+        Harness view(window);
+        view.frame();
+        view.mouse(true);
+        view.frame();
+        view.move(-20);
+        check(view.frame().mouse, "drag motion outside the window released an ImGui button");
+        view.move(-1e31);
+        check(!view.frame().mouse, "native pointer leave left an ImGui button stuck");
+    }
+    {
+        constexpr DGL::MouseCursor expected[] = {
+            DGL::kMouseCursorArrow,
+            DGL::kMouseCursorCaret,
+            DGL::kMouseCursorAllScroll,
+            DGL::kMouseCursorUpDown,
+            DGL::kMouseCursorLeftRight,
+            DGL::kMouseCursorUpRightDownLeft,
+            DGL::kMouseCursorUpLeftDownRight,
+            DGL::kMouseCursorHand,
+            DGL::kMouseCursorArrow, // Wait
+            DGL::kMouseCursorArrow, // Progress
+            DGL::kMouseCursorNotAllowed,
+            DGL::kMouseCursorGrab,
+            DGL::kMouseCursorGrabbing,
+        };
+        static_assert(sizeof(expected) / sizeof(expected[0]) == ImGuiMouseCursor_COUNT,
+                      "check every ImGui cursor");
+        for (int cursor = ImGuiMouseCursor_Arrow; cursor < ImGuiMouseCursor_COUNT; ++cursor)
+        {
+            ++checks;
+            if (DGL::mapImGuiMouseCursor(cursor) != expected[cursor])
+            {
+                ++failures;
+                std::fprintf(stderr, "FAIL: incorrect DGL mapping for ImGui cursor %d\n", cursor);
+            }
+        }
+        check(DGL::mapImGuiMouseCursor(ImGuiMouseCursor_None) == DGL::kMouseCursorNone,
+              "ImGui cursor None did not map to a hidden pointer");
+
+        DGL::ImGuiNativeCursor native;
+        ImGuiIO io;
+        DGL::MouseCursor applied = DGL::kMouseCursorNone;
+        int calls = 0;
+        const auto apply = [&](DGL::MouseCursor cursor) { applied = cursor; ++calls; };
+        native.update(ImGuiMouseCursor_Arrow, io, apply);
+        native.update(ImGuiMouseCursor_Arrow, io, apply);
+        native.update(ImGuiMouseCursor_Wait, io, apply);
+        check(calls == 1 && applied == DGL::kMouseCursorArrow, "native cursor received redundant updates");
+        native.update(ImGuiMouseCursor_Grab, io, apply);
+        check(calls == 2 && applied == DGL::kMouseCursorGrab, "native cursor missed a changed shape");
+        io.MouseDrawCursor = true;
+        native.update(ImGuiMouseCursor_Grab, io, apply);
+        check(calls == 3 && applied == DGL::kMouseCursorNone, "software cursor did not hide the pointer");
+        io.MouseDrawCursor = false;
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+        native.update(ImGuiMouseCursor_Grabbing, io, apply);
+        check(calls == 3, "native cursor changed despite the ImGui opt-out");
+        io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+        native.update(ImGuiMouseCursor_Grabbing, io, apply);
+        check(calls == 4 && applied == DGL::kMouseCursorGrabbing, "native cursor did not resume after opt-out");
+    }
+    {
+        DGL::TopLevelWidget parent(window);
+        DGL::SubWidget left(&parent), right(&parent);
+        DGL::ImGuiWindowCursor cursor;
+        cursor.addWidget();
+        cursor.addWidget();
+
+        ImGuiIO io;
+        int calls = 0;
+        DGL::MouseCursor applied = DGL::kMouseCursorArrow;
+        const auto setCursor = [&](DGL::MouseCursor shape) { applied = shape; ++calls; };
+        const auto draw = [&](ImGuiMouseCursor leftShape, ImGuiMouseCursor rightShape) {
+            cursor.update(&left, leftShape, io, setCursor);
+            cursor.update(&right, rightShape, io, setCursor);
+        };
+        const auto motion = [&](double x, bool leftHovered, bool rightHovered) {
+            DGL::Widget::MotionEvent event;
+            event.absolutePos = {x, 20};
+            cursor.motion(&right, event, rightHovered);
+            cursor.motion(&left, event, leftHovered);
+        };
+
+        motion(160, false, true);
+        draw(ImGuiMouseCursor_Arrow, ImGuiMouseCursor_TextInput);
+        check(calls == 1 && applied == DGL::kMouseCursorCaret, "right sibling did not own hover");
+        motion(20, true, false);
+        draw(ImGuiMouseCursor_TextInput, ImGuiMouseCursor_Arrow);
+        draw(ImGuiMouseCursor_TextInput, ImGuiMouseCursor_Arrow);
+        check(calls == 1 && applied == DGL::kMouseCursorCaret,
+              "inactive sibling overwrote the caret or identical ownership changes updated it");
+
+        DGL::Widget::MouseEvent click;
+        click.absolutePos = {20, 20};
+        click.button = DGL::kMouseButtonLeft;
+        click.press = true;
+        check(!cursor.mouse(&right, click, false) && cursor.mouse(&left, click, true),
+              "the press did not reach the hovered sibling alone");
+        motion(160, false, true);
+        draw(ImGuiMouseCursor_Grabbing, ImGuiMouseCursor_TextInput);
+        check(calls == 2 && applied == DGL::kMouseCursorGrabbing, "sibling took cursor during drag");
+        click.absolutePos = {160, 20};
+        click.press = false;
+        check(!cursor.mouse(&right, click, true) && cursor.mouse(&left, click, false),
+              "release over a sibling did not reach the drag owner");
+        draw(ImGuiMouseCursor_Grabbing, ImGuiMouseCursor_TextInput);
+        check(calls == 3 && applied == DGL::kMouseCursorCaret, "hover did not regain cursor after drag");
+
+        motion(80, true, true);
+        draw(ImGuiMouseCursor_Grab, ImGuiMouseCursor_TextInput);
+        check(calls == 3 && applied == DGL::kMouseCursorCaret, "back sibling overrode front sibling");
+        motion(-1e31, false, false);
+        draw(ImGuiMouseCursor_Grabbing, ImGuiMouseCursor_TextInput);
+        check(calls == 4 && applied == DGL::kMouseCursorArrow, "window leave did not release cursor ownership");
     }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
