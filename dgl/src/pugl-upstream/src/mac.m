@@ -235,9 +235,7 @@ getCurrentViewStyleFlags(PuglView* const view)
            (isResizing ? PUGL_VIEW_STYLE_RESIZING : 0U);
   }
 
-  const NSWindowStyleMask styleMask = [view->impl->window styleMask];
-
-  const bool isFullScreen   = styleMask & NSWindowStyleMaskFullScreen;
+  const bool isFullScreen   = view->impl->fullscreen;
   const bool isMiniaturized = [view->impl->window isMiniaturized];
   const bool isZoomed       = [view->impl->window isZoomed];
   const bool isVisible      = [view->impl->window isVisible];
@@ -277,6 +275,11 @@ dispatchCurrentChildViewConfiguration(PuglView* const view)
 
 @class PuglWindowDelegate;
 
+@interface PuglWindow ()
+- (PuglStatus)dispatchConfirmedConfiguration;
+- (void)applyPendingFullscreenStyle:(id)unused;
+@end
+
 @implementation PuglWindow {
 @public
   PuglView* puglview;
@@ -304,6 +307,12 @@ dispatchCurrentChildViewConfiguration(PuglView* const view)
 
 - (PuglStatus)dispatchCurrentConfiguration
 {
+  // Keep the last confirmed geometry while AppKit animates the transition.
+  return fullscreenTransition ? PUGL_SUCCESS : [self dispatchConfirmedConfiguration];
+}
+
+- (PuglStatus)dispatchConfirmedConfiguration
+{
   if (!puglview || puglview->stage < PUGL_VIEW_STAGE_REALIZED) {
     return PUGL_SUCCESS;
   }
@@ -328,6 +337,16 @@ dispatchCurrentChildViewConfiguration(PuglView* const view)
   configureEvent.configure = ev;
 
   return puglDispatchEvent(puglview, &configureEvent);
+}
+
+- (void)applyPendingFullscreenStyle:(id)unused
+{
+  (void)unused;
+
+  if (puglview && !fullscreenTransition && applyStyleAfterFullscreen) {
+    applyStyleAfterFullscreen = false;
+    puglSetViewStyle(puglview, pendingStyle);
+  }
 }
 
 - (BOOL)canBecomeKeyWindow
@@ -409,11 +428,16 @@ dispatchCurrentChildViewConfiguration(PuglView* const view)
     return;
   }
 
+  PuglWindow* const window = puglview->impl->window;
+  if (window && window->fullscreenTransition) {
+    return;
+  }
+
   const double scaleFactor = viewScaleFactor(puglview);
 
   if (reshaped) {
-    if (puglview->impl->window) {
-      [puglview->impl->window dispatchCurrentConfiguration];
+    if (window) {
+      [window dispatchCurrentConfiguration];
     } else {
       dispatchCurrentChildViewConfiguration(puglview);
     }
@@ -1209,7 +1233,7 @@ flagDiffers(const uint32_t lhs, const uint32_t rhs, const uint32_t mask)
 - (void)detachWindow;
 - (void)beginLiveResize:(NSNotification*)notification;
 - (void)endLiveResize:(NSNotification*)notification;
-- (void)finishFullscreenTransition:(BOOL)success notification:(NSNotification*)notification;
+- (void)finishFullscreenTransition:(BOOL)success fullscreen:(BOOL)fullscreen;
 
 @end
 
@@ -1330,7 +1354,8 @@ flagDiffers(const uint32_t lhs, const uint32_t rhs, const uint32_t mask)
 
 - (void)windowDidEnterFullScreen:(NSNotification*)notification
 {
-  [self finishFullscreenTransition:YES notification:notification];
+  (void)notification;
+  [self finishFullscreenTransition:YES fullscreen:YES];
 }
 
 - (void)windowWillExitFullScreen:(NSNotification*)notification
@@ -1343,22 +1368,23 @@ flagDiffers(const uint32_t lhs, const uint32_t rhs, const uint32_t mask)
 
 - (void)windowDidExitFullScreen:(NSNotification*)notification
 {
-  [self finishFullscreenTransition:YES notification:notification];
+  (void)notification;
+  [self finishFullscreenTransition:YES fullscreen:NO];
 }
 
 - (void)windowDidFailToEnterFullScreen:(NSWindow*)failedWindow
 {
   (void)failedWindow;
-  [self finishFullscreenTransition:NO notification:nil];
+  [self finishFullscreenTransition:NO fullscreen:NO];
 }
 
 - (void)windowDidFailToExitFullScreen:(NSWindow*)failedWindow
 {
   (void)failedWindow;
-  [self finishFullscreenTransition:NO notification:nil];
+  [self finishFullscreenTransition:NO fullscreen:NO];
 }
 
-- (void)finishFullscreenTransition:(BOOL)success notification:(NSNotification*)notification
+- (void)finishFullscreenTransition:(BOOL)success fullscreen:(BOOL)fullscreen
 {
   // Dispatching the configure can retire the window and detach this delegate.
   PuglWindow* const activeWindow = [window retain];
@@ -1366,15 +1392,26 @@ flagDiffers(const uint32_t lhs, const uint32_t rhs, const uint32_t mask)
     return;
   }
 
-  const bool applyStyle = success && activeWindow->applyStyleAfterFullscreen;
-  const PuglViewStyleFlags style = activeWindow->pendingStyle;
-  activeWindow->fullscreenTransition = false;
-  activeWindow->applyStyleAfterFullscreen = false;
   [self retain];
-  [self endLiveResize:notification];
+  if (activeWindow->puglview) {
+    if (success) {
+      activeWindow->puglview->impl->fullscreen = fullscreen;
+    } else {
+      activeWindow->applyStyleAfterFullscreen = false;
+    }
+    activeWindow->puglview->resizing = false;
+    [activeWindow dispatchConfirmedConfiguration];
+  }
 
-  if (applyStyle && activeWindow->puglview) {
-    puglSetViewStyle(activeWindow->puglview, style);
+  activeWindow->fullscreenTransition = false;
+  if (activeWindow->puglview) {
+    [activeWindow->puglview->impl->drawView setNeedsDisplay:YES];
+    if (activeWindow->applyStyleAfterFullscreen) {
+      // AppKit must finish this notification before accepting another toggle.
+      [activeWindow performSelector:@selector(applyPendingFullscreenStyle:)
+                         withObject:nil
+                         afterDelay:0];
+    }
   }
   [activeWindow release];
   [self release];
@@ -1387,6 +1424,9 @@ puglMacDetachWindow(PuglWindow* const window)
 {
   if (window) {
     window->puglview = NULL;
+    [NSObject cancelPreviousPerformRequestsWithTarget:window
+                                             selector:@selector(applyPendingFullscreenStyle:)
+                                               object:nil];
     [window->puglDelegate detachWindow];
     [window setDelegate:nil];
     // Retirement can run from a delegate callback. Release it after that callback unwinds.
@@ -1735,6 +1775,7 @@ puglUnrealize(PuglView* const view)
     [impl->window release];
     impl->window = NULL;
   }
+  impl->fullscreen = false;
 
   memset(&view->lastConfigure, 0, sizeof(PuglConfigureEvent));
   return PUGL_SUCCESS;
@@ -1870,21 +1911,21 @@ puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
   }
 
   const bool fullscreen = flags & PUGL_VIEW_STYLE_FULLSCREEN;
-  const bool isFullscreen = ([window styleMask] & NSWindowStyleMaskFullScreen) != 0;
+  const bool isFullscreen = view->impl->fullscreen;
   const bool newMaximized = styleIsMaximized(flags);
   if (fullscreen && (isFullscreen || window->fullscreenTransition) &&
       newMaximized != styleIsMaximized(oldFlags)) {
     return PUGL_UNSUPPORTED;
   }
 
-  if (window->fullscreenTransition || fullscreen != isFullscreen) {
-    if (!window->fullscreenTransition && fullscreen &&
-        (![window isVisible] || [window isMiniaturized])) {
+  const bool deferStyle = window->fullscreenTransition || window->applyStyleAfterFullscreen;
+  if (deferStyle || fullscreen != isFullscreen) {
+    if (!deferStyle && fullscreen && (![window isVisible] || [window isMiniaturized])) {
       return PUGL_BAD_CALL;
     }
     window->pendingStyle = flags;
     window->applyStyleAfterFullscreen = true;
-    if (!window->fullscreenTransition) {
+    if (!deferStyle) {
       window->fullscreenTransition = true;
       [window toggleFullScreen:nil];
     }

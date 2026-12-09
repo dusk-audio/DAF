@@ -378,7 +378,7 @@ void puglSetResizable(PuglView* const view, const bool resizable)
     if (PuglWindow* const window = view->impl->window)
     {
         const NSWindowStyleMask style = [window styleMask];
-        [window setStyleMask:resizable ? style | NSResizableWindowMask : style & ~NSResizableWindowMask];
+        [window setStyleMask:resizable ? style | NSWindowStyleMaskResizable : style & ~NSWindowStyleMaskResizable];
     }
     // FIXME use [view setAutoresizingMask:NSViewNotSizable] ?
    #elif defined(DAF_OS_WASM)
