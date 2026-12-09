@@ -1246,15 +1246,21 @@ bool Window::PrivateData::onPuglKey(const Widget::KeyboardEvent& ev)
         return true;
     }
 
-    if (textInputOwner != nullptr)
-        return textInputOwner->onKeyboard(ev);
+    Widget* const first = textInputOwner;
+    if (first != nullptr)
+    {
+        const auto alive = idleAlive;
+        if (first->onKeyboard(ev) || !*alive)
+            return true;
+    }
 
 #ifndef DAF_TEST_WINDOW_CPP
+    const Widget::PrivateData::KeyboardPropagation propagation(ev, first);
     FOR_EACH_TOP_LEVEL_WIDGET_INV(rit)
     {
         TopLevelWidget* const widget(*rit);
 
-        if (widget->isVisible() && widget->onKeyboard(ev))
+        if (widget != first && widget->isVisible() && widget->onKeyboard(ev))
             return true;
     }
 #endif
@@ -1286,13 +1292,15 @@ void Window::PrivateData::onPuglText(const Widget::CharacterInputEvent& ev)
 #endif
 }
 
-bool Window::PrivateData::startTextInput(Widget& owner, const Rectangle<int>& cursor)
+bool Window::PrivateData::startTextInput(Widget& owner, const Rectangle<int>& cursor, const bool replaceOwner)
 {
     if (view == nullptr || hasExternalContent || modal.child != nullptr)
         return false;
 
     if (textInputOwner != &owner)
     {
+        if (!replaceOwner && textInputOwner != nullptr)
+            return false;
         stopTextInput();
         textInputOwner = &owner;
         owner.pData->textInputWindow = self;
@@ -1309,6 +1317,7 @@ void Window::PrivateData::stopTextInput()
         return;
 
     textInputOwner->pData->textInputWindow = nullptr;
+    ++textInputOwner->pData->textInputGeneration;
     textInputOwner = nullptr;
     puglSetTextInput(view, false, PuglRect{});
 }

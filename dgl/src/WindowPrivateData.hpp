@@ -265,7 +265,7 @@ struct Window::PrivateData : IdleCallback {
     /** Whether any visible widget of this window wants the keyboard focus, see Widget::wantsKeyboardFocus. */
     bool anyWidgetWantsKeyboardFocus();
 
-    bool startTextInput(Widget& owner, const Rectangle<int>& cursor);
+    bool startTextInput(Widget& owner, const Rectangle<int>& cursor, bool replaceOwner);
     void stopTextInput();
     void stopTextInputIn(const Widget& ancestor);
     void updateTextInputCursor();

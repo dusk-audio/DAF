@@ -4,9 +4,26 @@
 #include "Window.hpp"
 #include "DearImGui.hpp"
 #include "ImGuiNativeCursor.hpp"
+#include "src/WindowPrivateData.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
+
+START_NAMESPACE_DAF
+class PluginWindow : public DGL::Window
+{
+public:
+    explicit PluginWindow(DGL::Application& app) : Window(app) {}
+
+    bool key(const DGL::Widget::KeyboardEvent& event)
+    {
+        return pData->onPuglKey(event);
+    }
+};
+END_NAMESPACE_DAF
 
 namespace
 {
@@ -16,6 +33,26 @@ struct State
     bool up = false, a = false, mouse = false;
     bool enter = false, keypadEnter = false;
     int characters = 0;
+    bool drawsPreedit = false;
+    float preeditRight = 0, fieldRight = 0;
+};
+
+class KeyTarget : public DGL::SubWidget
+{
+public:
+    KeyTarget(DGL::Widget& parent, std::vector<const KeyTarget*>& history)
+        : SubWidget(&parent), calls(history) {}
+
+    bool consume = false;
+
+private:
+    std::vector<const KeyTarget*>& calls;
+
+    bool onKeyboard(const KeyboardEvent&) override
+    {
+        calls.push_back(this);
+        return consume;
+    }
 };
 
 class Harness : public DGL::ImGuiTopLevelWidget
@@ -86,6 +123,8 @@ private:
     State state;
     void onImGuiDisplay() override
     {
+        state.drawsPreedit = false;
+        state.preeditRight = 0;
         if (textField)
         {
             ImGui::Begin("Text entry");
@@ -94,7 +133,23 @@ private:
                 ImGui::SetKeyboardFocusHere();
                 focusTextField = false;
             }
-            ImGui::InputText("Input", text, sizeof(text));
+            ImGui::SetNextItemWidth(84.0f);
+            const ImU32 previewColor = IM_COL32(52, 123, 218, 255);
+            ImGui::PushStyleColor(ImGuiCol_FrameBgActive, previewColor);
+            ImDrawList* const drawList = ImGui::GetWindowDrawList();
+            const int firstVertex = drawList->VtxBuffer.Size;
+            ImGui::InputText("##Input", text, sizeof(text));
+            ImGui::PopStyleColor();
+            state.fieldRight = ImGui::GetItemRectMax().x;
+            for (int i = firstVertex; i < drawList->VtxBuffer.Size; ++i)
+            {
+                const ImDrawVert& vertex = drawList->VtxBuffer[i];
+                if (vertex.col == previewColor)
+                {
+                    state.drawsPreedit = true;
+                    state.preeditRight = std::max(state.preeditRight, vertex.pos.x);
+                }
+            }
             ImGui::End();
         }
 
@@ -116,7 +171,7 @@ private:
 int main()
 {
     DGL::Application app;
-    DGL::Window window(app);
+    DAF_NAMESPACE::PluginWindow window(app);
     window.setSize(320, 240);
     const DGL::Window::ScopedGraphicsContext context(window);
     int checks = 0, failures = 0;
@@ -129,6 +184,22 @@ int main()
         DGL::kModifierAlt, DGL::kModifierSuper,
         DGL::kModifierControl | DGL::kModifierShift | DGL::kModifierAlt | DGL::kModifierSuper};
     {
+        DGL::TopLevelWidget root(window);
+        std::vector<const KeyTarget*> calls;
+        KeyTarget owner(root, calls);
+        KeyTarget other(root, calls);
+        check(owner.startTextInput({10, 20, 1, 16}), "a key handler owns the text-input session");
+        DGL::Widget::KeyboardEvent key;
+        key.press = true;
+        key.key = DGL::kKeyUp;
+        check(!window.key(key) && calls == std::vector<const KeyTarget*>{&owner, &other},
+              "a declined key reaches the remaining widgets after the owner without duplication");
+        calls.clear();
+        owner.consume = true;
+        check(window.key(key) && calls == std::vector<const KeyTarget*>{&owner},
+              "a key consumed by the owner stops propagation");
+    }
+    {
         Harness view(window);
         view.textField = true;
         view.focusTextField = true;
@@ -140,6 +211,11 @@ int main()
         view.textInput(true, composed, 3, 6);
         view.frame();
         check(view.text[0] == '\0', "preedit leaves the committed text buffer untouched");
+        const std::string widePreedit(128, 'W');
+        view.textInput(true, widePreedit.c_str(), 128, 128);
+        const auto scrolled = view.frame();
+        check(scrolled.drawsPreedit && scrolled.preeditRight <= scrolled.fieldRight,
+              "the rendered end of a long preedit stays inside the field");
         view.textInput(false, composed);
         view.frame();
         check(std::strcmp(view.text, composed) == 0, "a whole UTF-8 commit reaches InputText");
@@ -149,6 +225,14 @@ int main()
         view.frame();
         check(child.isTextInputActive() && !view.isTextInputActive(),
               "an existing ImGui field does not reclaim a session from its new owner");
+        child.stopTextInput();
+        view.frame();
+        check(view.isTextInputActive(), "the unchanged ImGui field resumes when the child releases the session");
+        view.textInput(true, composed, 6, 6);
+        child.startTextInput({10, 20, 1, 16});
+        view.startTextInput({10, 20, 1, 16});
+        check(!view.frame().drawsPreedit, "a retired preview is cleared after ownership changes between frames");
+        child.startTextInput({10, 20, 1, 16});
         static_cast<DGL::Widget&>(view).hide();
         check(!child.isTextInputActive(), "hiding a parent stops its descendant's text-input session");
         check(!child.startTextInput({10, 20, 1, 16}), "a hidden widget cannot start text input");

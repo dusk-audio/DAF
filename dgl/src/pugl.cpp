@@ -244,9 +244,8 @@ struct wl_touch;
    the build's global -fvisibility=hidden (see Makefile.base.mk), which release builds set.  DEBUG
    builds do not, so a debug plugin loaded into a host that also uses xdg-shell can have its
    xdg_*_interface symbols interposed by the host's copies. The layouts are generated from the same
-   protocol XML, so in practice this is benign, but it is worth knowing when debugging one.  The core
-   protocol a DGL_BACKEND=both build vendors is the exception, hidden in every build by the pragma
-   around it, since its objects would stand in for libwayland-client's own. */
+   protocol XML, so in practice this is benign, but it is worth knowing when debugging one. The
+   visibility pragmas hide the core protocol in a DGL_BACKEND=both build and text-input in every build. */
 # if defined(__GNUC__)
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Wattributes"
@@ -263,6 +262,12 @@ extern "C" {
 # include "pugl-extra/wayland-protocols/viewporter-protocol.c"
 # include "pugl-extra/wayland-protocols/fractional-scale-v1-protocol.c"
 # include "pugl-extra/wayland-protocols/xdg-foreign-unstable-v2-protocol.c"
+/* The generated file also redeclares wl_seat_interface and wl_surface_interface. The
+   Wayland-only build imports them from libwayland-client, so hide only the new symbols. */
+# pragma GCC visibility push(hidden)
+extern const struct wl_interface zwp_text_input_v3_interface;
+extern const struct wl_interface zwp_text_input_manager_v3_interface;
+# pragma GCC visibility pop
 # include "pugl-extra/wayland-protocols/text-input-unstable-v3-protocol.c"
 }
 # if defined(__GNUC__)

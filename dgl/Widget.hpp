@@ -457,11 +457,11 @@ public:
       Start a text-input session on this widget, or update its cursor rectangle.
       The rectangle uses logical window coordinates with a top-left origin.
       The window must have keyboard focus for its input method to receive keys.
-      A window has one session at a time. Starting a new one cancels the previous one.
+      A window has one session at a time. Pass false for replaceOwner to leave another widget's session active.
       During the session this widget receives keyboard events and committed text.
       @return True if this widget now owns the window's text-input session.
     */
-    bool startTextInput(const Rectangle<int>& cursor);
+    bool startTextInput(const Rectangle<int>& cursor, bool replaceOwner = true);
     void stopTextInput();
     bool isTextInputActive() const noexcept;
 
@@ -491,6 +491,9 @@ protected:
 
     /** Receives input-method previews and commits while this widget owns the session. */
     virtual void onTextInput(const TextInputEvent&) {}
+
+    /** Changes when this widget loses its text-input session. */
+    uint32_t getTextInputGeneration() const noexcept;
 
    /**
       A function called when a mouse button is pressed or released.

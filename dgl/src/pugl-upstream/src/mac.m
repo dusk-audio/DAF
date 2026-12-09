@@ -1107,26 +1107,34 @@ puglMacSendTextInput(PuglView* const view, PuglEventType type,
   }
 }
 
+- (BOOL)clearMarkedText
+{
+  const BOOL hadMark = [self hasMarkedText];
+  if (hadMark) {
+    [[markedText mutableString] setString:@""];
+  }
+  markedSelection = NSMakeRange(NSNotFound, 0);
+  return hadMark;
+}
+
 - (void)unmarkText
 {
-  const bool hadMark = [self hasMarkedText];
-  [[markedText mutableString] setString:@""];
-  markedSelection = NSMakeRange(NSNotFound, 0);
-  if (hadMark && puglview && puglview->textInputEnabled) {
-    puglMacSendTextInput(puglview, PUGL_TEXT_PREEDIT, @"", markedSelection);
+  if (!puglview || discardingTextInput) {
+    [self clearMarkedText];
+  } else if ([self hasMarkedText]) {
+    // AppKit accepts unmarked text as normal insertion. insertText snapshots it before clearing.
+    [self insertText:[markedText string] replacementRange:NSMakeRange(NSNotFound, 0)];
   }
 }
 
 - (void)cancelTextInput:(BOOL)notify
 {
-  if (![self hasMarkedText]) {
+  if (![self clearMarkedText]) {
     return;
   }
 
   [self retain];
   discardingTextInput = true;
-  [[markedText mutableString] setString:@""];
-  markedSelection = NSMakeRange(NSNotFound, 0);
   [[self inputContext] discardMarkedText];
   discardingTextInput = false;
   if (notify && puglview && puglview->textInputEnabled) {
@@ -1213,12 +1221,11 @@ puglMacSendTextInput(PuglView* const view, PuglEventType type,
 
   if (puglview->textInputEnabled) {
     NSString* const committed = [characters copy];
+    const bool hadMark = [self clearMarkedText];
     if ([committed length]) {
-      [[markedText mutableString] setString:@""];
-      markedSelection = NSMakeRange(NSNotFound, 0);
       puglMacSendTextInput(puglview, PUGL_TEXT_COMMIT, committed, NSMakeRange(NSNotFound, 0));
-    } else {
-      [self unmarkText];
+    } else if (hadMark) {
+      puglMacSendTextInput(puglview, PUGL_TEXT_PREEDIT, @"", NSMakeRange(NSNotFound, 0));
     }
     [committed release];
     return;
@@ -1226,7 +1233,7 @@ puglMacSendTextInput(PuglView* const view, PuglEventType type,
 
   const char* const chars = [characters UTF8String];
   const std::string utf8(chars ? chars : "");
-  [self unmarkText];
+  [self clearMarkedText];
   const NSPoint wloc = [self eventLocation:event];
   const NSPoint rloc = [NSEvent mouseLocation];
   [self retain];

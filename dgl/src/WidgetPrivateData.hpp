@@ -30,6 +30,7 @@ struct Widget::PrivateData {
     TopLevelWidget* topLevelWidget; // nulled if the top-level widget is destroyed first
     Widget* parentWidget; // nulled if the parent widget is destroyed first
     Window* textInputWindow = nullptr;
+    uint32_t textInputGeneration = 0;
     uint id;
     char* name;
     bool needsScaling;
@@ -44,6 +45,18 @@ struct Widget::PrivateData {
     ~PrivateData();
 
     void displaySubWidgets(uint width, uint height, double autoScaleFactor);
+
+    struct KeyboardPropagation {
+        KeyboardPropagation(const KeyboardEvent&, const Widget* owner) noexcept;
+        ~KeyboardPropagation();
+        static bool alreadyOffered(const KeyboardEvent&, const Widget*) noexcept;
+
+    private:
+        static thread_local const KeyboardPropagation* current;
+        const KeyboardPropagation* const previous;
+        const KeyboardEvent& event;
+        const Widget* const owner;
+    };
 
     bool giveKeyboardEventForSubWidgets(const KeyboardEvent& ev);
     bool giveCharacterInputEventForSubWidgets(const CharacterInputEvent& ev);

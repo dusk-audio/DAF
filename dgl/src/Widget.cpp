@@ -166,7 +166,7 @@ bool Widget::wantsKeyboardFocus()
     return false;
 }
 
-bool Widget::startTextInput(const Rectangle<int>& cursor)
+bool Widget::startTextInput(const Rectangle<int>& cursor, const bool replaceOwner)
 {
     if (pData->topLevelWidget == nullptr)
         return false;
@@ -175,7 +175,7 @@ bool Widget::startTextInput(const Rectangle<int>& cursor)
         if (!widget->pData->visible)
             return false;
 
-    return getWindow().pData->startTextInput(*this, cursor);
+    return getWindow().pData->startTextInput(*this, cursor, replaceOwner);
 }
 
 void Widget::stopTextInput()
@@ -187,6 +187,11 @@ void Widget::stopTextInput()
 bool Widget::isTextInputActive() const noexcept
 {
     return pData->textInputWindow != nullptr;
+}
+
+uint32_t Widget::getTextInputGeneration() const noexcept
+{
+    return pData->textInputGeneration;
 }
 
 uint Widget::getId() const noexcept

@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <utility>
 #include <fcntl.h>
@@ -109,18 +110,24 @@ static void testTextInputProtocol()
         int32_t begin;
         int32_t end;
     };
-    std::vector<Entry> received;
+    struct TextLog {
+        std::vector<Entry> events;
+        std::function<void(const PuglEvent&)> observe;
+    } log;
+    auto& received = log.events;
     auto* const view = static_cast<wl::PuglView*>(DGL_NAMESPACE::puglNewView(world));
     assert(view);
-    wl::puglSetHandle(view, &received);
+    wl::puglSetHandle(view, &log);
     wl::puglSetMatchingBackendForCurrentBuild(view, false);
     assert(wl::puglSetSizeHint(view, PUGL_DEFAULT_SIZE, 400, 300) == PUGL_SUCCESS);
     assert(wl::puglSetEventFunc(view, [](DGL_NAMESPACE::PuglView* const base, const PuglEvent* const event) {
-        auto* const log = static_cast<std::vector<Entry>*>(wl::puglGetHandle(static_cast<wl::PuglView*>(base)));
+        auto* const log = static_cast<TextLog*>(wl::puglGetHandle(static_cast<wl::PuglView*>(base)));
         if (event->type == PUGL_TEXT_PREEDIT || event->type == PUGL_TEXT_COMMIT)
-            log->push_back({event->type, event->textInput.utf8, event->textInput.cursorBegin, event->textInput.cursorEnd});
+            log->events.push_back({event->type, event->textInput.utf8, event->textInput.cursorBegin, event->textInput.cursorEnd});
         else if (event->type == PUGL_TEXT)
-            log->push_back({event->type, event->text.string, -1, -1});
+            log->events.push_back({event->type, event->text.string, -1, -1});
+        if (log->observe)
+            log->observe(*event);
         return PUGL_SUCCESS;
     }) == PUGL_SUCCESS);
     assert(wl::puglShow(view, PUGL_SHOW_PASSIVE) == PUGL_SUCCESS);
@@ -184,32 +191,88 @@ static void testTextInputProtocol()
     assert(input.serial == enableSerial + 1U);
     DGL_NAMESPACE::puglSetTextInput(view, true, {22, 42, 4, 15}); // same rectangle in surface coordinates
     assert(input.serial == enableSerial + 1U);
+    log.observe = [&](const PuglEvent& event) {
+        if (event.type == PUGL_TEXT_COMMIT)
+        {
+            DGL_NAMESPACE::puglSetTextInput(view, true, {25, 42, 3, 15});
+            DGL_NAMESPACE::puglSetTextInput(view, true, {27, 42, 3, 15});
+        }
+    };
+    sendString(3, "猫", {});
     sendString(2, "é猫", {2, 5});
     sync();
     assert(received.empty());
     server.post(textObject, 5, {enableSerial});
     sync();
-    assert(received.size() == 1U && received[0].type == PUGL_TEXT_PREEDIT && received[0].text == "é猫");
-    assert(received[0].begin == 2 && received[0].end == 5);
+    assert(received.size() == 2U && received[0].type == PUGL_TEXT_COMMIT && received[0].text == "猫");
+    assert(received[1].type == PUGL_TEXT_PREEDIT && received[1].text == "é猫");
+    assert(received[1].begin == 2 && received[1].end == 5);
+    assert(input.serial == enableSerial + 1U);
 
     received.clear();
+    log.observe = [&](const PuglEvent& event) {
+        if (event.type == PUGL_TEXT_COMMIT && std::strcmp(event.textInput.utf8, "猫語") == 0)
+        {
+            sendString(3, "later", {});
+            sendString(2, "Z", {0, 1});
+            server.post(textObject, 5, {input.serial});
+            sync();
+            assert(received.size() == 2U);
+        }
+    };
     sendString(3, "猫語", {});
     sendString(2, "é", {1, 2}); // invalid byte offset inside a code point
     server.post(textObject, 5, {input.serial});
     sync();
-    assert(received.size() == 3U && received[0].type == PUGL_TEXT_PREEDIT && received[0].text.empty());
+    assert(received.size() == 6U && received[0].type == PUGL_TEXT_PREEDIT && received[0].text.empty());
     assert(received[1].type == PUGL_TEXT_COMMIT && received[1].text == "猫語");
     assert(received[2].type == PUGL_TEXT_PREEDIT && received[2].text == "é");
     assert(received[2].begin == -1 && received[2].end == -1);
+    assert(received[3].type == PUGL_TEXT_PREEDIT && received[3].text.empty());
+    assert(received[4].type == PUGL_TEXT_COMMIT && received[4].text == "later");
+    assert(received[5].type == PUGL_TEXT_PREEDIT && received[5].text == "Z");
+    assert(input.serial == enableSerial + 2U);
+    sync();
+    const auto updatedCursor = requestsForText();
+    assert((updatedCursor[updatedCursor.size() - 2U].words == std::vector<uint32_t>{13, 21, 2, 8}));
+
+    impl->scaleFactor = 1.0;
+    assert(wl::puglWaylandUpdateScale(view));
+    wl::puglWaylandQueueConfigure(view);
+    assert(input.serial == enableSerial + 2U);
+    log.observe = [&](const PuglEvent& event) {
+        if (event.type == PUGL_CONFIGURE)
+        {
+            DGL_NAMESPACE::puglSetTextInput(view, true, {14, 21, 2, 8});
+            assert(input.serial == enableSerial + 2U);
+        }
+    };
+    assert(wl::puglWaylandFlushExposures(world) == PUGL_SUCCESS);
+    sync();
+    const auto scaledCursor = requestsForText();
+    assert(input.serial == enableSerial + 3U);
+    assert((scaledCursor[scaledCursor.size() - 2U].words == std::vector<uint32_t>{14, 21, 2, 8}));
 
     received.clear();
-    DGL_NAMESPACE::puglSetTextInput(view, false, {});
+    log.observe = [&](const PuglEvent& event) {
+        if (event.type == PUGL_TEXT_PREEDIT && !*event.textInput.utf8)
+        {
+            sendString(3, "queued", {});
+            server.post(textObject, 5, {input.serial});
+            sync();
+            DGL_NAMESPACE::puglSetTextInput(view, false, {});
+        }
+    };
+    sendString(3, "cancelled", {});
+    sendString(2, "also cancelled", {0, 1});
+    server.post(textObject, 5, {input.serial});
+    sync();
+    log.observe = {};
     sync();
     const auto disabled = requestsForText();
     assert(disabled[disabled.size() - 2U].opcode == ZWP_TEXT_INPUT_V3_DISABLE);
     assert(disabled.back().opcode == ZWP_TEXT_INPUT_V3_COMMIT);
     assert(received.size() == 1U && received[0].type == PUGL_TEXT_PREEDIT && received[0].text.empty());
-    view->impl->scale = 1.0;
     DGL_NAMESPACE::puglSetTextInput(view, true, {INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX});
     sync();
     const auto wideCursor = requestsForText();
@@ -225,10 +288,27 @@ static void testTextInputProtocol()
     server.post(textObject, 5, {input.serial});
     sync();
     assert(received.size() == 1U);
+    const auto oldEnable = input.enableSerial;
+    wl::puglWaylandSeatCapabilities(impl, impl->seat, WL_SEAT_CAPABILITY_POINTER);
+    assert(!impl->keyboard && input.focus == view && input.active == view && input.enableSerial > oldEnable);
+    assert(received.size() == 2U && received.back().type == PUGL_TEXT_PREEDIT && received.back().text.empty());
+
+    sendString(2, "é", {0, 2});
+    server.post(textObject, 5, {input.serial});
+    sync();
     server.post(textObject, 1, {surfaceObject});
     sync();
     assert(!input.active && !input.focus);
-    assert(received.size() == 2U && received.back().type == PUGL_TEXT_PREEDIT && received.back().text.empty());
+    assert(received.size() == 4U && received.back().type == PUGL_TEXT_PREEDIT && received.back().text.empty());
+
+    server.post(textObject, 0, {surfaceObject});
+    sync();
+    sendString(2, "preview", {0, 7});
+    server.post(textObject, 5, {input.serial});
+    sync();
+    assert(received.size() == 5U && received.back().text == "preview");
+    assert(wl::puglUnrealize(view) == PUGL_SUCCESS);
+    assert(received.size() == 6U && received.back().type == PUGL_TEXT_PREEDIT && received.back().text.empty());
     wl::puglFreeView(view);
     wl::puglFreeWorld(world);
 

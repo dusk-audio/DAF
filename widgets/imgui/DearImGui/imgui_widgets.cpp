@@ -5348,26 +5348,31 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
             {
                 const char* preedit = g.DafTextPreedit.c_str();
                 const int length = g.DafTextPreedit.size();
-                const ImVec2 origin(cursor_screen_pos.x, cursor_screen_pos.y - g.FontSize);
                 const ImVec2 size = CalcTextSize(preedit, preedit + length);
+                const auto offset_x = [&](const int offset) {
+                    int end = ImMin(offset, length);
+                    while (end > 0 && (static_cast<unsigned char>(preedit[end]) & 0xc0) == 0x80)
+                        --end;
+                    return CalcTextSize(preedit, preedit + end).x;
+                };
+                const bool has_selection = g.DafTextPreeditBegin >= 0 && g.DafTextPreeditEnd >= 0;
+                const float selection_end = has_selection ? offset_x(g.DafTextPreeditEnd) : size.x;
+                const float caret_x = ImClamp(cursor_screen_pos.x + selection_end, clip_rect.x,
+                                            ImMax(clip_rect.x, clip_rect.z - 2.0f));
+                const ImVec2 origin(caret_x - selection_end, cursor_screen_pos.y - g.FontSize);
                 ImDrawList* draw_list = draw_window->DrawList;
                 draw_list->PushClipRect(ImVec2(clip_rect.x, clip_rect.y), ImVec2(clip_rect.z, clip_rect.w), true);
                 draw_list->AddRectFilled(origin, origin + size, GetColorU32(ImGuiCol_FrameBgActive));
 
-                const auto cursor_x = [&](const int offset) {
-                    int end = ImMin(offset, length);
-                    while (end > 0 && (static_cast<unsigned char>(preedit[end]) & 0xc0) == 0x80)
-                        --end;
-                    return origin.x + CalcTextSize(preedit, preedit + end).x;
-                };
-                if (g.DafTextPreeditBegin >= 0 && g.DafTextPreeditEnd >= 0)
+                if (has_selection)
                 {
-                    const float begin = cursor_x(ImMin(g.DafTextPreeditBegin, g.DafTextPreeditEnd));
-                    const float end = cursor_x(ImMax(g.DafTextPreeditBegin, g.DafTextPreeditEnd));
+                    const float selection_begin = offset_x(g.DafTextPreeditBegin);
+                    const float begin = origin.x + ImMin(selection_begin, selection_end);
+                    const float end = origin.x + ImMax(selection_begin, selection_end);
                     if (begin < end)
                         draw_list->AddRectFilled(ImVec2(begin, origin.y), ImVec2(end, cursor_screen_pos.y), GetColorU32(ImGuiCol_TextSelectedBg));
                     else
-                        draw_list->AddLine(ImVec2(begin, origin.y), ImVec2(begin, cursor_screen_pos.y), GetColorU32(ImGuiCol_Text));
+                        draw_list->AddLine(ImVec2(caret_x, origin.y), ImVec2(caret_x, cursor_screen_pos.y), GetColorU32(ImGuiCol_Text));
                 }
                 const ImU32 color = GetColorU32(ImGuiCol_Text);
                 draw_list->AddText(g.Font, g.FontSize, origin, color, preedit, preedit + length);

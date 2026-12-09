@@ -1225,7 +1225,19 @@ PuglStatus
 puglUnrealize(PuglView* const view)
 {
   PuglInternals* const impl = view->impl;
-  if (!impl || !impl->win) {
+  if (!impl) {
+    return PUGL_FAILURE;
+  }
+
+  if (!impl->win) {
+    // DestroyNotify may clear the window before DGL releases the view.
+    if (impl->xic || impl->xicFont) {
+      PuglX11ErrorTrap trap;
+      puglX11BeginErrorTrap(&trap, view->world->impl->display);
+      destroyXimContext(view);
+      puglX11EndErrorTrap(&trap);
+    }
+    impl->xicFocused = false;
     return PUGL_FAILURE;
   }
 

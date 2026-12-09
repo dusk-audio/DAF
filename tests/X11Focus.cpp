@@ -285,8 +285,19 @@ int main()
 
     // a host may destroy its window, and the view's with it, before letting the view go
     hostErrorCount = 0;
+#ifdef DGL_RUNTIME_BACKEND
+    auto* const nativeView = static_cast<pugl_x11::PuglView*>(view);
+#else
+    auto* const nativeView = view;
+#endif
+    DAF_ASSERT_NOT_EQUAL(nativeView->impl->xic, nullptr, "the child has an XIM context before host teardown");
     XDestroyWindow(host, hostWindow);
     XSync(host, False);
+    XSync(display, False);
+    puglUpdate(world, 0.0);
+    DAF_ASSERT_EQUAL(puglGetNativeView(view), PuglNativeView(0), "DestroyNotify cleared the child window");
+    puglUnrealize(view);
+    DAF_ASSERT_EQUAL(nativeView->impl->xic, nullptr, "unrealize releases the XIM context after DestroyNotify");
     puglFreeView(view);
     puglFreeWorld(world);
     DAF_ASSERT_EQUAL(hostErrorCount, 0, "tearing down after the host destroyed the window reports nothing");

@@ -169,6 +169,7 @@ struct ImGuiWidget<BaseWidget>::PrivateData {
     double lastFrameTime;
     ImGuiPlatformImeData imeData;
     ImGuiID textInputId = 0;
+    uint32_t preeditGeneration = 0;
    #if !defined(DAF_OS_HAIKU) && !defined(DAF_OS_WASM)
     Window* const cursorWindow;
     ImGuiWindowCursor& windowCursor;
@@ -365,7 +366,7 @@ struct ImGuiWidget<BaseWidget>::PrivateData {
             context->DafTextPreedit.clear();
         }
         const bool clicked = context->HoveredId == nextId && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
-        if (nextId == 0 || (!changed && !clicked && !self->isTextInputActive()))
+        if (nextId == 0)
             return;
 
         Point<int> origin;
@@ -374,7 +375,8 @@ struct ImGuiWidget<BaseWidget>::PrivateData {
 
         self->startTextInput(Rectangle<int>(origin.getX() + static_cast<int>(imeData.InputPos.x),
                                             origin.getY() + static_cast<int>(imeData.InputPos.y),
-                                            1, static_cast<int>(imeData.InputLineHeight)));
+                                            1, static_cast<int>(imeData.InputLineHeight)),
+                             changed || clicked);
     }
 
     inline double getTimeDelta() noexcept
@@ -443,7 +445,7 @@ void ImGuiWidget<BaseWidget>::onDisplay()
     ImGuiIO& io(ImGui::GetIO());
 
     io.DeltaTime = imData->getTimeDelta();
-    if (!this->isTextInputActive())
+    if (!this->isTextInputActive() || imData->preeditGeneration != this->getTextInputGeneration())
         imData->context->DafTextPreedit.clear();
 
     // Pick up a scale factor change, from the host or the windowing system, here: the font atlas
@@ -672,6 +674,7 @@ void ImGuiWidget<BaseWidget>::onTextInput(const Widget::TextInputEvent& event)
     context->DafTextPreedit.clear();
     if (event.preedit)
     {
+        imData->preeditGeneration = this->getTextInputGeneration();
         context->DafTextPreedit.append(event.text);
         context->DafTextPreeditId = imData->textInputId;
         context->DafTextPreeditBegin = event.cursorBegin;

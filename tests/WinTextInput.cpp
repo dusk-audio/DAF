@@ -201,6 +201,33 @@ int main()
     SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
     SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
     assert(events.size() == 12 && events.back().type == PUGL_TEXT_PREEDIT && events.back().text.empty());
+
+    SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
+    ime.preedit = {L'A', 0xD83D, 0xDE00, L'B'};
+    ime.cursor = 3;
+    SendMessageW(hwnd, WM_IME_COMPOSITION, 0, GCS_COMPSTR | GCS_CURSORPOS);
+    SendMessageW(hwnd, WM_IME_COMPOSITION, 0x65E5, CS_INSERTCHAR | CS_NOMOVECARET);
+    assert(events.size() == 14 && events.back().type == PUGL_TEXT_PREEDIT);
+    assert(events.back().text == "A\xF0\x9F\x98\x80\xE6\x97\xA5" "B");
+    assert(events.back().cursorBegin == 5 && events.back().cursorEnd == 5);
+    SendMessageW(hwnd, WM_IME_COMPOSITION, 0x672C, CS_INSERTCHAR);
+    assert(events.size() == 15 && events.back().type == PUGL_TEXT_PREEDIT);
+    assert(events.back().text == "A\xF0\x9F\x98\x80\xE6\x9C\xAC" "B");
+    assert(events.back().cursorBegin == 8 && events.back().cursorEnd == 8);
+    SendMessageW(hwnd, WM_IME_COMPOSITION, 0, GCS_RESULTSTR);
+    assert(events.size() == 17 && events[15].type == PUGL_TEXT_COMMIT);
+    assert(events[15].text == "\xE6\x97\xA5\xE6\x9C\xAC");
+    assert(events.back().type == PUGL_TEXT_PREEDIT && events.back().text.empty());
+    SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
+
+    SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
+    ime.preedit.clear();
+    ime.cursor = IMM_ERROR_NODATA;
+    SendMessageW(hwnd, WM_IME_COMPOSITION, L'x', CS_INSERTCHAR | CS_NOMOVECARET);
+    assert(events.size() == 18 && events.back().text == "x" && events.back().cursorBegin == 0);
+    SendMessageW(hwnd, WM_IME_COMPOSITION, 0, 0);
+    SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
+    assert(events.size() == 19 && events.back().type == PUGL_TEXT_PREEDIT && events.back().text.empty());
     assert(ime.contextAccesses == ime.contextReleases);
 
     puglFreeView(view);

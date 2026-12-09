@@ -400,16 +400,20 @@ static int runTextInput()
     DAF_ASSERT_EQUAL(events.back().begin, 3, "surrogate boundary rounds back to the character start");
     DAF_ASSERT_EQUAL(events.back().end, 3, "an insertion point remains a collapsed range");
     [wrapper unmarkText];
-    DAF_ASSERT_EQUAL(events.size(), 3u, "unmark dispatches an empty preedit");
-    DAF_ASSERT_EQUAL(events.back().text.empty(), true, "unmark clears the preedit");
-    DAF_ASSERT_EQUAL(events.back().begin, -1, "cleared preedit has no selection");
+    DAF_ASSERT_EQUAL(events.size(), 3u, "unmark dispatches a single commit");
+    DAF_ASSERT_EQUAL(events.back().type, PUGL_TEXT_COMMIT, "unmark accepts the composition");
+    DAF_ASSERT_EQUAL(events.back().text, [marked UTF8String], "unmark commits the full marked string");
+    DAF_ASSERT_EQUAL(events.back().begin, -1, "the unmarked commit has no selection");
     DAF_ASSERT_EQUAL([wrapper hasMarkedText], NO, "AppKit sees no remaining composition");
+    [wrapper unmarkText];
+    DAF_ASSERT_EQUAL(events.size(), 3u, "repeated unmark does not commit the text twice");
 
     [wrapper setMarkedText:marked selectedRange:noRange replacementRange:noRange];
-    [wrapper insertText:attributed replacementRange:noRange];
+    NSString* const committed = @"\u6F22\U0001F642";
+    [wrapper insertText:committed replacementRange:noRange];
     DAF_ASSERT_EQUAL(events.size(), 5u, "commit delivers the full string in one event");
     DAF_ASSERT_EQUAL(events[4].type, PUGL_TEXT_COMMIT, "opted-in commit has its own event");
-    DAF_ASSERT_EQUAL(events[4].text, [marked UTF8String], "commit preserves the entire UTF-8 string");
+    DAF_ASSERT_EQUAL(events[4].text, [committed UTF8String], "commit uses the entire replacement string");
     DAF_ASSERT_EQUAL([wrapper hasMarkedText], NO, "commit clears the native composition");
 
     [wrapper setMarkedText:marked selectedRange:noRange replacementRange:noRange];
@@ -418,14 +422,21 @@ static int runTextInput()
     DAF_ASSERT_EQUAL(events.back().text.empty(), true, "focus loss leaves no preedit string");
 
     [wrapper setMarkedText:marked selectedRange:noRange replacementRange:noRange];
+    [wrapper insertText:@"" replacementRange:noRange];
+    DAF_ASSERT_EQUAL(events.size(), 9u, "empty insertion clears the active composition");
+    DAF_ASSERT_EQUAL(events.back().type, PUGL_TEXT_PREEDIT, "empty insertion discards without committing");
+    DAF_ASSERT_EQUAL(events.back().text.empty(), true, "empty insertion clears the preedit string");
+
+    [wrapper setMarkedText:marked selectedRange:noRange replacementRange:noRange];
     puglSetTextInput(view, false, {});
     DAF_ASSERT_EQUAL([wrapper hasMarkedText], NO, "stopping input discards the native composition");
-    DAF_ASSERT_EQUAL(events.size(), 8u, "stopping input cancels without a callback");
-    [wrapper insertText:@"\u3042\U0001F642" replacementRange:noRange];
-    DAF_ASSERT_EQUAL(events.size(), 10u, "legacy clients still receive one text event per code point");
-    DAF_ASSERT_EQUAL(events[8].type, PUGL_TEXT, "legacy commit uses the text event");
-    DAF_ASSERT_EQUAL(events[8].character, 0x3042u, "legacy text decodes a Japanese character");
-    DAF_ASSERT_EQUAL(events[9].character, 0x1F642u, "legacy text decodes a supplementary character");
+    DAF_ASSERT_EQUAL(events.size(), 10u, "stopping input cancels without a callback");
+    [wrapper setMarkedText:@"\u3042\U0001F642" selectedRange:noRange replacementRange:noRange];
+    [wrapper unmarkText];
+    DAF_ASSERT_EQUAL(events.size(), 12u, "legacy clients receive one text event per unmarked code point");
+    DAF_ASSERT_EQUAL(events[10].type, PUGL_TEXT, "legacy commit uses the text event");
+    DAF_ASSERT_EQUAL(events[10].character, 0x3042u, "legacy text decodes a Japanese character");
+    DAF_ASSERT_EQUAL(events[11].character, 0x1F642u, "legacy text decodes a supplementary character");
 
     puglFreeView(view);
     [parent release];

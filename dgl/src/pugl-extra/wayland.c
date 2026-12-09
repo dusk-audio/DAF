@@ -253,6 +253,14 @@ puglWaylandCommitTextInput(PuglWaylandTextInput* const input)
   ++input->serial;
 }
 
+static void
+puglWaylandFreeTextBatch(PuglWaylandTextBatch* const batch)
+{
+  free(batch->preedit);
+  free(batch->commit);
+  free(batch);
+}
+
 static PuglView*
 puglWaylandResetTextInput(PuglWaylandTextInput* const input, const bool disable)
 {
@@ -263,11 +271,18 @@ puglWaylandResetTextInput(PuglWaylandTextInput* const input, const bool disable)
   }
   input->active = NULL;
   ++input->generation;
+  input->cursorDeferred = false;
   input->preeditVisible = false;
   free(input->pendingPreedit);
   input->pendingPreedit = NULL;
   free(input->pendingCommit);
   input->pendingCommit = NULL;
+  while (input->firstBatch) {
+    PuglWaylandTextBatch* const batch = input->firstBatch;
+    input->firstBatch = batch->next;
+    puglWaylandFreeTextBatch(batch);
+  }
+  input->lastBatch = NULL;
   return clear;
 }
 
@@ -284,7 +299,7 @@ puglWaylandSendTextCursor(PuglView* const view)
 {
   PuglWaylandTextInput* const input = &view->world->impl->textInput;
   const PuglRect rect = view->textInputCursor;
-  if (rect.width <= 0 || rect.height <= 0) {
+  if (view->impl->textInputScalePending || rect.width <= 0 || rect.height <= 0) {
     return false;
   }
 
@@ -302,6 +317,17 @@ puglWaylandSendTextCursor(PuglView* const view)
   zwp_text_input_v3_set_cursor_rectangle(
     input->input, logical[0], logical[1], logical[2], logical[3]);
   return true;
+}
+
+static void
+puglWaylandPublishTextCursor(PuglWorldInternals* const impl)
+{
+  PuglWaylandTextInput* const input = &impl->textInput;
+  if (!input->delivering && !input->cursorDeferred &&
+      puglWaylandTextInputEligible(impl, input->active) &&
+      puglWaylandSendTextCursor(input->active)) {
+    puglWaylandCommitTextInput(input);
+  }
 }
 
 static void
@@ -324,8 +350,8 @@ puglPlatformUpdateTextInput(PuglView* const view, const bool PUGL_UNUSED(wasEnab
     puglWaylandSendTextCursor(view);
     puglWaylandCommitTextInput(input);
     input->enableSerial = input->serial;
-  } else if (puglWaylandSendTextCursor(view)) {
-    puglWaylandCommitTextInput(input);
+  } else {
+    puglWaylandPublishTextCursor(impl);
   }
 }
 
@@ -403,6 +429,44 @@ puglWaylandTextBoundary(const char* const text, const size_t size, const int32_t
          ((size_t)offset == size || ((uint8_t)text[offset] & 0xC0U) != 0x80U);
 }
 
+static bool
+puglWaylandTextBatchIsCurrent(const PuglWorldInternals* const impl, const uint32_t serial)
+{
+  // Cursor updates do not invalidate incoming text. A batch from before the
+  // last enable belongs to an earlier session and must not reach this view.
+  const PuglWaylandTextInput* const input = &impl->textInput;
+  return puglWaylandTextInputEligible(impl, input->active) &&
+         serial - input->enableSerial <= input->serial - input->enableSerial;
+}
+
+static void
+puglWaylandDeliverTextBatch(PuglWorldInternals* const impl,
+                             const PuglWaylandTextBatch* const batch)
+{
+  PuglWaylandTextInput* const input = &impl->textInput;
+  PuglView* const view = input->active;
+  const char* const preedit = batch->preedit;
+  const char* const commit = batch->commit;
+  const uint64_t generation = input->generation;
+  const size_t size = preedit ? strlen(preedit) : 0;
+  const bool hasRange = preedit && puglWaylandTextBoundary(preedit, size, batch->cursorBegin) &&
+                        puglWaylandTextBoundary(preedit, size, batch->cursorEnd);
+  const int32_t begin = hasRange ? batch->cursorBegin : -1;
+  const int32_t end = hasRange ? batch->cursorEnd : -1;
+  input->cursorDeferred = batch->serial != input->serial;
+  if (input->preeditVisible && (commit || !preedit)) {
+    input->preeditVisible = false;
+    puglWaylandDispatchTextInput(view, PUGL_TEXT_PREEDIT, "", -1, -1);
+  }
+  if (commit && input->generation == generation) {
+    puglWaylandDispatchTextInput(view, PUGL_TEXT_COMMIT, commit, -1, -1);
+  }
+  if (preedit && input->generation == generation) {
+    input->preeditVisible = true;
+    puglWaylandDispatchTextInput(view, PUGL_TEXT_PREEDIT, preedit, begin, end);
+  }
+}
+
 static void
 puglWaylandTextInputDone(void* const data,
                          struct zwp_text_input_v3* const PUGL_UNUSED(proxy),
@@ -410,37 +474,49 @@ puglWaylandTextInputDone(void* const data,
 {
   PuglWorldInternals* const impl = (PuglWorldInternals*)data;
   PuglWaylandTextInput* const input = &impl->textInput;
-  // Take this batch before dispatch. A callback may stop text input, change focus
-  // or destroy the view, and a later batch must have its own strings.
-  const std::unique_ptr<char, decltype(&free)> preedit(input->pendingPreedit, free);
-  const std::unique_ptr<char, decltype(&free)> commit(input->pendingCommit, free);
+  char* const preedit = input->pendingPreedit;
+  char* const commit = input->pendingCommit;
   input->pendingPreedit = NULL;
   input->pendingCommit = NULL;
-  PuglView* const view = input->active;
-  // Cursor updates do not invalidate incoming text. A batch from before the
-  // last enable belongs to an earlier session and must not reach this view.
-  if (!puglWaylandTextInputEligible(impl, view) ||
-      serial - input->enableSerial > input->serial - input->enableSerial) {
+  PuglWaylandTextBatch* const batch =
+    puglWaylandTextBatchIsCurrent(impl, serial)
+      ? (PuglWaylandTextBatch*)malloc(sizeof(PuglWaylandTextBatch))
+      : NULL;
+  if (!batch) {
+    free(preedit);
+    free(commit);
     return;
   }
 
-  const uint64_t generation = input->generation;
-  const size_t size = preedit ? strlen(preedit.get()) : 0;
-  const bool hasRange = preedit && puglWaylandTextBoundary(preedit.get(), size, input->cursorBegin) &&
-                        puglWaylandTextBoundary(preedit.get(), size, input->cursorEnd);
-  const int32_t begin = hasRange ? input->cursorBegin : -1;
-  const int32_t end = hasRange ? input->cursorEnd : -1;
-  if (input->preeditVisible && (commit || !preedit)) {
-    input->preeditVisible = false;
-    puglWaylandDispatchTextInput(view, PUGL_TEXT_PREEDIT, "", -1, -1);
+  *batch = {NULL, preedit, commit, input->cursorBegin, input->cursorEnd, serial};
+  if (input->lastBatch) {
+    input->lastBatch->next = batch;
+  } else {
+    input->firstBatch = batch;
   }
-  if (commit && input->generation == generation) {
-    puglWaylandDispatchTextInput(view, PUGL_TEXT_COMMIT, commit.get(), -1, -1);
+  input->lastBatch = batch;
+  if (input->delivering) {
+    return;
   }
-  if (preedit && input->generation == generation) {
-    input->preeditVisible = true;
-    puglWaylandDispatchTextInput(view, PUGL_TEXT_PREEDIT, preedit.get(), begin, end);
+
+  // User callbacks can pump the Wayland queue. Finish each done batch before
+  // delivering the next, and detach it so a session reset can discard the rest.
+  input->delivering = true;
+  while (input->firstBatch) {
+    PuglWaylandTextBatch* const next = input->firstBatch;
+    input->firstBatch = next->next;
+    if (!input->firstBatch) {
+      input->lastBatch = NULL;
+    }
+    if (puglWaylandTextBatchIsCurrent(impl, next->serial)) {
+      puglWaylandDeliverTextBatch(impl, next);
+    }
+    puglWaylandFreeTextBatch(next);
   }
+  input->delivering = false;
+  // A mismatched done still delivers text, but pending cursor state waits for
+  // a done acknowledging the latest client commit.
+  puglWaylandPublishTextCursor(impl);
 }
 
 static const struct zwp_text_input_v3_listener puglWaylandTextInputListener = {
@@ -690,11 +766,8 @@ puglWaylandUpdateScale(PuglView* const view)
     impl->scale = 1.0;
   }
 
-  PuglWaylandTextInput* const textInput = &view->world->impl->textInput;
-  if (impl->scale != oldScale && textInput->active == view &&
-      puglWaylandTextInputEligible(view->world->impl, view) &&
-      puglWaylandSendTextCursor(view)) {
-    puglWaylandCommitTextInput(textInput);
+  if (impl->scale != oldScale && impl->visible) {
+    impl->textInputScalePending = true;
   }
 
   return impl->scale != oldScale || impl->bufferScale != oldBuffer;
@@ -2724,6 +2797,11 @@ puglWaylandSeatCapabilities(void* const           data,
     if (PuglView* const clear = puglWaylandResetTextInput(&impl->textInput, true)) {
       puglWaylandDispatchTextInput(clear, PUGL_TEXT_PREEDIT, "", -1, -1);
     }
+    // Text focus can remain on the surface for a virtual keyboard. Read it
+    // after the clear callback, which can stop input or destroy the view.
+    if (impl->textInput.focus) {
+      puglPlatformUpdateTextInput(impl->textInput.focus, false);
+    }
   }
 }
 
@@ -4582,8 +4660,8 @@ puglRealize(PuglView* const view)
   return puglDispatchSimpleEvent(view, PUGL_REALIZE);
 }
 
-PuglStatus
-puglUnrealize(PuglView* const view)
+static PuglStatus
+puglWaylandUnrealize(PuglView* const view, const bool notifyPreedit)
 {
   PuglInternals* const impl = view->impl;
 
@@ -4593,7 +4671,7 @@ puglUnrealize(PuglView* const view)
 
   puglWaylandCancelActivation(impl);
   impl->visible = false;
-  puglWaylandForgetTextInput(view);
+  const bool clearPreedit = puglWaylandForgetTextInput(view);
   puglWaylandForgetInput(view);
   puglDispatchSimpleEvent(view, PUGL_UNREALIZE);
 
@@ -4623,8 +4701,19 @@ puglUnrealize(PuglView* const view)
   memset(&view->lastConfigure, 0, sizeof(PuglConfigureEvent));
   memset(&impl->pendingConfigure, 0, sizeof(PuglEvent));
   memset(&impl->pendingExpose, 0, sizeof(PuglEvent));
+  impl->textInputScalePending = false;
 
+  // Send this last so the callback can release or realize the view again.
+  if (clearPreedit && notifyPreedit) {
+    puglWaylandDispatchTextInput(view, PUGL_TEXT_PREEDIT, "", -1, -1);
+  }
   return PUGL_SUCCESS;
+}
+
+PuglStatus
+puglUnrealize(PuglView* const view)
+{
+  return puglWaylandUnrealize(view, true);
 }
 
 PuglStatus
@@ -4744,7 +4833,7 @@ void
 puglFreeViewInternals(PuglView* const view)
 {
   if (view && view->impl) {
-    puglUnrealize(view);
+    puglWaylandUnrealize(view, false);
 
 #if PUGL_WAYLAND_HAVE_TIMERFD
     /* Timers live in the world and are keyed by view, so one left running here would keep a
@@ -5097,7 +5186,14 @@ puglWaylandFlushExposures(PuglWorld* const world)
        xdg_surface configure is only meaningful once per ack_configure and commit, so the batching
        stays. */
     if (configure.type) {
+      const double configuredScale = impl->scale;
       st0 = puglDispatchEvent(view, &configure);
+      if (impl->scale == configuredScale) {
+        impl->textInputScalePending = false;
+      }
+      if (world->impl->textInput.active == view) {
+        puglWaylandPublishTextCursor(world->impl);
+      }
     }
 
     if (!expose.type) {

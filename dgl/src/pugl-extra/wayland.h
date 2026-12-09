@@ -113,6 +113,15 @@ typedef struct {
   struct xkb_compose_state* composeState;
 } PuglWaylandXkb;
 
+typedef struct PuglWaylandTextBatch {
+  struct PuglWaylandTextBatch* next;
+  char* preedit;
+  char* commit;
+  int32_t cursorBegin;
+  int32_t cursorEnd;
+  uint32_t serial;
+} PuglWaylandTextBatch;
+
 typedef struct {
   struct zwp_text_input_manager_v3* manager;
   struct zwp_text_input_v3* input;
@@ -128,6 +137,10 @@ typedef struct {
   char* pendingCommit;
   int32_t cursorBegin;
   int32_t cursorEnd;
+  PuglWaylandTextBatch* firstBatch;
+  PuglWaylandTextBatch* lastBatch;
+  bool delivering;
+  bool cursorDeferred;
   bool preeditVisible;
 } PuglWaylandTextInput;
 
@@ -337,6 +350,7 @@ struct PuglInternalsImpl {
   bool visible;            ///< puglShow() called, puglHide() not called since
   bool needsRedisplay;     ///< A redraw was requested while a frame callback was pending
   bool geometryDirty;      ///< Window geometry, size or scale changed, pending a buffer commit
+  bool textInputScalePending; ///< The app has yet to see the configure for a new scale
   bool pendingServerSideDecorations; ///< Decoration mode of the next xdg_surface configure
   bool serverSideDecorations;        ///< Server-side decorations of the last xdg_surface configure
   bool decorationModeKnown;          ///< The initial decoration notification has been sent

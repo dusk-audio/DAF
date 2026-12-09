@@ -1030,6 +1030,33 @@ puglWinGetImeString(const HIMC context, const DWORD kind, int32_t* const cursor)
   return text;
 }
 
+static char*
+puglWinInsertImeChar(char* const preedit,
+                    const wchar_t character,
+                    const bool keepCaret,
+                    int32_t* const cursor)
+{
+  char utf8[4];
+  const int bytes = character ? WideCharToMultiByte(CP_UTF8, 0, &character, 1,
+                                                    utf8, sizeof(utf8), NULL, NULL) : 0;
+  const size_t length = preedit ? strlen(preedit) : 0;
+  if (!bytes || length > (size_t)(INT32_MAX - bytes)) {
+    return preedit;
+  }
+
+  const size_t position = *cursor < 0 || (size_t)*cursor > length ? length : (size_t)*cursor;
+  char* const text = (char*)realloc(preedit, length + (size_t)bytes + 1);
+  if (!text) {
+    return preedit;
+  }
+
+  memmove(text + position + bytes, text + position, length - position);
+  memcpy(text + position, utf8, (size_t)bytes);
+  text[length + bytes] = '\0';
+  *cursor = (int32_t)position + (keepCaret ? 0 : bytes);
+  return text;
+}
+
 static LRESULT
 puglWinHandleImeComposition(PuglView* const view,
                             const WPARAM wParam,
@@ -1040,12 +1067,17 @@ puglWinHandleImeComposition(PuglView* const view,
   const uint32_t generation = view->textInputGeneration;
   const HIMC context = ImmGetContext(hwnd);
   const bool hasResult = (changes & GCS_RESULTSTR) != 0;
-  const bool hasPreedit = (changes & (GCS_COMPSTR | GCS_COMPATTR | GCS_COMPCLAUSE | GCS_CURSORPOS)) != 0;
+  const bool insertChar = (changes & CS_INSERTCHAR) && !(changes & ~(CS_INSERTCHAR | CS_NOMOVECARET));
+  const bool hasPreedit = insertChar || (changes & (GCS_COMPSTR | GCS_COMPATTR | GCS_COMPCLAUSE | GCS_CURSORPOS));
   int32_t cursor = -1;
   char* const result = context && hasResult ? puglWinGetImeString(context, GCS_RESULTSTR, NULL) : NULL;
-  char* const preedit = context && hasPreedit ? puglWinGetImeString(context, GCS_COMPSTR, &cursor) : NULL;
+  char* preedit = context && hasPreedit ? puglWinGetImeString(context, GCS_COMPSTR, &cursor) : NULL;
   if (context) {
     ImmReleaseContext(hwnd, context);
+  }
+
+  if (insertChar) {
+    preedit = puglWinInsertImeChar(preedit, (wchar_t)wParam, (changes & CS_NOMOVECARET) != 0, &cursor);
   }
 
   if (hasResult && !result) {
@@ -1068,7 +1100,7 @@ puglWinHandleImeComposition(PuglView* const view,
     if (preedit) {
       view->impl->imePreedit = *preedit != '\0';
       puglWinDispatchImeText(view, PUGL_TEXT_PREEDIT, flags, preedit, cursor);
-    } else if (hasResult || !(changes & ~(CS_INSERTCHAR | CS_NOMOVECARET))) {
+    } else if (hasResult || !(changes & ~CS_NOMOVECARET)) {
       puglWinClearPreedit(view, flags);
     }
   }

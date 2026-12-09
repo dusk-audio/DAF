@@ -141,12 +141,13 @@ elif host_machine.system() == 'windows'
 
   dwmapi_dep = cc.find_library('dwmapi')
   gdi32_dep = cc.find_library('gdi32')
+  imm32_dep = cc.find_library('imm32')
   shlwapi_dep = cc.find_library('shlwapi')
   user32_dep = cc.find_library('user32')
 
   platform = 'win'
   platform_sources = files('src/win.c')
-  core_deps = [dwmapi_dep, gdi32_dep, shlwapi_dep, user32_dep]
+  core_deps = [dwmapi_dep, gdi32_dep, imm32_dep, shlwapi_dep, user32_dep]
   backend_extension = '.c'
   soversion = ''  # Avoid redundant version in DLL name
 
