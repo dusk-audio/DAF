@@ -625,6 +625,11 @@ bool puglBackendIsCurrent(PuglView* const view, const bool fallback)
     return pugl_x11::puglBackendIsCurrent(asX11(view), fallback);
 }
 
+void puglSetTextInput(PuglView* const view, const bool enabled, const PuglRect cursor)
+{
+    DGL_PUGL_FORWARD(view, puglSetTextInput, enabled, cursor);
+}
+
 void puglSetMatchingBackendForCurrentBuild(PuglView* const view, const bool externalContent)
 {
     DGL_PUGL_FORWARD(view, puglSetMatchingBackendForCurrentBuild, externalContent);

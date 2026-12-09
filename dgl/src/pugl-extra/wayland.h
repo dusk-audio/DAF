@@ -113,6 +113,24 @@ typedef struct {
   struct xkb_compose_state* composeState;
 } PuglWaylandXkb;
 
+typedef struct {
+  struct zwp_text_input_manager_v3* manager;
+  struct zwp_text_input_v3* input;
+  uint32_t managerName;
+  uint32_t seatName;
+  PuglView* focus;   ///< The view named by text-input enter, independent of keyboard enter ordering
+  PuglView* active;  ///< The view for the last committed enable
+  uint32_t serial;
+  uint32_t enableSerial;
+  uint64_t generation;
+  int32_t cursor[4];
+  char* pendingPreedit;
+  char* pendingCommit;
+  int32_t cursorBegin;
+  int32_t cursorEnd;
+  bool preeditVisible;
+} PuglWaylandTextInput;
+
 /// Key auto-repeat state, driven by a timerfd because Wayland does not repeat for us
 typedef struct {
   int       fd;    ///< timerfd, -1 when unsupported
@@ -198,6 +216,7 @@ struct PuglWorldInternalsImpl {
 
   // Keyboard
   PuglWaylandXkb       xkb;
+  PuglWaylandTextInput textInput;
   PuglWaylandKeyRepeat repeat;
   PuglMods             mods;
 

@@ -16,12 +16,14 @@
 
 #undef NDEBUG
 
+#include <algorithm>
 #include <cassert>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -84,6 +86,157 @@ static void testActivationProtocol()
         assert(destroyed == unsigned(advertised));
         wl_display_disconnect(display);
     }
+}
+
+static void testTextInputProtocol()
+{
+    ConnectionServer server(true, true, true, false, 2, 1, true);
+    auto* const world = server.connectUsing([] {
+#ifdef DGL_RUNTIME_BACKEND
+        return static_cast<wl::PuglWorld*>(DGL_NAMESPACE::puglNewWorldOnSystem(PUGL_MODULE, 0, false));
+#else
+        return DGL_NAMESPACE::puglNewWorld(PUGL_MODULE, 0);
+#endif
+    });
+    auto* const impl = world->impl;
+    auto& input = impl->textInput;
+    assert(input.input && impl->keyboard);
+    const auto sync = [&] { assert(wl_display_roundtrip_queue(impl->display, impl->queue) >= 0); };
+
+    struct Entry {
+        PuglEventType type;
+        std::string text;
+        int32_t begin;
+        int32_t end;
+    };
+    std::vector<Entry> received;
+    auto* const view = static_cast<wl::PuglView*>(DGL_NAMESPACE::puglNewView(world));
+    assert(view);
+    wl::puglSetHandle(view, &received);
+    wl::puglSetMatchingBackendForCurrentBuild(view, false);
+    assert(wl::puglSetSizeHint(view, PUGL_DEFAULT_SIZE, 400, 300) == PUGL_SUCCESS);
+    assert(wl::puglSetEventFunc(view, [](DGL_NAMESPACE::PuglView* const base, const PuglEvent* const event) {
+        auto* const log = static_cast<std::vector<Entry>*>(wl::puglGetHandle(static_cast<wl::PuglView*>(base)));
+        if (event->type == PUGL_TEXT_PREEDIT || event->type == PUGL_TEXT_COMMIT)
+            log->push_back({event->type, event->textInput.utf8, event->textInput.cursorBegin, event->textInput.cursorEnd});
+        else if (event->type == PUGL_TEXT)
+            log->push_back({event->type, event->text.string, -1, -1});
+        return PUGL_SUCCESS;
+    }) == PUGL_SUCCESS);
+    assert(wl::puglShow(view, PUGL_SHOW_PASSIVE) == PUGL_SUCCESS);
+    view->impl->scale = 2.0;
+    DGL_NAMESPACE::puglSetTextInput(view, true, {21, 42, 3, 15});
+    sync();
+    assert(!input.active && input.serial == 0U);
+
+    uint32_t textObject = 0;
+    uint32_t surfaceObject = 0;
+    for (const auto& request : server.requests())
+    {
+        if (request.type == "zwp_text_input_manager_v3" && request.opcode == ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT)
+            textObject = request.words[0];
+        if (request.type == "wl_compositor" && request.opcode == WL_COMPOSITOR_CREATE_SURFACE)
+            surfaceObject = request.words[0];
+    }
+    assert(textObject && surfaceObject);
+    const auto sendString = [&](const uint16_t opcode, const char* const string, const std::vector<uint32_t>& suffix) {
+        const size_t length = std::strlen(string) + 1U;
+        std::vector<uint32_t> words(1U + (length + 3U) / 4U);
+        words[0] = uint32_t(length);
+        std::memcpy(words.data() + 1, string, length);
+        words.insert(words.end(), suffix.begin(), suffix.end());
+        server.post(textObject, opcode, std::move(words));
+    };
+    const auto requestsForText = [&] {
+        auto requests = server.requests();
+        requests.erase(std::remove_if(requests.begin(), requests.end(), [&](const ConnectionServer::Request& request) {
+            return request.object != textObject;
+        }), requests.end());
+        return requests;
+    };
+
+    server.post(textObject, 0, {surfaceObject}); // enter can arrive before wl_keyboard.enter
+    sync();
+    assert(input.focus == view && !input.active);
+    wl::puglWaylandKeyboardEnter(impl, impl->keyboard, 1, view->impl->wlSurface, nullptr);
+    sync();
+    const auto enabled = requestsForText();
+    assert(enabled.size() == 3U && enabled[0].opcode == ZWP_TEXT_INPUT_V3_ENABLE);
+    assert(enabled[1].opcode == ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE);
+    assert((enabled[1].words == std::vector<uint32_t>{10, 21, 2, 8}));
+    assert(enabled[2].opcode == ZWP_TEXT_INPUT_V3_COMMIT);
+    const uint32_t enableSerial = input.enableSerial;
+
+    const char* const keymap =
+        "xkb_keymap { xkb_keycodes { minimum=8; maximum=255; <AC01>=38; };"
+        "xkb_types { type \"ONE_LEVEL\" { modifiers=None; map[None]=Level1; }; };"
+        "xkb_compatibility {}; xkb_symbols { key <AC01> { [ a ] }; }; };";
+    impl->xkb.keymap = xkb_keymap_new_from_string(impl->xkb.context, keymap, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    assert(impl->xkb.keymap);
+    impl->xkb.state = xkb_state_new(impl->xkb.keymap);
+    assert(impl->xkb.state);
+    wl::puglWaylandKeyboardKey(impl, impl->keyboard, 2, 0, 30, WL_KEYBOARD_KEY_STATE_PRESSED);
+    wl::puglWaylandKeyboardKey(impl, impl->keyboard, 3, 0, 30, WL_KEYBOARD_KEY_STATE_RELEASED);
+    assert(received.size() == 1U && received[0].type == PUGL_TEXT && received[0].text == "a");
+    received.clear();
+
+    DGL_NAMESPACE::puglSetTextInput(view, true, {23, 42, 3, 15});
+    assert(input.serial == enableSerial + 1U);
+    DGL_NAMESPACE::puglSetTextInput(view, true, {22, 42, 4, 15}); // same rectangle in surface coordinates
+    assert(input.serial == enableSerial + 1U);
+    sendString(2, "é猫", {2, 5});
+    sync();
+    assert(received.empty());
+    server.post(textObject, 5, {enableSerial});
+    sync();
+    assert(received.size() == 1U && received[0].type == PUGL_TEXT_PREEDIT && received[0].text == "é猫");
+    assert(received[0].begin == 2 && received[0].end == 5);
+
+    received.clear();
+    sendString(3, "猫語", {});
+    sendString(2, "é", {1, 2}); // invalid byte offset inside a code point
+    server.post(textObject, 5, {input.serial});
+    sync();
+    assert(received.size() == 3U && received[0].type == PUGL_TEXT_PREEDIT && received[0].text.empty());
+    assert(received[1].type == PUGL_TEXT_COMMIT && received[1].text == "猫語");
+    assert(received[2].type == PUGL_TEXT_PREEDIT && received[2].text == "é");
+    assert(received[2].begin == -1 && received[2].end == -1);
+
+    received.clear();
+    DGL_NAMESPACE::puglSetTextInput(view, false, {});
+    sync();
+    const auto disabled = requestsForText();
+    assert(disabled[disabled.size() - 2U].opcode == ZWP_TEXT_INPUT_V3_DISABLE);
+    assert(disabled.back().opcode == ZWP_TEXT_INPUT_V3_COMMIT);
+    assert(received.size() == 1U && received[0].type == PUGL_TEXT_PREEDIT && received[0].text.empty());
+    DGL_NAMESPACE::puglSetTextInput(view, true, {});
+    received.clear();
+    sendString(3, "stale", {});
+    server.post(textObject, 5, {enableSerial});
+    sync();
+    assert(received.empty());
+
+    sendString(2, "é", {0, 2});
+    server.post(textObject, 5, {input.serial});
+    sync();
+    assert(received.size() == 1U);
+    server.post(textObject, 1, {surfaceObject});
+    sync();
+    assert(!input.active && !input.focus);
+    assert(received.size() == 2U && received.back().type == PUGL_TEXT_PREEDIT && received.back().text.empty());
+    wl::puglFreeView(view);
+    wl::puglFreeWorld(world);
+
+    ConnectionServer borrowed(true, true, true, false, 2, 1, true);
+    wl_display* const display = borrowed.connect();
+    auto* const borrowedWorld = puglNewWorldWithWaylandDisplay(PUGL_MODULE, 0, display);
+    assert(borrowedWorld);
+    assert(!static_cast<wl::PuglWorld*>(borrowedWorld)->impl->textInput.manager);
+    puglFreeWorld(borrowedWorld);
+    assert(wl_display_roundtrip(display) >= 0);
+    for (const auto& request : borrowed.requests())
+        assert(request.type != "zwp_text_input_manager_v3");
+    wl_display_disconnect(display);
 }
 
 static void testOutputDisplays()
@@ -1284,6 +1437,7 @@ int main()
     assert(!puglGetWaylandInput(nullptr).data);
     alarm(30); // Bound a broken protocol or an accidental blocking borrowed-world update.
     testActivationProtocol();
+    testTextInputProtocol();
     testOutputDisplays();
     testManyOutputs();
     testWindowGeometryInsets();

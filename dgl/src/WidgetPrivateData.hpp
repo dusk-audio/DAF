@@ -29,6 +29,7 @@ struct Widget::PrivateData {
     Widget* const self;
     TopLevelWidget* topLevelWidget; // nulled if the top-level widget is destroyed first
     Widget* parentWidget; // nulled if the parent widget is destroyed first
+    Window* textInputWindow = nullptr;
     uint id;
     char* name;
     bool needsScaling;

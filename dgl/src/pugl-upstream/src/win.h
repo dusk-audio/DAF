@@ -47,6 +47,10 @@ struct PuglInternalsImpl {
   PuglWinDropTarget* drop; // DGL: null until the view first accepts file drops
   PuglWinFrameClock* frameClock;
   double          scaleFactor;
+  wchar_t         highSurrogate;
+  bool            imeComposing;
+  bool            imePreedit;
+  bool            imeConsumedResult;
   bool            mapped;
   bool            flashing;
   bool            mouseTracked;

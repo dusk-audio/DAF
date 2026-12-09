@@ -59,6 +59,14 @@ typedef struct {
   PuglSpan height;
 } PuglArea;
 
+/// A view-relative rectangle in backing pixels.
+typedef struct {
+  int32_t x;
+  int32_t y;
+  int32_t width;
+  int32_t height;
+} PuglRect;
+
 /**
    @}
    @defgroup pugl_events Events
@@ -96,6 +104,8 @@ typedef enum {
   PUGL_DRAG_LEAVE,     ///< File drag left the view without a drop, a #PuglDropEvent
   PUGL_DROP,           ///< Files dropped on the view, a #PuglDropEvent
   PUGL_DECORATION,     ///< Window decoration mode became known or changed
+  PUGL_TEXT_PREEDIT,   ///< Input method composition changed, a #PuglTextInputEvent
+  PUGL_TEXT_COMMIT,    ///< Input method committed text, a #PuglTextInputEvent
 } PuglEventType;
 
 /// Common flags for all event types
@@ -446,6 +456,15 @@ typedef struct {
   char           string[8]; ///< UTF-8 string
 } PuglTextEvent;
 
+/// Input method text. The UTF-8 string is valid during event delivery.
+typedef struct {
+  PuglEventType  type;        ///< #PUGL_TEXT_PREEDIT or #PUGL_TEXT_COMMIT
+  PuglEventFlags flags;
+  const char*    utf8;        ///< A null or empty preedit clears composition
+  int32_t        cursorBegin; ///< UTF-8 byte offset, or -1 if unavailable
+  int32_t        cursorEnd;   ///< UTF-8 byte offset, or -1 if unavailable
+} PuglTextInputEvent;
+
 /**
    @}
    @defgroup pugl_pointer_events Pointer Events
@@ -676,6 +695,7 @@ typedef union {
   PuglExposeEvent    expose;    ///< #PUGL_EXPOSE
   PuglKeyEvent       key;       ///< #PUGL_KEY_PRESS, #PUGL_KEY_RELEASE
   PuglTextEvent      text;      ///< #PUGL_TEXT
+  PuglTextInputEvent textInput; ///< #PUGL_TEXT_PREEDIT, #PUGL_TEXT_COMMIT
   PuglCrossingEvent  crossing;  ///< #PUGL_POINTER_IN, #PUGL_POINTER_OUT
   PuglMotionEvent    motion;    ///< #PUGL_MOTION
   PuglScrollEvent    scroll;    ///< #PUGL_SCROLL

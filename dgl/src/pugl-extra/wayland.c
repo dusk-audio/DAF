@@ -231,6 +231,263 @@ puglWaylandViewForSurface(struct wl_surface* const surface)
            : NULL;
 }
 
+// --------------------------------------------------------------------------------------------
+// Text input
+
+static void
+puglWaylandDispatchTextInput(PuglView* const view,
+                             const PuglEventType type,
+                             const char* const utf8,
+                             const int32_t begin,
+                             const int32_t end)
+{
+  PuglEvent event = {{PUGL_NOTHING, 0U}};
+  event.textInput = {type, 0U, utf8, begin, end};
+  puglDispatchEvent(view, &event);
+}
+
+static void
+puglWaylandCommitTextInput(PuglWaylandTextInput* const input)
+{
+  zwp_text_input_v3_commit(input->input);
+  ++input->serial;
+}
+
+static PuglView*
+puglWaylandResetTextInput(PuglWaylandTextInput* const input, const bool disable)
+{
+  PuglView* const clear = input->preeditVisible ? input->active : NULL;
+  if (disable && input->active && input->input) {
+    zwp_text_input_v3_disable(input->input);
+    puglWaylandCommitTextInput(input);
+  }
+  input->active = NULL;
+  ++input->generation;
+  input->preeditVisible = false;
+  free(input->pendingPreedit);
+  input->pendingPreedit = NULL;
+  free(input->pendingCommit);
+  input->pendingCommit = NULL;
+  return clear;
+}
+
+static bool
+puglWaylandTextInputEligible(const PuglWorldInternals* const impl, const PuglView* const view)
+{
+  return impl->textInput.input && view && impl->textInput.focus == view &&
+         view->impl->visible && view->textInputEnabled &&
+         (!impl->keyboard || impl->keyboardFocus == view);
+}
+
+static bool
+puglWaylandSendTextCursor(PuglView* const view)
+{
+  PuglWaylandTextInput* const input = &view->world->impl->textInput;
+  const PuglRect rect = view->textInputCursor;
+  if (!rect.width || !rect.height) {
+    return false;
+  }
+
+  const double scale = MAX(1.0, view->impl->scale);
+  const int32_t x = (int32_t)floor(rect.x / scale);
+  const int32_t y = (int32_t)floor(rect.y / scale);
+  const int32_t logical[] = {
+    x, y, (int32_t)ceil(((double)rect.x + rect.width) / scale) - x,
+          (int32_t)ceil(((double)rect.y + rect.height) / scale) - y};
+  if (!memcmp(logical, input->cursor, sizeof(logical))) {
+    return false;
+  }
+  memcpy(input->cursor, logical, sizeof(logical));
+  zwp_text_input_v3_set_cursor_rectangle(
+    input->input, logical[0], logical[1], logical[2], logical[3]);
+  return true;
+}
+
+static void
+puglPlatformUpdateTextInput(PuglView* const view, const bool PUGL_UNUSED(wasEnabled))
+{
+  PuglWorldInternals* const impl = view->world->impl;
+  PuglWaylandTextInput* const input = &impl->textInput;
+  if (!puglWaylandTextInputEligible(impl, view)) {
+    if (input->active == view && puglWaylandResetTextInput(input, true)) {
+      puglWaylandDispatchTextInput(view, PUGL_TEXT_PREEDIT, "", -1, -1);
+    }
+    return;
+  }
+
+  if (input->active != view) {
+    puglWaylandResetTextInput(input, false);
+    input->active = view;
+    memset(input->cursor, 0, sizeof(input->cursor));
+    zwp_text_input_v3_enable(input->input);
+    puglWaylandSendTextCursor(view);
+    puglWaylandCommitTextInput(input);
+    input->enableSerial = input->serial;
+  } else if (puglWaylandSendTextCursor(view)) {
+    puglWaylandCommitTextInput(input);
+  }
+}
+
+static void
+puglWaylandTextInputEnter(void* const data,
+                          struct zwp_text_input_v3* const PUGL_UNUSED(proxy),
+                          struct wl_surface* const surface)
+{
+  PuglWorldInternals* const impl = (PuglWorldInternals*)data;
+  PuglWaylandTextInput* const input = &impl->textInput;
+  PuglView* const previous = puglWaylandResetTextInput(input, false);
+  PuglView* const view = puglWaylandViewForSurface(surface);
+  input->focus = view && view->world->impl == impl ? view : NULL;
+  if (input->focus) {
+    puglPlatformUpdateTextInput(input->focus, false);
+  }
+  if (previous) {
+    puglWaylandDispatchTextInput(previous, PUGL_TEXT_PREEDIT, "", -1, -1);
+  }
+}
+
+static void
+puglWaylandTextInputLeave(void* const data,
+                          struct zwp_text_input_v3* const PUGL_UNUSED(proxy),
+                          struct wl_surface* const surface)
+{
+  PuglWorldInternals* const impl = (PuglWorldInternals*)data;
+  PuglWaylandTextInput* const input = &impl->textInput;
+  if (surface && input->focus != puglWaylandViewForSurface(surface)) {
+    return;
+  }
+  input->focus = NULL;
+  if (PuglView* const previous = puglWaylandResetTextInput(input, false)) {
+    puglWaylandDispatchTextInput(previous, PUGL_TEXT_PREEDIT, "", -1, -1);
+  }
+}
+
+static void
+puglWaylandTextInputPreedit(void* const data,
+                            struct zwp_text_input_v3* const PUGL_UNUSED(proxy),
+                            const char* const text,
+                            const int32_t begin,
+                            const int32_t end)
+{
+  PuglWaylandTextInput* const input = &((PuglWorldInternals*)data)->textInput;
+  free(input->pendingPreedit);
+  input->pendingPreedit = text && *text ? strdup(text) : NULL;
+  input->cursorBegin = begin;
+  input->cursorEnd = end;
+}
+
+static void
+puglWaylandTextInputCommit(void* const data,
+                           struct zwp_text_input_v3* const PUGL_UNUSED(proxy),
+                           const char* const text)
+{
+  PuglWaylandTextInput* const input = &((PuglWorldInternals*)data)->textInput;
+  free(input->pendingCommit);
+  input->pendingCommit = text && *text ? strdup(text) : NULL;
+}
+
+static void
+puglWaylandTextInputDelete(void* const PUGL_UNUSED(data),
+                           struct zwp_text_input_v3* const PUGL_UNUSED(proxy),
+                           const uint32_t PUGL_UNUSED(before),
+                           const uint32_t PUGL_UNUSED(after))
+{
+  // DGL does not advertise surrounding text or support editing it through the IME.
+}
+
+static bool
+puglWaylandTextBoundary(const char* const text, const size_t size, const int32_t offset)
+{
+  return offset >= 0 && (size_t)offset <= size &&
+         ((size_t)offset == size || ((uint8_t)text[offset] & 0xC0U) != 0x80U);
+}
+
+static void
+puglWaylandTextInputDone(void* const data,
+                         struct zwp_text_input_v3* const PUGL_UNUSED(proxy),
+                         const uint32_t serial)
+{
+  PuglWorldInternals* const impl = (PuglWorldInternals*)data;
+  PuglWaylandTextInput* const input = &impl->textInput;
+  // Take this batch before dispatch. A callback may stop text input, change focus
+  // or destroy the view, and a later batch must have its own strings.
+  const std::unique_ptr<char, decltype(&free)> preedit(input->pendingPreedit, free);
+  const std::unique_ptr<char, decltype(&free)> commit(input->pendingCommit, free);
+  input->pendingPreedit = NULL;
+  input->pendingCommit = NULL;
+  PuglView* const view = input->active;
+  // Cursor updates do not invalidate incoming text. A batch from before the
+  // last enable belongs to an earlier session and must not reach this view.
+  if (!puglWaylandTextInputEligible(impl, view) ||
+      serial - input->enableSerial > input->serial - input->enableSerial) {
+    return;
+  }
+
+  const uint64_t generation = input->generation;
+  const size_t size = preedit ? strlen(preedit.get()) : 0;
+  const bool hasRange = preedit && puglWaylandTextBoundary(preedit.get(), size, input->cursorBegin) &&
+                        puglWaylandTextBoundary(preedit.get(), size, input->cursorEnd);
+  const int32_t begin = hasRange ? input->cursorBegin : -1;
+  const int32_t end = hasRange ? input->cursorEnd : -1;
+  if (input->preeditVisible && (commit || !preedit)) {
+    input->preeditVisible = false;
+    puglWaylandDispatchTextInput(view, PUGL_TEXT_PREEDIT, "", -1, -1);
+  }
+  if (commit && input->generation == generation) {
+    puglWaylandDispatchTextInput(view, PUGL_TEXT_COMMIT, commit.get(), -1, -1);
+  }
+  if (preedit && input->generation == generation) {
+    input->preeditVisible = true;
+    puglWaylandDispatchTextInput(view, PUGL_TEXT_PREEDIT, preedit.get(), begin, end);
+  }
+}
+
+static const struct zwp_text_input_v3_listener puglWaylandTextInputListener = {
+  puglWaylandTextInputEnter,
+  puglWaylandTextInputLeave,
+  puglWaylandTextInputPreedit,
+  puglWaylandTextInputCommit,
+  puglWaylandTextInputDelete,
+  puglWaylandTextInputDone};
+
+static void
+puglWaylandMakeTextInput(PuglWorldInternals* const impl)
+{
+  PuglWaylandTextInput* const input = &impl->textInput;
+  if (impl->ownsDisplay && input->manager && input->seatName && !input->input) {
+    input->input = zwp_text_input_manager_v3_get_text_input(input->manager, impl->seat);
+    if (input->input &&
+        zwp_text_input_v3_add_listener(input->input, &puglWaylandTextInputListener, impl) < 0) {
+      zwp_text_input_v3_destroy(input->input);
+      input->input = NULL;
+    }
+    input->serial = 0U;
+  }
+}
+
+static PuglView*
+puglWaylandDestroyTextInput(PuglWaylandTextInput* const input)
+{
+  PuglView* const clear = puglWaylandResetTextInput(input, false);
+  input->focus = NULL;
+  if (input->input) {
+    zwp_text_input_v3_destroy(input->input);
+    input->input = NULL;
+  }
+  return clear;
+}
+
+static bool
+puglWaylandForgetTextInput(PuglView* const view)
+{
+  PuglWaylandTextInput* const input = &view->world->impl->textInput;
+  if (input->focus != view) {
+    return false;
+  }
+  input->focus = NULL;
+  return puglWaylandResetTextInput(input, true) != NULL;
+}
+
 /// Damage a whole surface, using the buffer-relative request when it is available
 static void
 puglWaylandDamageSurface(struct wl_surface* const surface,
@@ -430,6 +687,13 @@ puglWaylandUpdateScale(PuglView* const view)
 
   if (impl->scale < 1.0) {
     impl->scale = 1.0;
+  }
+
+  PuglWaylandTextInput* const textInput = &view->world->impl->textInput;
+  if (impl->scale != oldScale && textInput->active == view &&
+      puglWaylandTextInputEligible(view->world->impl, view) &&
+      puglWaylandSendTextCursor(view)) {
+    puglWaylandCommitTextInput(textInput);
   }
 
   return impl->scale != oldScale || impl->bufferScale != oldBuffer;
@@ -1990,6 +2254,9 @@ puglWaylandDispatchKey(PuglWorldInternals* const impl,
     event.key.key = puglWaylandUnshiftedCodepoint(xkb, keycode);
   }
 
+  // An active compositor IME grabs its keys before sending wl_keyboard events.
+  // Keys that still reach this listener need XKB, including on compositors that
+  // advertise text-input-v3 but have no active input method.
   const uint64_t focusGeneration = impl->focusGeneration;
   puglDispatchEvent(view, &event);
 
@@ -2156,6 +2423,9 @@ puglWaylandKeyboardEnter(void* const               data,
   PuglEvent event  = {{PUGL_FOCUS_IN, 0U}};
   event.focus.mode = PUGL_CROSSING_NORMAL;
   puglDispatchEvent(view, &event);
+  if (impl->keyboardFocus == view) {
+    puglPlatformUpdateTextInput(view, false);
+  }
 }
 
 static void
@@ -2450,6 +2720,9 @@ puglWaylandSeatCapabilities(void* const           data,
     wl_keyboard_release(impl->keyboard);
     impl->keyboard      = NULL;
     impl->keyboardFocus = NULL;
+    if (PuglView* const clear = puglWaylandResetTextInput(&impl->textInput, true)) {
+      puglWaylandDispatchTextInput(clear, PUGL_TEXT_PREEDIT, "", -1, -1);
+    }
   }
 }
 
@@ -3560,6 +3833,18 @@ puglWaylandRegistryGlobal(void* const               data,
         &wl_seat_interface,
         MIN(version, PUGL_WAYLAND_SEAT_VERSION));
       wl_seat_add_listener(impl->seat, &puglWaylandSeatListener, impl);
+      impl->textInput.seatName = name;
+      puglWaylandMakeTextInput(impl);
+    }
+
+  } else if (!strcmp(interface, zwp_text_input_manager_v3_interface.name)) {
+    /* A borrowed display shares the host's client and seat. Its own text input
+       can already be enabled, so the plug-in keeps the host or XKB text path. */
+    if (impl->ownsDisplay && !impl->textInput.manager) {
+      impl->textInput.manager = (struct zwp_text_input_manager_v3*)wl_registry_bind(
+        registry, name, &zwp_text_input_manager_v3_interface, 1U);
+      impl->textInput.managerName = name;
+      puglWaylandMakeTextInput(impl);
     }
 
   } else if (!strcmp(interface, wl_output_interface.name)) {
@@ -3626,6 +3911,24 @@ puglWaylandRegistryGlobalRemove(void* const               data,
                                 const uint32_t            name)
 {
   PuglWorldInternals* const impl = (PuglWorldInternals*)data;
+
+  PuglWaylandTextInput* const textInput = &impl->textInput;
+  if (name == textInput->managerName || name == textInput->seatName) {
+    PuglView* const clear = puglWaylandDestroyTextInput(textInput);
+    if (name == textInput->managerName) {
+      if (textInput->manager) {
+        zwp_text_input_manager_v3_destroy(textInput->manager);
+      }
+      textInput->manager = NULL;
+      textInput->managerName = 0U;
+    } else {
+      textInput->seatName = 0U;
+    }
+    if (clear) {
+      puglWaylandDispatchTextInput(clear, PUGL_TEXT_PREEDIT, "", -1, -1);
+    }
+    return;
+  }
 
   for (PuglWaylandOutput** link = &impl->outputs; *link; link = &(*link)->next) {
     PuglWaylandOutput* const out = *link;
@@ -3738,6 +4041,10 @@ puglWaylandDestroyWorldInternals(PuglWorldInternals* const impl)
     } else {
       wl_keyboard_destroy(impl->keyboard);
     }
+  }
+  puglWaylandDestroyTextInput(&impl->textInput);
+  if (impl->textInput.manager) {
+    zwp_text_input_manager_v3_destroy(impl->textInput.manager);
   }
   if (impl->pointer && !impl->hostManagedInput) {
     if (wl_pointer_get_version(impl->pointer) >=
@@ -4285,6 +4592,7 @@ puglUnrealize(PuglView* const view)
 
   puglWaylandCancelActivation(impl);
   impl->visible = false;
+  puglWaylandForgetTextInput(view);
   puglWaylandForgetInput(view);
   puglDispatchSimpleEvent(view, PUGL_UNREALIZE);
 
@@ -4373,6 +4681,7 @@ puglHide(PuglView* const view)
   puglWaylandCancelAnimationFrame(impl);
   impl->hasPresented = false;
   impl->visible = false;
+  const bool clearPreedit = puglWaylandForgetTextInput(view);
   puglWaylandForgetInput(view);
   if (view->world->impl->activationSource == view) {
     view->world->impl->activationSource = NULL;
@@ -4397,6 +4706,9 @@ puglHide(PuglView* const view)
 
   puglWaylandQueueConfigure(view);
 
+  if (clearPreedit) {
+    puglWaylandDispatchTextInput(view, PUGL_TEXT_PREEDIT, "", -1, -1);
+  }
   return PUGL_SUCCESS;
 }
 

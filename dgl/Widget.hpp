@@ -154,6 +154,15 @@ public:
 #endif
     };
 
+    /** Text from the current input-method session. The string is valid during onTextInput(). */
+    struct TextInputEvent {
+        /** True for a composition preview, false for committed text. An empty preview clears it. */
+        bool preedit;
+        const char* text;
+        /** UTF-8 byte offsets of the preview cursor or selection, or -1 when unavailable. */
+        int32_t cursorBegin, cursorEnd;
+    };
+
    /**
       Mouse press or release event.
       @see onMouse
@@ -444,6 +453,18 @@ public:
     */
     virtual bool wantsKeyboardFocus();
 
+    /**
+      Start a text-input session on this widget, or update its cursor rectangle.
+      The rectangle uses logical window coordinates with a top-left origin.
+      The window must have keyboard focus for its input method to receive keys.
+      A window has one session at a time. Starting a new one cancels the previous one.
+      During the session this widget receives keyboard events and committed text.
+      @return True if this widget now owns the window's text-input session.
+    */
+    bool startTextInput(const Rectangle<int>& cursor);
+    void stopTextInput();
+    bool isTextInputActive() const noexcept;
+
     DAF_DEPRECATED_BY("getApp()")
     Application& getParentApp() const noexcept { return getApp(); }
 
@@ -467,6 +488,9 @@ protected:
       @return True to stop event propagation, false otherwise.
     */
     virtual bool onCharacterInput(const CharacterInputEvent&);
+
+    /** Receives input-method previews and commits while this widget owns the session. */
+    virtual void onTextInput(const TextInputEvent&) {}
 
    /**
       A function called when a mouse button is pressed or released.
@@ -527,6 +551,7 @@ private:
     PrivateData* const pData;
     friend class SubWidget;
     friend class TopLevelWidget;
+    friend class Window;
 
     DAF_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(Widget)
 };

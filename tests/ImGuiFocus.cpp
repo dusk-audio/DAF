@@ -6,6 +6,7 @@
 #include "ImGuiNativeCursor.hpp"
 
 #include <cstdio>
+#include <cstring>
 
 namespace
 {
@@ -50,6 +51,15 @@ public:
         onCharacterInput(event);
     }
 
+    void textInput(bool preedit, const char* text, int begin = -1, int end = -1)
+    {
+        onTextInput(TextInputEvent{preedit, text, begin, end});
+    }
+
+    bool textField = false;
+    bool focusTextField = false;
+    char text[128] = {};
+
     void mouse(bool pressed)
     {
         MouseEvent event;
@@ -76,6 +86,18 @@ private:
     State state;
     void onImGuiDisplay() override
     {
+        if (textField)
+        {
+            ImGui::Begin("Text entry");
+            if (focusTextField)
+            {
+                ImGui::SetKeyboardFocusHere();
+                focusTextField = false;
+            }
+            ImGui::InputText("Input", text, sizeof(text));
+            ImGui::End();
+        }
+
         const auto& io = ImGui::GetIO();
         state.ctrl = io.KeyCtrl;
         state.shift = io.KeyShift;
@@ -106,6 +128,31 @@ int main()
     const unsigned int modifiers[] = {DGL::kModifierControl, DGL::kModifierShift,
         DGL::kModifierAlt, DGL::kModifierSuper,
         DGL::kModifierControl | DGL::kModifierShift | DGL::kModifierAlt | DGL::kModifierSuper};
+    {
+        Harness view(window);
+        view.textField = true;
+        view.focusTextField = true;
+        for (unsigned i = 0; i < 4 && !view.isTextInputActive(); ++i)
+            view.frame();
+        check(view.isTextInputActive(), "an active ImGui field starts a DGL text-input session");
+
+        const char* const composed = "\xe6\x97\xa5\xe6\x9c\xac\xf0\x9f\x8e\xb9";
+        view.textInput(true, composed, 3, 6);
+        view.frame();
+        check(view.text[0] == '\0', "preedit leaves the committed text buffer untouched");
+        view.textInput(false, composed);
+        view.frame();
+        check(std::strcmp(view.text, composed) == 0, "a whole UTF-8 commit reaches InputText");
+
+        DGL::SubWidget child(&view);
+        check(child.startTextInput({10, 20, 1, 16}), "a second widget takes the text-input session");
+        view.frame();
+        check(child.isTextInputActive() && !view.isTextInputActive(),
+              "an existing ImGui field does not reclaim a session from its new owner");
+        static_cast<DGL::Widget&>(view).hide();
+        check(!child.isTextInputActive(), "hiding a parent stops its descendant's text-input session");
+        check(!child.startTextInput({10, 20, 1, 16}), "a hidden widget cannot start text input");
+    }
     {
         Harness view(window);
         view.frame();

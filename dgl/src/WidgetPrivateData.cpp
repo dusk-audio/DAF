@@ -275,6 +275,7 @@ TopLevelWidget* Widget::PrivateData::findTopLevelWidget(Widget* const pw)
 
 void Widget::PrivateData::clearTopLevelWidget(Widget* const w)
 {
+    w->stopTextInput();
     PrivateData* const pData(w->pData);
     pData->topLevelWidget = nullptr;
 

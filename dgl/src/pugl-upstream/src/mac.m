@@ -405,13 +405,22 @@ dispatchCurrentChildViewConfiguration(PuglView* const view)
 
 @end
 
+enum PuglMacKeyUp : uint8_t {
+  PUGL_MAC_KEY_UP_NORMAL,
+  PUGL_MAC_KEY_UP_IN_VIEW,
+  PUGL_MAC_KEY_UP_SUPPRESSED,
+};
+
 @implementation PuglWrapperView {
 @public
   PuglView*                  puglview;
   NSTrackingArea*            trackingArea;
   NSMutableAttributedString* markedText;
+  NSRange                    markedSelection;
   NSMutableDictionary*       userTimers;
   struct PuglMacDropTarget*  dropTarget;
+  bool                       discardingTextInput;
+  PuglMacKeyUp               imeKeyUps[256];
   bool                       reshaped;
 }
 
@@ -504,6 +513,16 @@ dispatchCurrentChildViewConfiguration(PuglView* const view)
 - (BOOL)acceptsFirstResponder
 {
   return puglview != NULL;
+}
+
+- (BOOL)resignFirstResponder
+{
+  if (![super resignFirstResponder]) {
+    return NO;
+  }
+
+  [self loseTextInputFocus];
+  return YES;
 }
 
 - (BOOL)acceptsFirstMouse:(NSEvent*)event
@@ -883,6 +902,19 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
   puglDispatchEvent(puglview, &scrollEvent);
 }
 
+- (BOOL)handleTextInputEvent:(NSEvent*)event keyUp:(PuglMacKeyUp)keyUp
+{
+  [self retain];
+  const BOOL handled = [[self inputContext] handleEvent:event];
+  const unsigned code = [event keyCode];
+  if (puglview && handled && ![event isARepeat] && code < sizeof(imeKeyUps)) {
+    imeKeyUps[code] = keyUp;
+  }
+  const BOOL stop = handled || !puglview;
+  [self release];
+  return stop;
+}
+
 - (void)keyDown:(NSEvent*)event
 {
   if (!puglview) {
@@ -890,6 +922,12 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
   }
 
   if (puglview->hints[PUGL_IGNORE_KEY_REPEAT] && [event isARepeat]) {
+    return;
+  }
+
+  const bool composing = puglview->textInputEnabled && [self hasMarkedText];
+  // Let the IME handle candidate navigation and editing before widgets or the host see them.
+  if (composing && [self handleTextInputEvent:event keyUp:PUGL_MAC_KEY_UP_SUPPRESSED]) {
     return;
   }
 
@@ -919,12 +957,17 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
   if (!puglview) {
     return;
   }
+  if (puglview->textInputEnabled && !composing && !spec &&
+      !(ev.state & (PUGL_MOD_CTRL | PUGL_MOD_SUPER)) &&
+      [self handleTextInputEvent:event keyUp:PUGL_MAC_KEY_UP_IN_VIEW]) {
+    return;
+  }
   if (status == PUGL_UNSUPPORTED && puglview->parent) {
     [[self nextResponder] keyDown:event];
     return;
   }
 
-  if (!spec) {
+  if (!spec && !composing && !puglview->textInputEnabled) {
     [self interpretKeyEvents:@[event]];
   }
 }
@@ -932,6 +975,15 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
 - (void)keyUp:(NSEvent*)event
 {
   if (!puglview) {
+    return;
+  }
+
+  const unsigned keyCode = [event keyCode];
+  const PuglMacKeyUp keyUp = keyCode < sizeof(imeKeyUps) ? imeKeyUps[keyCode] : PUGL_MAC_KEY_UP_NORMAL;
+  if (keyCode < sizeof(imeKeyUps)) {
+    imeKeyUps[keyCode] = PUGL_MAC_KEY_UP_NORMAL;
+  }
+  if (keyUp == PUGL_MAC_KEY_UP_SUPPRESSED) {
     return;
   }
 
@@ -961,7 +1013,7 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
   if (!puglview) {
     return;
   }
-  if (status == PUGL_UNSUPPORTED && puglview->parent) {
+  if (status == PUGL_UNSUPPORTED && puglview->parent && keyUp == PUGL_MAC_KEY_UP_NORMAL) {
     [[self nextResponder] keyUp:event];
   }
 }
@@ -973,31 +1025,122 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
 
 - (NSRange)markedRange
 {
-  return (([markedText length] > 0) ? NSMakeRange(0, [markedText length] - 1)
-                                    : NSMakeRange(NSNotFound, 0));
+  const NSUInteger length = [markedText length];
+  return length ? NSMakeRange(0, length) : NSMakeRange(NSNotFound, 0);
 }
 
 - (NSRange)selectedRange
 {
+  if ([self hasMarkedText]) {
+    return markedSelection;
+  }
+  if (puglview && puglview->textInputEnabled) {
+    return NSMakeRange(0, 0);
+  }
   return NSMakeRange(NSNotFound, 0);
+}
+
+static NSRange
+puglMacClipTextRange(const NSRange range, const NSUInteger length)
+{
+  if (range.location == NSNotFound) {
+    return NSMakeRange(NSNotFound, 0);
+  }
+
+  const NSUInteger start = MIN(range.location, length);
+  return NSMakeRange(start, MIN(range.length, length - start));
+}
+
+static int32_t
+puglMacUtf8Offset(NSString* const text, NSUInteger offset)
+{
+  if (offset == NSNotFound) {
+    return -1;
+  }
+  if (offset && offset < [text length] &&
+      CFStringIsSurrogateLowCharacter([text characterAtIndex:offset]) &&
+      CFStringIsSurrogateHighCharacter([text characterAtIndex:offset - 1])) {
+    --offset;
+  }
+
+  const NSUInteger bytes = [[text substringToIndex:offset] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+  return bytes <= INT32_MAX ? (int32_t)bytes : -1;
+}
+
+static void
+puglMacSendTextInput(PuglView* const view, PuglEventType type,
+                     NSString* const text, const NSRange selection)
+{
+  const char* const chars = [text UTF8String];
+  if (!chars) {
+    return;
+  }
+
+  // The callback may replace the marked string or destroy the view.
+  const std::string utf8(chars);
+  const int32_t begin = puglMacUtf8Offset(text, selection.location);
+  const int32_t end = begin >= 0 ? puglMacUtf8Offset(text, NSMaxRange(selection)) : -1;
+  PuglEvent event;
+  event.textInput = {type, 0U, utf8.c_str(), end >= 0 ? begin : -1, end};
+  puglDispatchEvent(view, &event);
 }
 
 - (void)setMarkedText:(id)string
         selectedRange:(NSRange)selected
      replacementRange:(NSRange)replacement
 {
-  (void)selected;
   (void)replacement;
-  [markedText release];
-  markedText =
+  if (!puglview || discardingTextInput) {
+    return;
+  }
+
+  NSMutableAttributedString* const nextMark =
     ([(NSObject*)string isKindOfClass:[NSAttributedString class]]
        ? [[NSMutableAttributedString alloc] initWithAttributedString:string]
-       : [[NSMutableAttributedString alloc] initWithString:string]);
+       : [[NSMutableAttributedString alloc] initWithString:string ? string : @""]);
+  [markedText release];
+  markedText = nextMark;
+  markedSelection = puglMacClipTextRange(selected, [markedText length]);
+  if (puglview->textInputEnabled) {
+    puglMacSendTextInput(puglview, PUGL_TEXT_PREEDIT, [markedText string],
+                         [markedText length] ? markedSelection : NSMakeRange(NSNotFound, 0));
+  }
 }
 
 - (void)unmarkText
 {
+  const bool hadMark = [self hasMarkedText];
   [[markedText mutableString] setString:@""];
+  markedSelection = NSMakeRange(NSNotFound, 0);
+  if (hadMark && puglview && puglview->textInputEnabled) {
+    puglMacSendTextInput(puglview, PUGL_TEXT_PREEDIT, @"", markedSelection);
+  }
+}
+
+- (void)cancelTextInput:(BOOL)notify
+{
+  if (![self hasMarkedText]) {
+    return;
+  }
+
+  [self retain];
+  discardingTextInput = true;
+  [[markedText mutableString] setString:@""];
+  markedSelection = NSMakeRange(NSNotFound, 0);
+  [[self inputContext] discardMarkedText];
+  discardingTextInput = false;
+  if (notify && puglview && puglview->textInputEnabled) {
+    puglMacSendTextInput(puglview, PUGL_TEXT_PREEDIT, @"", markedSelection);
+  }
+  [self release];
+}
+
+- (void)loseTextInputFocus
+{
+  memset(imeKeyUps, 0, sizeof(imeKeyUps));
+  if (puglview && puglview->textInputEnabled) {
+    [self cancelTextInput:YES];
+  }
 }
 
 - (NSArray*)validAttributesForMarkedText
@@ -1009,25 +1152,44 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
                                                actualRange:
                                                  (NSRangePointer)actual
 {
-  (void)range;
-  (void)actual;
-  return nil;
+  const NSRange overlap = puglMacClipTextRange(range, [markedText length]);
+  const bool available = overlap.location != NSNotFound && overlap.length;
+  if (actual) {
+    *actual = available ? overlap : NSMakeRange(NSNotFound, 0);
+  }
+  return available ? [markedText attributedSubstringFromRange:overlap] : nil;
 }
 
 - (NSUInteger)characterIndexForPoint:(NSPoint)point
 {
-  (void)point;
-  return 0;
+  const NSRange selection = [self selectedRange];
+  if (selection.location != NSNotFound &&
+      NSPointInRect(point, [self firstRectForCharacterRange:selection actualRange:NULL])) {
+    return selection.location;
+  }
+  return NSNotFound;
 }
 
 - (NSRect)firstRectForCharacterRange:(NSRange)range
                          actualRange:(NSRangePointer)actual
 {
-  (void)range;
-  (void)actual;
+  NSWindow* const window = [self window];
+  if (!puglview || !window) {
+    if (actual) {
+      *actual = NSMakeRange(NSNotFound, 0);
+    }
+    return NSZeroRect;
+  }
 
-  const NSRect frame = [self bounds];
-  return NSMakeRect(frame.origin.x, frame.origin.y, 0.0, 0.0);
+  if (actual) {
+    *actual = puglMacClipTextRange(range, [markedText length]);
+  }
+  const PuglRect caret = puglview->textInputCursor;
+  const NSRect points = puglview->textInputEnabled
+                         ? nsRectToPoints(puglview, NSMakeRect(caret.x, caret.y, caret.width, caret.height))
+                         : NSZeroRect;
+  // The flipped wrapper's coordinates are relative to the DGL content, including when embedded.
+  return [window convertRectToScreen:[self convertRect:points toView:nil]];
 }
 
 - (void)doCommandBySelector:(SEL)selector
@@ -1037,7 +1199,7 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
 
 - (void)insertText:(id)string replacementRange:(NSRange)replacement
 {
-  if (!puglview) {
+  if (!puglview || discardingTextInput) {
     return;
   }
 
@@ -1049,20 +1211,31 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
        ? [(NSAttributedString*)string string]
        : (NSString*)string);
 
+  if (puglview->textInputEnabled) {
+    NSString* const committed = [characters copy];
+    if ([committed length]) {
+      [[markedText mutableString] setString:@""];
+      markedSelection = NSMakeRange(NSNotFound, 0);
+      puglMacSendTextInput(puglview, PUGL_TEXT_COMMIT, committed, NSMakeRange(NSNotFound, 0));
+    } else {
+      [self unmarkText];
+    }
+    [committed release];
+    return;
+  }
+
+  const char* const chars = [characters UTF8String];
+  const std::string utf8(chars ? chars : "");
+  [self unmarkText];
   const NSPoint wloc = [self eventLocation:event];
   const NSPoint rloc = [NSEvent mouseLocation];
-  for (size_t i = 0; i < [characters length]; ++i) {
-    const uint32_t code    = [characters characterAtIndex:i];
-    char           utf8[8] = {0};
-    NSUInteger     len     = 0;
-
-    [characters getBytes:utf8
-               maxLength:sizeof(utf8)
-              usedLength:&len
-                encoding:NSUTF8StringEncoding
-                 options:0
-                   range:NSMakeRange(i, i + 1)
-          remainingRange:nil];
+  [self retain];
+  for (size_t offset = 0; offset < utf8.size();) {
+    const char* const bytes = utf8.c_str() + offset;
+    size_t length = 1;
+    while ((uint8_t(bytes[length]) & 0xC0U) == 0x80U) {
+      ++length;
+    }
 
     PuglTextEvent ev = {
       PUGL_TEXT,
@@ -1074,19 +1247,21 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
       [[NSScreen mainScreen] frame].size.height - rloc.y,
       getModifiers(event),
       [event keyCode],
-      code,
+      puglDecodeUTF8((const uint8_t*)bytes),
       { 0, 0, 0, 0, 0, 0, 0, 0 },
     };
 
-    memcpy(ev.string, utf8, len);
+    memcpy(ev.string, bytes, length);
+    offset += length;
 
     PuglEvent textEvent;
     textEvent.text = ev;
     puglDispatchEvent(puglview, &textEvent);
     if (!puglview) {
-      return;
+      break;
     }
   }
+  [self release];
 }
 
 static bool
@@ -1341,7 +1516,12 @@ flagDiffers(const uint32_t lhs, const uint32_t rhs, const uint32_t mask)
   PuglEvent ev  = {{PUGL_FOCUS_OUT, 0U}};
   ev.focus.mode = PUGL_CROSSING_NORMAL;
   if (window && window->puglview) {
-    puglDispatchEvent(window->puglview, &ev);
+    [self retain];
+    [window->puglview->impl->wrapperView loseTextInputFocus];
+    if (window && window->puglview) {
+      puglDispatchEvent(window->puglview, &ev);
+    }
+    [self release];
   }
 }
 
@@ -1468,6 +1648,24 @@ puglMacDetachWindow(PuglWindow* const window)
     [window->puglDelegate autorelease];
     window->puglDelegate = nil;
   }
+}
+
+static void
+puglPlatformUpdateTextInput(PuglView* const view, const bool wasEnabled)
+{
+  const PuglMacAutoreleaseScope pool;
+  PuglWrapperView* const wrapper = [view->impl->wrapperView retain];
+  if (!wrapper) {
+    return;
+  }
+
+  if (wasEnabled != view->textInputEnabled) {
+    [wrapper cancelTextInput:NO];
+  }
+  if (wrapper->puglview && wrapper->puglview->textInputEnabled) {
+    [[wrapper inputContext] invalidateCharacterCoordinates];
+  }
+  [wrapper release];
 }
 
 static PuglWorldInternals* puglMacPrograms;
@@ -2783,6 +2981,15 @@ puglUpdate(PuglWorld* world, const double timeout)
         const bool focused = puglHasFocus(view);
         if (focused != view->impl->lastDispatchedFocus) {
           view->impl->lastDispatchedFocus = focused;
+          if (!focused) {
+            PuglWrapperView* const wrapper = [view->impl->wrapperView retain];
+            [wrapper loseTextInputFocus];
+            const bool attached = wrapper->puglview == view;
+            [wrapper release];
+            if (!attached) {
+              continue;
+            }
+          }
           PuglEvent ev = {{focused ? PUGL_FOCUS_IN : PUGL_FOCUS_OUT, 0U}};
           ev.focus.mode = PUGL_CROSSING_NORMAL;
           puglDispatchEvent(view, &ev);

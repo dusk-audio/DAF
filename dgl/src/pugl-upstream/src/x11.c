@@ -925,6 +925,120 @@ puglGetAncestorCenter(const PuglView* const view)
   return center;
 }
 
+static XPoint
+getXimSpot(const PuglView* const view)
+{
+  const int64_t x = view->textInputCursor.x;
+  const int64_t y = (int64_t)view->textInputCursor.y + view->textInputCursor.height;
+  const XPoint spot = {
+    (short)(x < SHRT_MIN ? SHRT_MIN : x > SHRT_MAX ? SHRT_MAX : x),
+    (short)(y < SHRT_MIN ? SHRT_MIN : y > SHRT_MAX ? SHRT_MAX : y)
+  };
+  return spot;
+}
+
+static void
+destroyXimContext(PuglView* const view)
+{
+  PuglInternals* const impl = view->impl;
+  if (impl->xic) {
+    XDestroyIC(impl->xic);
+    impl->xic = NULL;
+  }
+  if (impl->xicFont) {
+    XFreeFontSet(view->world->impl->display, impl->xicFont);
+    impl->xicFont = NULL;
+  }
+}
+
+static void
+createXimContext(PuglView* const view)
+{
+  PuglInternals* const impl = view->impl;
+  XIM const xim = view->world->impl->xim;
+  if (!xim) {
+    return;
+  }
+
+  if (view->textInputEnabled) {
+    XIMStyles* styles = NULL;
+    if (!XGetIMValues(xim, XNQueryInputStyle, &styles, (char*)NULL) && styles) {
+      XIMStyle style = 0;
+      for (unsigned i = 0; i < styles->count_styles; ++i) {
+        const XIMStyle offered = styles->supported_styles[i];
+        if (offered == (XIMPreeditPosition | XIMStatusNothing) ||
+            offered == (XIMPreeditPosition | XIMStatusNone)) {
+          style = offered;
+          break;
+        }
+      }
+      XFree(styles);
+
+      if (style) {
+        char** missing = NULL;
+        int missingCount = 0;
+        char* defaultString = NULL;
+        impl->xicFont = XCreateFontSet(view->world->impl->display, "fixed",
+                                       &missing, &missingCount, &defaultString);
+        if (missing) {
+          XFreeStringList(missing);
+        }
+        if (impl->xicFont) {
+          XPoint spot = getXimSpot(view);
+          XVaNestedList attributes = XVaCreateNestedList(0, XNSpotLocation, &spot,
+                                                        XNFontSet, impl->xicFont, (char*)NULL);
+          if (attributes) {
+            impl->xic = XCreateIC(xim, XNInputStyle, style,
+                                  XNClientWindow, impl->win, XNFocusWindow, impl->win,
+                                  XNPreeditAttributes, attributes, (char*)NULL);
+            XFree(attributes);
+          }
+          if (!impl->xic) {
+            destroyXimContext(view);
+          }
+        }
+      }
+    }
+  }
+
+  if (!impl->xic) {
+    impl->xic = XCreateIC(xim, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                          XNClientWindow, impl->win, XNFocusWindow, impl->win, (char*)NULL);
+  }
+  if (impl->xic) {
+    Display* const display = view->world->impl->display;
+    unsigned long eventMask = 0;
+    XWindowAttributes attributes;
+    if (!XGetICValues(impl->xic, XNFilterEvents, &eventMask, (char*)NULL) &&
+        XGetWindowAttributes(display, impl->win, &attributes)) {
+      XSelectInput(display, impl->win, attributes.your_event_mask | (long)eventMask);
+    }
+    if (impl->xicFocused) {
+      XSetICFocus(impl->xic);
+    }
+  }
+}
+
+static void
+puglPlatformUpdateTextInput(PuglView* const view, const bool wasEnabled)
+{
+  PuglInternals* const impl = view->impl;
+  if (!impl->win) {
+    return;
+  }
+  if (view->textInputEnabled != wasEnabled) {
+    destroyXimContext(view);
+    createXimContext(view);
+  } else if (view->textInputEnabled && impl->xic && impl->xicFont) {
+    XPoint spot = getXimSpot(view);
+    XVaNestedList attributes = XVaCreateNestedList(0, XNSpotLocation, &spot, (char*)NULL);
+    if (attributes) {
+      XSetICValues(impl->xic, XNPreeditAttributes, attributes, (char*)NULL);
+      XFree(attributes);
+    }
+  }
+}
+
 PuglStatus
 puglRealize(PuglView* const view)
 {
@@ -1063,17 +1177,7 @@ puglRealize(PuglView* const view)
   Atom protocols[] = {atoms->NET_WM_PING, atoms->WM_DELETE_WINDOW};
   XSetWMProtocols(display, impl->win, protocols, (parent == root) ? 2 : 1);
 
-  // Create input context
-  if (world->impl->xim) {
-    impl->xic = XCreateIC(world->impl->xim,
-                          XNInputStyle,
-                          XIMPreeditNothing | XIMStatusNothing,
-                          XNClientWindow,
-                          impl->win,
-                          XNFocusWindow,
-                          impl->win,
-                          (XIM)0);
-  }
+  createXimContext(view);
 
   st = puglDispatchSimpleEvent(view, PUGL_REALIZE);
 
@@ -1128,10 +1232,8 @@ puglUnrealize(PuglView* const view)
   // A drag over the window gets its refusals while the window still exists
   puglX11DropDetach(view);
 
-  if (impl->xic) {
-    XDestroyIC(impl->xic);
-    impl->xic = None;
-  }
+  destroyXimContext(view);
+  impl->xicFocused = false;
 
   if (view->backend) {
     view->backend->destroy(view);
@@ -1283,24 +1385,26 @@ keySymToSpecial(const KeySym sym)
 }
 
 static int
-lookupString(XIC xic, XEvent* const xevent, char* const str, KeySym* const sym)
+lookupString(XIC xic, XKeyEvent* const key, char* const str, const int capacity,
+             KeySym* const sym, Status* const status)
 {
-  Status status = 0;
-
 #ifdef X_HAVE_UTF8_STRING
-  const int n = Xutf8LookupString(xic, &xevent->xkey, str, 7, sym, &status);
+  return Xutf8LookupString(xic, key, str, capacity, sym, status);
 #else
-  const int n = XmbLookupString(xic, &xevent->xkey, str, 7, sym, &status);
+  return XmbLookupString(xic, key, str, capacity, sym, status);
 #endif
-
-  return status == XBufferOverflow ? 0 : n;
 }
 
 static void
-translateKey(PuglView* const view, XEvent* const xevent, PuglEvent* const event)
+translateKey(PuglView* const view, XEvent* const xevent, PuglEvent* const event,
+             char* const text, const int capacity, char** const longText)
 {
   const unsigned state  = xevent->xkey.state;
   const bool     filter = XFilterEvent(xevent, None);
+  if (filter && view->textInputEnabled) {
+    event->type = PUGL_NOTHING;
+    return;
+  }
 
   event->key.keycode = xevent->xkey.keycode;
 
@@ -1320,22 +1424,42 @@ translateKey(PuglView* const view, XEvent* const xevent, PuglEvent* const event)
     event->key.key = (PuglKey)puglDecodeUTF8((const uint8_t*)ustr);
   }
 
-  if (xevent->type == KeyPress && !filter && (!special || ufound > 0) &&
+  if (xevent->type == KeyPress && !filter && (view->textInputEnabled || !special || ufound > 0) &&
       view->impl->xic) {
     // Lookup shifted key for possible text event
     xevent->xkey.state = state;
 
-    char      sstr[8] = PUGL_INIT_STRUCT;
-    const int sfound  = lookupString(view->impl->xic, xevent, sstr, &sym);
-    if (sfound > 0) {
+    Status status = 0;
+    const int available = view->textInputEnabled ? capacity : 7;
+    int length = lookupString(view->impl->xic, &xevent->xkey, text, available, &sym, &status);
+    char* commit = text;
+    if (view->textInputEnabled && status == XBufferOverflow && length > 0 && length < INT_MAX) {
+      *longText = (char*)malloc((size_t)length + 1);
+      if (!*longText) {
+        return;
+      }
+      commit = *longText;
+      length = lookupString(view->impl->xic, &xevent->xkey, commit, length, &sym, &status);
+    }
+    if (length > 0 && (status == XLookupChars || status == XLookupBoth)) {
+      commit[length] = '\0';
+      if (view->textInputEnabled) {
+        // XIM also sends synthetic key presses with keycode zero for committed strings.
+        if (xevent->xkey.keycode == 0) {
+          event->type = PUGL_NOTHING;
+        }
+        return;
+      }
+
       // Dispatch key event now
       puglDispatchEvent(view, event);
 
       // "Return" a text event in its place
       event->text.type      = PUGL_TEXT;
-      event->text.character = puglDecodeUTF8((const uint8_t*)sstr);
-      memcpy(event->text.string, sstr, sizeof(sstr));
+      event->text.character = puglDecodeUTF8((const uint8_t*)text);
+      memcpy(event->text.string, text, sizeof(event->text.string));
     }
+    commit[0] = '\0';
   }
 }
 
@@ -1654,7 +1778,8 @@ translatePropertyNotify(PuglView* const view, const XEvent* const nativeEvent)
 }
 
 static PuglEvent
-translateEvent(PuglView* const view, XEvent xevent)
+translateEvent(PuglView* const view, XEvent xevent,
+               char* const text, const int capacity, char** const longText)
 {
   PuglEvent event = {{PUGL_NOTHING, 0U}};
   event.any.flags = xevent.xany.send_event ? PUGL_IS_SEND_EVENT : 0;
@@ -1788,7 +1913,7 @@ translateEvent(PuglView* const view, XEvent xevent)
     event.key.xRoot = xevent.xkey.x_root;
     event.key.yRoot = xevent.xkey.y_root;
     event.key.state = translateModifiers(xevent.xkey.state);
-    translateKey(view, &xevent, &event);
+    translateKey(view, &xevent, &event, text, capacity, longText);
     break;
   case EnterNotify:
   case LeaveNotify:
@@ -2350,6 +2475,11 @@ dispatchX11Events(PuglWorld* const world)
 
     handleX11DisplayEvent(world->impl, &xevent);
 
+    // XIM servers also send protocol messages which are not key events.
+    if (xevent.type != KeyPress && xevent.type != KeyRelease && XFilterEvent(&xevent, None)) {
+      continue;
+    }
+
     if (handleTimerEvent(world, xevent)) {
       continue;
     }
@@ -2390,7 +2520,11 @@ dispatchX11Events(PuglWorld* const world)
     }
 
     // Translate X11 event to Pugl event
-    const PuglEvent event = translateEvent(view, xevent);
+    char text[64] = PUGL_INIT_STRUCT;
+    char* longText = NULL;
+    const uint32_t inputGeneration = view->textInputGeneration;
+    const bool textInputEnabled = view->textInputEnabled;
+    const PuglEvent event = translateEvent(view, xevent, text, (int)sizeof(text) - 1, &longText);
 
     switch (event.type) {
     case PUGL_EXPOSE:
@@ -2399,6 +2533,7 @@ dispatchX11Events(PuglWorld* const world)
       break;
     case PUGL_FOCUS_IN:
       // Set the input context focus, then let the application know as well
+      view->impl->xicFocused = true;
       if (view->impl->xic) {
         XSetICFocus(view->impl->xic);
       }
@@ -2406,7 +2541,18 @@ dispatchX11Events(PuglWorld* const world)
       break;
     case PUGL_FOCUS_OUT:
       // Unset the input context focus, then let the application know as well
+      view->impl->xicFocused = false;
       if (view->impl->xic) {
+        if (view->textInputEnabled && event.focus.mode == PUGL_CROSSING_NORMAL) {
+#ifdef X_HAVE_UTF8_STRING
+          char* const discarded = Xutf8ResetIC(view->impl->xic);
+#else
+          char* const discarded = XmbResetIC(view->impl->xic);
+#endif
+          if (discarded) {
+            XFree(discarded);
+          }
+        }
         XUnsetICFocus(view->impl->xic);
       }
       st = puglDispatchEvent(view, &event);
@@ -2416,6 +2562,17 @@ dispatchX11Events(PuglWorld* const world)
       st = puglDispatchEvent(view, &event);
       break;
     }
+
+    const char* const commit = longText ? longText : text;
+    if (!st && textInputEnabled && commit[0] && findView(world, xevent.xany.window) == view &&
+        inputGeneration == view->textInputGeneration) {
+      PuglEvent input = PUGL_INIT_STRUCT;
+      input.textInput.type = PUGL_TEXT_COMMIT;
+      input.textInput.utf8 = commit;
+      input.textInput.cursorBegin = input.textInput.cursorEnd = -1;
+      st = puglDispatchEvent(view, &input);
+    }
+    free(longText);
   }
 
   return st;

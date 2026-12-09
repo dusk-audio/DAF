@@ -43,10 +43,11 @@ public:
 
     explicit ConnectionServer(const bool advertiseCompositor = true, const bool advertiseSubcompositor = true,
                               const bool advertiseSeat = false, const bool advertiseActivation = false,
-                              const uint32_t outputVersion = 2, const uint32_t outputCount = 1)
+                              const uint32_t outputVersion = 2, const uint32_t outputCount = 1,
+                              const bool advertiseTextInput = false)
         : advertiseCompositor(advertiseCompositor), advertiseSubcompositor(advertiseSubcompositor),
           advertiseSeat(advertiseSeat), advertiseActivation(advertiseActivation),
-          outputVersion(outputVersion), outputCount(outputCount)
+          advertiseTextInput(advertiseTextInput), outputVersion(outputVersion), outputCount(outputCount)
     {
         int fds[2];
         assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == 0);
@@ -73,27 +74,33 @@ public:
 
     wl_display* connect()
     {
+        return connectUsing([] { return wl_display_connect(nullptr); });
+    }
+
+    template<class Connect>
+    auto connectUsing(Connect consumeSocket) -> decltype(consumeSocket())
+    {
         const char* const previous = std::getenv("WAYLAND_SOCKET");
         const bool hadPrevious = previous != nullptr;
         const std::string saved = previous ? previous : "";
         assert(setenv("WAYLAND_SOCKET", std::to_string(clientFd).c_str(), 1) == 0);
-        wl_display* const display = wl_display_connect(nullptr);
+        auto* const client = consumeSocket();
         clientFd = -1; // wl_display_connect consumes the socket, even on failure
         if (hadPrevious)
             assert(setenv("WAYLAND_SOCKET", saved.c_str(), 1) == 0);
         else
             assert(unsetenv("WAYLAND_SOCKET") == 0);
-        assert(display);
-        return display;
+        assert(client);
+        return client;
     }
 
-private:
     void post(const uint32_t object, const uint16_t opcode, std::vector<uint32_t> payload)
     {
         payload.insert(payload.begin(), (uint32_t(payload.size() + 2U) * 4U << 16U) | opcode);
         payload.insert(payload.begin(), object);
         const char* data = reinterpret_cast<const char*>(payload.data());
         size_t remaining = payload.size() * sizeof(uint32_t);
+        const std::lock_guard<std::mutex> lock(sendMutex);
         while (remaining)
         {
             const ssize_t sent = send(serverFd, data, remaining, MSG_NOSIGNAL);
@@ -106,6 +113,7 @@ private:
         }
     }
 
+private:
     void global(const uint32_t registry, const uint32_t name, const char* const interface,
                 const uint32_t version)
     {
@@ -171,6 +179,8 @@ private:
                     global(words[0], 5, "wl_seat", 5);
                 if (advertiseActivation)
                     global(words[0], 6, "xdg_activation_v1", 1);
+                if (advertiseTextInput)
+                    global(words[0], 10000, "zwp_text_input_manager_v3", 1);
             }
             else if (type == "wl_registry" && opcode == 0)
             {
@@ -193,6 +203,8 @@ private:
                 objects[words[0]] = "wl_keyboard";
             else if (type == "wl_data_device_manager" && opcode == 1)
                 objects[words[0]] = "wl_data_device";
+            else if (type == "zwp_text_input_manager_v3" && opcode == 1)
+                objects[words[0]] = "zwp_text_input_v3";
             else if (type == "wl_compositor" && opcode == 0)
                 objects[words[0]] = "wl_surface";
             else if (type == "wl_subcompositor" && opcode == 1)
@@ -208,12 +220,14 @@ private:
     const bool advertiseSubcompositor;
     const bool advertiseSeat;
     const bool advertiseActivation;
+    const bool advertiseTextInput;
     const uint32_t outputVersion;
     const uint32_t outputCount;
     int serverFd;
     int clientFd;
     std::thread thread;
     std::map<uint32_t, std::string> objects;
+    std::mutex sendMutex;
     mutable std::mutex requestMutex;
     std::vector<Request> recordedRequests;
 };

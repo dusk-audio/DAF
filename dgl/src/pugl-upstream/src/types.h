@@ -71,6 +71,9 @@ struct PuglViewImpl PUGL_VIEW_IMPL_BASE {
   char*              strings[PUGL_NUM_STRING_HINTS];
   PuglViewStage      stage;
   bool               resizing;
+  bool               textInputEnabled;
+  uint32_t           textInputGeneration;
+  PuglRect           textInputCursor;
 };
 
 /// Cross-platform world definition

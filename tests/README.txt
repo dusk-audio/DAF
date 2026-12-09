@@ -45,3 +45,27 @@ The following tests are present:
  Runs a few basic tests with Window showing, hiding and event loop.
  Will try to create a window on screen.
  Should automatically close after a few seconds.
+
+Manual text-input checks (issue #128)
+
+Build the DuskWidgets gallery with `make -C widgets/tests duskwidgets` on Linux
+or macOS and run `widgets/tests/duskwidgets`. The CMake gallery target can be
+used on Windows. Double-click the name field beneath the MUTE and SOLO buttons.
+For glyph rendering checks, build the text-entry font with a face that covers
+the input language. A missing glyph does not change the UTF-8 text stored by
+the field.
+
+ - X11 with fcitx5 or IBus XIM: start the gallery in an X11 session with
+   XMODIFIERS set for the running input method. Type a phonetic sequence and
+   verify the XIM preview and candidate window follow the field's caret.
+ - Wayland with fcitx5 or IBus: use a compositor that provides text-input-v3
+   and has an input method configured. Repeat after changing output scale.
+ - macOS Japanese input: switch to Hiragana, type nihon, then press Space to
+   open the candidate chooser.
+ - Windows Microsoft Japanese IME: select Hiragana and type nihon. Open the
+   chooser and verify it opens beside the caret at 100% and scaled DPI.
+
+For each platform, select a candidate and verify the full string appears once.
+Start another composition, cancel it or focus a different field, and verify
+the old preview clears and neither field gains the cancelled text. Switch to
+direct keyboard input and verify ordinary typing and navigation still work.

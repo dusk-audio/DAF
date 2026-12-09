@@ -327,6 +327,9 @@ const ImWchar* textEntryGlyphRanges() noexcept
         0x20a0, 0x20cf, // currency
         0x2500, 0x25ff, // box drawing and geometric shapes
         0x3000, 0x30ff, // CJK punctuation and kana, where the face provides them
+        0x3400, 0x4dbf, // CJK Unified Ideographs Extension A
+        0x4e00, 0x9fff, // CJK Unified Ideographs
+        0xac00, 0xd7af, // Hangul syllables
         0xff00, 0xffef, // full-width forms
         0
     };

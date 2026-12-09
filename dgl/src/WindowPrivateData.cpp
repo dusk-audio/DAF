@@ -16,10 +16,12 @@
 
 #include "WindowPrivateData.hpp"
 #include "TopLevelWidgetPrivateData.hpp"
+#include "WidgetPrivateData.hpp"
 
 #include "pugl.hpp"
 #include "../ExternalEditorWindow.hpp"
 #include <cfloat>
+#include <cmath>
 #include <string>
 
 // #define DGL_DEBUG_EVENTS
@@ -299,6 +301,7 @@ Window::PrivateData::PrivateData(Application& a, Window* const s,
 
 Window::PrivateData::~PrivateData()
 {
+    stopTextInput();
     *idleAlive = false;
     if (fileDrag) { fileDrag->cancel(); fileDrag.reset(); }
     appData->idleCallbacks.remove(this);
@@ -480,6 +483,8 @@ void Window::PrivateData::hide()
     }
 
     DGL_DBG("Window hide called\n");
+
+    stopTextInput();
 
     if (modal.enabled)
         stopModal();
@@ -932,6 +937,7 @@ void Window::PrivateData::startModal()
     modal.enabled = true;
 
     // make parent give focus to us
+    modal.parent->stopTextInput();
     modal.parent->modal.child = this;
 
     // make sure both parent and ourselves are visible
@@ -1064,6 +1070,8 @@ void Window::PrivateData::onPuglConfigure(const uint width, const uint height)
     {
         autoScaleFactor = 1.0;
     }
+
+    updateTextInputCursor();
 
     const uint uwidth = d_roundToUnsignedInt(width / autoScaleFactor);
     const uint uheight = d_roundToUnsignedInt(height / autoScaleFactor);
@@ -1238,6 +1246,9 @@ bool Window::PrivateData::onPuglKey(const Widget::KeyboardEvent& ev)
         return true;
     }
 
+    if (textInputOwner != nullptr)
+        return textInputOwner->onKeyboard(ev);
+
 #ifndef DAF_TEST_WINDOW_CPP
     FOR_EACH_TOP_LEVEL_WIDGET_INV(rit)
     {
@@ -1258,6 +1269,12 @@ void Window::PrivateData::onPuglText(const Widget::CharacterInputEvent& ev)
     if (modal.child != nullptr)
         return modal.child->focus();
 
+    if (textInputOwner != nullptr)
+    {
+        textInputOwner->onTextInput(Widget::TextInputEvent{false, ev.string, -1, -1});
+        return;
+    }
+
 #ifndef DAF_TEST_WINDOW_CPP
     FOR_EACH_TOP_LEVEL_WIDGET_INV(rit)
     {
@@ -1267,6 +1284,55 @@ void Window::PrivateData::onPuglText(const Widget::CharacterInputEvent& ev)
             break;
     }
 #endif
+}
+
+bool Window::PrivateData::startTextInput(Widget& owner, const Rectangle<int>& cursor)
+{
+    if (view == nullptr || hasExternalContent || modal.child != nullptr)
+        return false;
+
+    if (textInputOwner != &owner)
+    {
+        stopTextInput();
+        textInputOwner = &owner;
+        owner.pData->textInputWindow = self;
+    }
+
+    textInputCursor = cursor;
+    updateTextInputCursor();
+    return true;
+}
+
+void Window::PrivateData::stopTextInput()
+{
+    if (textInputOwner == nullptr)
+        return;
+
+    textInputOwner->pData->textInputWindow = nullptr;
+    textInputOwner = nullptr;
+    puglSetTextInput(view, false, PuglRect{});
+}
+
+void Window::PrivateData::stopTextInputIn(const Widget& ancestor)
+{
+    for (const Widget* widget = textInputOwner; widget != nullptr; widget = widget->pData->parentWidget)
+        if (widget == &ancestor)
+            return stopTextInput();
+}
+
+void Window::PrivateData::updateTextInputCursor()
+{
+    if (textInputOwner == nullptr)
+        return;
+
+    const auto toPixels = [this](const int value) -> int32_t {
+        const double pixels = std::round(value * autoScaleFactor);
+        return static_cast<int32_t>(std::max<double>(INT32_MIN, std::min<double>(INT32_MAX, pixels)));
+    };
+    puglSetTextInput(view, true, PuglRect{toPixels(textInputCursor.getX()),
+                                        toPixels(textInputCursor.getY()),
+                                        std::max<int32_t>(1, toPixels(textInputCursor.getWidth())),
+                                        std::max<int32_t>(1, toPixels(textInputCursor.getHeight()))});
 }
 
 void Window::PrivateData::onPuglMouse(const Widget::MouseEvent& ev)
@@ -1546,6 +1612,8 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
         case PUGL_KEY_PRESS:
         case PUGL_KEY_RELEASE:
         case PUGL_TEXT:
+        case PUGL_TEXT_PREEDIT:
+        case PUGL_TEXT_COMMIT:
         case PUGL_POINTER_IN:
         case PUGL_POINTER_OUT:
         case PUGL_BUTTON_PRESS:
@@ -1707,6 +1775,17 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
         pData->onPuglText(ev);
         break;
     }
+
+    case PUGL_TEXT_PREEDIT:
+    case PUGL_TEXT_COMMIT:
+        if (pData->textInputOwner != nullptr && pData->modal.child == nullptr)
+        {
+            const PuglTextInputEvent& input = event->textInput;
+            pData->textInputOwner->onTextInput(Widget::TextInputEvent{
+                event->type == PUGL_TEXT_PREEDIT, input.utf8 != nullptr ? input.utf8 : "",
+                input.cursorBegin, input.cursorEnd});
+        }
+        break;
 
     ///< Pointer entered view, a #PuglCrossingEvent
     case PUGL_POINTER_IN:
@@ -1916,6 +1995,9 @@ static int printEvent(const PuglEvent* event, const char* prefix, const bool ver
 		             event->text.keycode,
 		             event->text.character,
 		             event->text.string);
+	case PUGL_TEXT_PREEDIT:
+	case PUGL_TEXT_COMMIT:
+		return PRINT("%sText %s\n", prefix, event->type == PUGL_TEXT_PREEDIT ? "preedit" : "commit");
 	case PUGL_BUTTON_PRESS:
 	case PUGL_BUTTON_RELEASE:
 		return (PRINT("%sMouse %u %s at " PFMT " ",

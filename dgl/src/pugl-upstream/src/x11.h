@@ -97,6 +97,8 @@ struct PuglInternalsImpl {
   XVisualInfo*     vi;
   Window           win;
   XIC              xic;
+  XFontSet         xicFont;
+  bool             xicFocused;
   PuglSurface*     surface;
   PuglEvent        pendingExpose;
   PuglX11Clipboard clipboard;

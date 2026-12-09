@@ -68,6 +68,7 @@ bool puglWakeWorld(const PuglWorld* world) noexcept;
 void puglWaitForWorlds(PuglWorld* const* worlds, size_t count, double timeout);
 bool puglSetFrameCallbackEnabled(PuglView* view, bool enabled);
 bool puglTakeFrame(PuglView* view, double& time, double& refreshRate);
+void puglSetTextInput(PuglView* view, bool enabled, PuglRect cursor);
 
 // Whether the application accepted or coalesced the native request.
 using PuglNativeQuitRequestFunc = bool (*)(void*, bool sessionEnding);

@@ -17,6 +17,8 @@
 
 - (void)dispatchExpose:(NSRect)rect;
 - (void)setReshaped;
+- (void)cancelTextInput:(BOOL)notify;
+- (void)loseTextInputFocus;
 
 @end
 
