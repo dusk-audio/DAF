@@ -2471,6 +2471,8 @@ static const ImVec2 FONT_ATLAS_DEFAULT_TEX_CURSOR_DATA[ImGuiMouseCursor_COUNT][3
     { ImVec2(0,3),  ImVec2(12,19), ImVec2(0, 0) },  // ImGuiMouseCursor_Wait       // Arrow + custom code in ImGui::RenderMouseCursor()
     { ImVec2(0,3),  ImVec2(12,19), ImVec2(0, 0) },  // ImGuiMouseCursor_Progress   // Arrow + custom code in ImGui::RenderMouseCursor()
     { ImVec2(109,0),ImVec2(13,15), ImVec2( 6, 7) }, // ImGuiMouseCursor_NotAllowed
+    { ImVec2(91,0), ImVec2(17,22), ImVec2( 5, 0) }, // DAF: Grab uses Hand in software mode
+    { ImVec2(91,0), ImVec2(17,22), ImVec2( 5, 0) }, // DAF: Grabbing uses Hand in software mode
 };
 
 ImFontAtlas::ImFontAtlas()

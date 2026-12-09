@@ -239,6 +239,8 @@ enum MouseCursor {
     kMouseCursorUpRightDownLeft, ///< Diagonal arrow for down/left resize
     kMouseCursorAllScroll,       ///< Omnidirectional "arrow" for scrolling
     kMouseCursorNone,            ///< No cursor at all, the pointer is hidden
+    kMouseCursorGrab,            ///< Open hand for a draggable item
+    kMouseCursorGrabbing,        ///< Closed hand while dragging an item
 
     // Backwards compatibility with old DAF
     kMouseCursorDiagonal     DAF_DEPRECATED_BY("kMouseCursorUpLeftDownRight") = kMouseCursorUpLeftDownRight,

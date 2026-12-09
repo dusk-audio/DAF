@@ -30,6 +30,7 @@
     X(wl_display_dispatch_pending) \
     X(wl_display_dispatch_queue_pending) \
     X(wl_display_flush) \
+    X(wl_display_get_error) \
     X(wl_display_get_fd) \
     X(wl_display_prepare_read) \
     X(wl_display_prepare_read_queue) \

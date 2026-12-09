@@ -39,9 +39,11 @@ typedef struct PuglWaylandOutput {
   int32_t             width;        ///< Published transformed width in pixels, zero until a mode arrives
   int32_t             height;       ///< Published transformed height in pixels, zero until a mode arrives
   int32_t             scale;        ///< Published integer scale factor, at least 1
+  int32_t             refresh;      ///< Published refresh rate in millihertz
   int32_t             modeWidth;    ///< Untransformed current mode, applied on wl_output.done
   int32_t             modeHeight;
   int32_t             pendingScale;
+  int32_t             pendingRefresh;
   bool                swapsAxes;    ///< Whether the pending transform swaps width and height
 } PuglWaylandOutput;
 
@@ -159,6 +161,7 @@ struct PuglWorldInternalsImpl {
   struct wl_display*    display;
   struct wl_event_queue* queue;
   bool                  ownsDisplay;
+  int                   wakeFds[2];
   bool                  hostManagedInput;
   struct wl_registry*   registry;
   struct wl_compositor* compositor;
@@ -182,6 +185,7 @@ struct PuglWorldInternalsImpl {
   // Cursor theme, loaded lazily on the first puglSetCursor() that needs it
   struct wl_cursor_theme* cursorTheme;
   struct wl_surface*      cursorSurface;
+  struct wl_buffer*       handCursors[2];
   int                     cursorSize;
   bool                    cursorLoadFailed;
 
@@ -267,6 +271,7 @@ struct PuglInternalsImpl {
   struct wp_viewport*                 viewport;
   struct wp_fractional_scale_v1*      fractionalScale;
   struct wl_callback*                 frameCallback;
+  struct wl_callback*                 animationFrame;
   struct xdg_activation_token_v1*     activationRequest;
   char*                              activationToken;
 
@@ -297,6 +302,7 @@ struct PuglInternalsImpl {
   uint32_t preferredFractionalScale; ///< Compositor preference in 120ths, 0 if unknown
 
   double frameCallbackTime; ///< Time the outstanding frame callback was requested
+  double animationFrameTime;
 
   PuglViewStyleFlags styleFlags;
   PuglCursor         cursor;
@@ -318,6 +324,7 @@ struct PuglInternalsImpl {
   bool unmapped;           ///< puglHide() unmapped the surface, showing it again needs an initial commit
   char* appId;             ///< app id set through puglWaylandSetAppId(), re-applied after an unmap
   bool frameCallbackWorks; ///< A frame callback has come back at least once
+  bool animationRequested;
   bool acceptsDrops;       ///< The view receives files dragged onto it
 };
 
@@ -338,6 +345,7 @@ static void puglWaylandDropDrop(PuglWorldInternals* impl);
 static int  puglWaylandDropFd(const PuglWorldInternals* impl);
 static void puglWaylandDropReadable(PuglWorldInternals* impl);
 static void puglWaylandDropTick(PuglWorldInternals* impl);
+static double puglWaylandDropDeadline(const PuglWorldInternals* impl);
 static void puglWaylandDropDetach(PuglView* view);
 static void puglWaylandDropFreeWorld(PuglWorldInternals* impl);
 

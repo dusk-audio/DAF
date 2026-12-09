@@ -46,6 +46,8 @@ struct Window::PrivateData : IdleCallback {
     /** Pugl view instance. */
     PuglView* view;
 
+    std::shared_ptr<std::function<void(double, double)>> frameCallback;
+
     /** Size and alignment of the reserved graphics context storage below.
         The size must be at least that of the biggest *GraphicsContext in use, currently
         OpenGL3GraphicsContext: program, color, bounds, textureMap, usingTexture, buffers[2], vao,
@@ -76,6 +78,11 @@ struct Window::PrivateData : IdleCallback {
 
     /** Whether this Window is embed into another (usually not DGL-controlled) Window. */
     const bool isEmbed;
+    const bool hasExternalContent = false;
+    Window* externalOwner = nullptr;
+    std::weak_ptr<bool> externalOwnerAlive;
+    bool reportedExternalVisibility = false;
+    bool externalFocusPending = false;
 
     /** Whether the reported scale factor should follow the backing Pugl view.
         Cleared once the host sets the scale factor explicitly through setScaleFactor. */
@@ -217,7 +224,7 @@ struct Window::PrivateData : IdleCallback {
     } modal;
 
     /** Constructor for a regular, standalone window. */
-    explicit PrivateData(Application& app, Window* self);
+    explicit PrivateData(Application& app, Window* self, bool externalContent = false);
 
     /** Constructor for a modal window. */
     explicit PrivateData(Application& app, Window* self, PrivateData* ppData);
@@ -303,7 +310,7 @@ struct Window::PrivateData : IdleCallback {
     void updateRestoredBounds(const PuglConfigureEvent& configure) noexcept;
     void onPuglConfigure(uint width, uint height);
     void onPuglExpose();
-    void onPuglClose();
+    bool onPuglClose();
     void onPuglFocus(bool focus, CrossingMode mode);
     // True when the modal child or a widget took the key.
     bool onPuglKey(const Widget::KeyboardEvent& ev);

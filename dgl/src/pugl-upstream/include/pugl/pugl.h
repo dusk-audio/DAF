@@ -1494,10 +1494,12 @@ typedef enum {
   PUGL_CURSOR_UP_RIGHT_DOWN_LEFT, ///< Diagonal arrow for down/left resize
   PUGL_CURSOR_ALL_SCROLL,         ///< Omnidirectional "arrow" for scrolling
   PUGL_CURSOR_NONE,               ///< No cursor at all, the pointer is hidden
+  PUGL_CURSOR_GRAB,               ///< Open hand for a draggable item
+  PUGL_CURSOR_GRABBING,           ///< Closed hand while dragging an item
 } PuglCursor;
 
 /// The number of #PuglCursor values
-#define PUGL_NUM_CURSORS ((unsigned)PUGL_CURSOR_NONE + 1U)
+#define PUGL_NUM_CURSORS ((unsigned)PUGL_CURSOR_GRABBING + 1U)
 
 /**
    Grab the keyboard input focus.

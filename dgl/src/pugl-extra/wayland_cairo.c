@@ -59,45 +59,6 @@ puglWaylandCairoBufferRelease(void* const             data,
 static const struct wl_buffer_listener puglWaylandCairoBufferListener = {
   puglWaylandCairoBufferRelease};
 
-/// Create an anonymous file suitable for a wl_shm pool
-static int
-puglWaylandCairoCreateShmFile(const size_t size)
-{
-  int fd = -1;
-
-#if defined(__linux__) && defined(MFD_CLOEXEC)
-  fd = memfd_create("pugl-shm", MFD_CLOEXEC);
-#endif
-
-  if (fd < 0) {
-    const char* const dir = getenv("XDG_RUNTIME_DIR");
-    if (!dir) {
-      return -1;
-    }
-
-    char      path[PATH_MAX];
-    const int n = snprintf(path, sizeof(path), "%s/pugl-shm-XXXXXX", dir);
-
-    if (n < 0 || (size_t)n >= sizeof(path)) {
-      return -1; // XDG_RUNTIME_DIR is absurdly long, the template got truncated
-    }
-
-    fd = mkostemp(path, O_CLOEXEC);
-    if (fd < 0) {
-      return -1;
-    }
-
-    unlink(path);
-  }
-
-  if (ftruncate(fd, (off_t)size) != 0) {
-    close(fd);
-    return -1;
-  }
-
-  return fd;
-}
-
 static void
 puglWaylandCairoClosePool(PuglWaylandCairoSurface* const surface)
 {
@@ -166,7 +127,7 @@ puglWaylandCairoOpenPool(PuglView* const view, const PuglArea size)
   const size_t bufferSize = (size_t)wantedBufferSize;
   const size_t poolSize   = (size_t)wantedPoolSize;
 
-  const int fd = puglWaylandCairoCreateShmFile(poolSize);
+  const int fd = puglWaylandCreateShmFile(poolSize);
   if (fd < 0) {
     return PUGL_CREATE_CONTEXT_FAILED;
   }

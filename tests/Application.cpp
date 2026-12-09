@@ -25,6 +25,8 @@
 #include "dgl/src/Application.cpp"
 #include "dgl/src/ApplicationPrivateData.cpp"
 #include "dgl/src/Geometry.cpp"
+#include "ApplicationLoopChecks.hpp"
+#include "ApplicationQuitChecks.hpp"
 
 #ifdef DGL_USING_WAYLAND
 # include "wayland-connection.hpp"
@@ -141,6 +143,17 @@ int main()
     using DGL_NAMESPACE::Application;
     using DGL_NAMESPACE::ApplicationQuitter;
     using DGL_NAMESPACE::IdleCallbackCounter;
+
+   #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND) || defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+    checkApplicationEventLoop();
+    checkApplicationQuitRequests();
+   #endif
+    {
+        using namespace std::chrono;
+        const steady_clock::time_point deadline{};
+        assert(DGL_NAMESPACE::nextTimerTick(deadline, deadline + milliseconds(27), milliseconds(10))
+               == deadline + milliseconds(30));
+    }
 
     {
         Application app(Application::ExternalWaylandDisplay{nullptr});
@@ -427,7 +440,8 @@ int main()
         IdleCallbackCounter idleCounter;
         app.addIdleCallback(&idleCounter);
         app.exec();
-        DAF_ASSERT_EQUAL(appQuitter.isThreadRunning(), false, "app quit triggered because we told it so");
+        DAF_ASSERT_EQUAL(app.isQuitting(), true, "the worker's quit request stopped the event loop");
+        DAF_ASSERT_EQUAL(appQuitter.stopThread(-1), true, "the quit thread can be joined");
         DAF_ASSERT_NOT_EQUAL(idleCounter.counter, 0, "app idle callbacks MUST have been triggered");
     }
 
@@ -438,7 +452,8 @@ int main()
         IdleCallbackCounter idleCounter;
         app.addIdleCallback(&idleCounter);
         app.exec(0);
-        DAF_ASSERT_EQUAL(appQuitter.isThreadRunning(), false, "app quit triggered because we told it so");
+        DAF_ASSERT_EQUAL(app.isQuitting(), true, "the worker's quit request stopped the event loop");
+        DAF_ASSERT_EQUAL(appQuitter.stopThread(-1), true, "the quit thread can be joined");
         DAF_ASSERT_NOT_EQUAL(idleCounter.counter, 0, "app idle callbacks MUST have been triggered");
     }
 

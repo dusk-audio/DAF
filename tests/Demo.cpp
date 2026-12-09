@@ -390,7 +390,7 @@ void createAndShowExampleWidgetStandaloneWindow(Application& app)
     swin.setSize(600 * scaleFactor, 500 * scaleFactor);
     swin.setTitle(ExampleWidgetStandaloneWindow::kExampleWidgetName);
     swin.show();
-    app.exec();
+    app.exec(30);
 }
 
 // --------------------------------------------------------------------------------------------------------------------

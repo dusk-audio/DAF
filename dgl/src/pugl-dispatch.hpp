@@ -625,9 +625,14 @@ bool puglBackendIsCurrent(PuglView* const view, const bool fallback)
     return pugl_x11::puglBackendIsCurrent(asX11(view), fallback);
 }
 
-void puglSetMatchingBackendForCurrentBuild(PuglView* const view)
+void puglSetMatchingBackendForCurrentBuild(PuglView* const view, const bool externalContent)
 {
-    DGL_PUGL_FORWARD0(view, puglSetMatchingBackendForCurrentBuild);
+    DGL_PUGL_FORWARD(view, puglSetMatchingBackendForCurrentBuild, externalContent);
+}
+
+bool puglFocusExternalContent(PuglView* const view)
+{
+    return DGL_PUGL_FORWARD0(view, puglFocusExternalContent);
 }
 
 void puglRaiseWindow(PuglView* const view)

@@ -16,10 +16,13 @@
 
 #include "ApplicationPrivateData.hpp"
 
+#ifdef DAF_OS_MAC
+# include "pugl.hpp"
+# include <utility>
+#endif
+
 #if defined(__EMSCRIPTEN__)
 # include <emscripten/emscripten.h>
-#elif defined(DAF_OS_MAC)
-# include <CoreFoundation/CoreFoundation.h>
 #endif
 
 START_NAMESPACE_DGL
@@ -142,6 +145,9 @@ static void app_idle(void* const app)
 Application::Application(const bool isStandalone, const Type type, const WindowSystem windowSystem)
     : pData(new PrivateData(isStandalone, type, windowSystem))
 {
+   #ifdef DAF_OS_MAC
+    pData->registerMacQuitIdleHandler();
+   #endif
     checkBuildConfiguration();
 }
 
@@ -151,6 +157,9 @@ Application::Application(int argc, char* argv[], const WindowSystem windowSystem
    #if defined(HAVE_X11) && defined(DAF_OS_LINUX) && defined(DGL_USE_WEB_VIEW)
     if (argc >= 2 && std::strcmp(argv[1], "dpf-ld-linux-webview") == 0)
         std::exit(daf_webview_start(argc, argv));
+   #elif defined(DAF_OS_MAC)
+    pData->registerMacQuitIdleHandler();
+    puglMacCollectStartupFiles(pData->world, argc, argv);
    #else
     // unused
     (void)argc;
@@ -171,9 +180,104 @@ Application::~Application()
     delete pData;
 }
 
+#ifdef DAF_OS_MAC
+void Application::PrivateData::registerMacQuitIdleHandler()
+{
+    if (isStandalone && world != nullptr)
+        puglSetMacQuitIdleHandler(world, [](void* const handle) {
+            PrivateData* const app = static_cast<PrivateData*>(handle);
+            const auto running = app->alive;
+            if (app->isQuittingInNextCycle.exchange(false))
+                app->quit();
+            if (*running)
+                app->dispatchQuitRequest();
+            if (*running)
+                app->triggerIdleCallbacks();
+            return *running ? app->nextDeadline() : -1.0;
+        }, this);
+}
+
+void Application::PrivateData::setMacActionCallback(Application& app, const unsigned action,
+                                                    std::function<void()> callback)
+{
+    static_assert(sizeof(macActionCallbacks) / sizeof(macActionCallbacks[0])
+                  == static_cast<unsigned>(PuglMacAppAction::Count), "Cocoa application action count");
+    if (!isStandalone || world == nullptr)
+        return;
+
+    const bool enabled = bool(callback);
+    macActionCallbacks[action] = enabled
+        ? std::make_shared<std::function<void()>>(std::move(callback)) : nullptr;
+    puglSetMacAppActionHandler(world, static_cast<PuglMacAppAction>(action), enabled
+        ? +[](void* const data, const PuglMacAppAction fired) {
+            Application& owner = *static_cast<Application*>(data);
+            const auto actionCallback = owner.pData->macActionCallbacks[static_cast<unsigned>(fired)];
+            owner.post([actionCallback] { (*actionCallback)(); });
+        } : nullptr, &app);
+}
+#endif
+
+void Application::setAboutCallback(std::function<void()> callback)
+{
+   #ifdef DAF_OS_MAC
+    pData->setMacActionCallback(*this, static_cast<unsigned>(PuglMacAppAction::About), std::move(callback));
+   #else
+    (void)callback;
+   #endif
+}
+
+void Application::setSettingsCallback(std::function<void()> callback)
+{
+   #ifdef DAF_OS_MAC
+    pData->setMacActionCallback(*this, static_cast<unsigned>(PuglMacAppAction::Settings), std::move(callback));
+   #else
+    (void)callback;
+   #endif
+}
+
+void Application::setOpenFilesCallback(std::function<void(const std::vector<std::string>&)> callback)
+{
+   #ifdef DAF_OS_MAC
+    if (!pData->isStandalone || pData->world == nullptr)
+        return;
+
+    const bool enabled = bool(callback);
+    pData->macOpenFilesCallback = enabled
+        ? std::make_shared<std::function<void(const std::vector<std::string>&)>>(std::move(callback)) : nullptr;
+    puglSetMacOpenFilesHandler(pData->world, enabled
+        ? +[](void* const data, const std::vector<std::string>& files) {
+            Application& app = *static_cast<Application*>(data);
+            const auto openCallback = app.pData->macOpenFilesCallback;
+            app.post([openCallback, files] { (*openCallback)(files); });
+        } : nullptr, this);
+   #else
+    (void)callback;
+   #endif
+}
+
+void Application::setReopenCallback(std::function<void()> callback)
+{
+   #ifdef DAF_OS_MAC
+    pData->setMacActionCallback(*this, static_cast<unsigned>(PuglMacAppAction::Reopen), std::move(callback));
+   #else
+    (void)callback;
+   #endif
+}
+
 void Application::idle()
 {
     pData->idle(0);
+}
+
+void Application::exec()
+{
+    DAF_SAFE_ASSERT_RETURN(pData->isStandalone,);
+
+#if defined(__EMSCRIPTEN__)
+    emscripten_set_main_loop_arg(app_idle, this, 0, true);
+#else
+    pData->exec(-1.0);
+#endif
 }
 
 void Application::exec(const uint idleTimeInMs)
@@ -181,24 +285,10 @@ void Application::exec(const uint idleTimeInMs)
     DAF_SAFE_ASSERT_RETURN(pData->isStandalone,);
 
 #if defined(__EMSCRIPTEN__)
+    (void)idleTimeInMs;
     emscripten_set_main_loop_arg(app_idle, this, 0, true);
 #else
-    // An idle callback can destroy the application that owns the event loop.
-    const auto alive = pData->alive;
-   #ifdef DAF_OS_MAC
-    const CFTimeInterval idleTimeInSecs = static_cast<CFTimeInterval>(idleTimeInMs) / 1000;
-
-    while (*alive && !pData->isQuitting)
-    {
-        pData->idle(0);
-
-        if (!*alive || CFRunLoopRunInMode(kCFRunLoopDefaultMode, idleTimeInSecs, true) == kCFRunLoopRunFinished)
-            break;
-    }
-   #else
-    while (*alive && !pData->isQuitting)
-        pData->idle(idleTimeInMs);
-   #endif
+    pData->exec(idleTimeInMs / 1000.0);
 #endif
 }
 

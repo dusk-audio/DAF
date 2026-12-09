@@ -332,7 +332,7 @@ jobs:
         sudo apt-get install -yq \
           libcairo2-dev libdbus-1-dev libegl-dev libgl-dev libwayland-dev libx11-dev libxcursor-dev libxext-dev \
           libxkbcommon-dev libxrandr-dev \
-          libegl-mesa0 libgl1-mesa-dri weston xvfb dbus
+          libegl-mesa0 libgl1-mesa-dri weston xwayland xvfb dbus
     - name: Show detected features
       run: |
         make features | tee features.txt
@@ -458,23 +458,29 @@ jobs:
     # LV2 is left out: its UI needs the plugin instance, which the harness does not make.
     # CLAP offers a floating Wayland window as well, which has to open wherever Weston runs, X server or not, and
     # be refused at create() under Xvfb alone, for a host to fall back to X11.
-    - name: Check that each plugin format embeds its UI on X11 and refuses it on Wayland
+    - name: Test plug-in editors with Xvfb, Wayland, and Xwayland
       env:
         LIBGL_ALWAYS_SOFTWARE: 1
       run: |
         set -o pipefail
-        g++ -std=c++11 -Wall -Wextra -Werror -Idaf/src tests/plugin-embed-host.cpp -o build/plugin-embed-host -ldl -lX11
-        plugins=(vst2=bin/d_meters-vst.so vst3=$(echo bin/d_meters.vst3/Contents/*/d_meters.so) clap=bin/d_meters.clap
+        cmake -S tests/plugin-editor-host -B build-editor-host -DCMAKE_BUILD_TYPE=Release -DDGL_BACKEND=both
+        cmake --build build-editor-host -j"$(nproc)"
+        host=./build-editor-host/plugin-embed-host
+        vst3=(bin/d_meters.vst3/Contents/*/d_meters.so)
+        [ "${#vst3[@]}" = 1 ] && [ -f "${vst3[0]}" ] \
+          || { echo "::error::expected one d_meters VST3 binary"; exit 1; }
+        plugins=(vst2=bin/d_meters-vst.so "vst3=${vst3[0]}" clap=bin/d_meters.clap
                  clap-wayland=bin/d_meters.clap)
-        env -u DISPLAY tests/headless-wayland.sh ./build/plugin-embed-host refused "${plugins[@]}" 2>&1 \
+        env -u DISPLAY tests/headless-wayland.sh "$host" refused "${plugins[@]}" 2>&1 \
           | tee embed-refused.log
         refusals=$(grep -c 'Cannot embed the UI, there is no X server' embed-refused.log || true)
         [ "$refusals" = 3 ] \
           || { echo "::error::expected 3 plugin formats to refuse for want of an X server, $refusals did"; exit 1; }
         xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" \
-          tests/headless-wayland.sh ./build/plugin-embed-host embedded "${plugins[@]}"
+          tests/headless-wayland.sh "$host" mixed "${plugins[@]}"
+        env -u DISPLAY DAF_TEST_WESTON_XWAYLAND=1 tests/headless-wayland.sh "$host" mixed "${plugins[@]}"
         env -u WAYLAND_DISPLAY xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" \
-          ./build/plugin-embed-host embedded clap=bin/d_meters.clap clap-wayland=bin/d_meters.clap 2>&1 \
+          "$host" embedded "${plugins[@]}" 2>&1 \
           | tee embed-x11-only.log
         grep -q 'the application asked for Wayland, but Wayland cannot be used here' embed-x11-only.log \
           || { echo "::error::the CLAP UI did not refuse Wayland for want of a compositor"; exit 1; }

@@ -23,6 +23,7 @@
 
 // we will include all header files used in pugl.h in their C++ friendly form, then pugl stuff in custom namespace
 #include <cstddef>
+#include <string>
 #include <vector>
 // stdbool.h rather than <cstdbool>, which C++17 deprecates and C++20 removes (libstdc++ warns about it)
 #include <stdbool.h>
@@ -63,6 +64,28 @@ START_NAMESPACE_DGL
 
 std::vector<DGL_NAMESPACE::PuglDisplayInfo> puglGetDisplays(const PuglWorld* world);
 uint64_t puglGetDisplayRevision(const PuglWorld* world) noexcept;
+bool puglWakeWorld(const PuglWorld* world) noexcept;
+void puglWaitForWorlds(PuglWorld* const* worlds, size_t count, double timeout);
+bool puglSetFrameCallbackEnabled(PuglView* view, bool enabled);
+bool puglTakeFrame(PuglView* view, double& time, double& refreshRate);
+
+// Whether the application accepted or coalesced the native request.
+using PuglNativeQuitRequestFunc = bool (*)(void*, bool sessionEnding);
+void puglSetNativeQuitRequestHandler(PuglWorld* world, PuglNativeQuitRequestFunc request,
+                                     void* userData, bool canDefer);
+bool puglRespondToNativeQuitRequest(PuglWorld* world, bool accept);
+
+#ifdef DAF_OS_MAC
+enum class PuglMacAppAction { About, Settings, Reopen, Count };
+using PuglMacAppActionFunc = void (*)(void*, PuglMacAppAction);
+using PuglMacOpenFilesFunc = void (*)(void*, const std::vector<std::string>&);
+using PuglMacQuitIdleFunc = double (*)(void*);
+void puglSetMacAppActionHandler(PuglWorld* world, PuglMacAppAction action,
+                                PuglMacAppActionFunc callback, void* userData);
+void puglSetMacOpenFilesHandler(PuglWorld* world, PuglMacOpenFilesFunc callback, void* userData);
+void puglSetMacQuitIdleHandler(PuglWorld* world, PuglMacQuitIdleFunc callback, void* userData);
+void puglMacCollectStartupFiles(PuglWorld* world, int argc, char* argv[]);
+#endif
 
 // --------------------------------------------------------------------------------------------------------------------
 
@@ -97,7 +120,8 @@ bool puglBackendLeave(PuglView* view);
 bool puglBackendIsCurrent(PuglView* view, bool fallback);
 
 // DGL specific, assigns backend that matches current DGL build
-void puglSetMatchingBackendForCurrentBuild(PuglView* view);
+void puglSetMatchingBackendForCurrentBuild(PuglView* view, bool externalContent = false);
+bool puglFocusExternalContent(PuglView* view);
 
 // bring view window into the foreground, aka "raise" window
 void puglRaiseWindow(PuglView* view);

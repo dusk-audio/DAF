@@ -5,7 +5,11 @@
 
 #include "dgl/Application.hpp"
 #include "dgl/Display.hpp"
+#include "dgl/ExternalEditorWindow.hpp"
 #include "dgl/Window.hpp"
+#include "ApplicationLoopChecks.hpp"
+#include "ApplicationQuitChecks.hpp"
+#include "FrameClockChecks.hpp"
 
 #include <cassert>
 #include <chrono>
@@ -226,10 +230,55 @@ void checkTransition(Application& app, WindowManager& manager, StateWindow& wind
     });
 }
 
+void checkExternalEditor()
+{
+    class Editor : public ExternalEditorWindow
+    {
+    public:
+        using ExternalEditorWindow::ExternalEditorWindow;
+        DGL_NAMESPACE::Size<uint> configured;
+        bool visible = false;
+
+    protected:
+        void onContentResized(uint width, uint height) override { configured.setSize(width, height); }
+        void onContentVisibilityChanged(bool shown) override { visible = shown; }
+    };
+
+    Application app(true);
+    DGL_NAMESPACE::Window owner(app);
+    owner.show();
+    Editor editor(app, &owner);
+    assert(editor.getNativeWindowHandle());
+    WindowManager manager(editor.getNativeWindowHandle());
+    editor.setSize(320, 200);
+    editor.show();
+    waitFor(app, manager, "external editor visibility and size", [&] {
+        return editor.visible && editor.configured == DGL_NAMESPACE::Size<uint>(320, 200);
+    });
+    assert(editor.requestContentSize(320, 200));
+    assert(!editor.requestContentSize(380, 240));
+    editor.setResizable(true);
+    editor.setGeometryConstraints(200, 160, false, false);
+    editor.setMaximumSize(480, 360);
+    assert(!editor.requestContentSize(180, 180));
+    assert(!editor.requestContentSize(600, 400));
+    assert(editor.requestContentSize(380, 240));
+    waitFor(app, manager, "external editor resize", [&] {
+        return editor.configured == DGL_NAMESPACE::Size<uint>(380, 240);
+    });
+    assert(editor.getCompletedDisplayCount() == 0);
+    editor.close();
+    waitFor(app, manager, "external editor hidden", [&] { return !editor.visible; });
+    owner.close();
+}
+
 } // namespace
 
 int main()
 {
+    checkApplicationEventLoop();
+    checkApplicationQuitRequests();
+    checkExternalEditor();
     Application app(true);
     const auto displays = app.getDisplays();
     assert(!displays.empty());
@@ -244,6 +293,7 @@ int main()
         primaryCount += display.isPrimary;
     }
     assert(primaryCount == 1);
+    checkFrameCallbacks(app, false);
 
     StateWindow window(app);
     assert(window.getNativeWindowHandle());

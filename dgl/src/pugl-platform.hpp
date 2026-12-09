@@ -43,6 +43,7 @@
 #  define PuglVulkanView     DAF_MACOS_NAMESPACE_MACRO(DGL_NAMESPACE, DAF_MACOS_NAMESPACE_TIME, PuglVulkanView)
 #  define PuglWindow         DAF_MACOS_NAMESPACE_MACRO(DGL_NAMESPACE, DAF_MACOS_NAMESPACE_TIME, PuglWindow)
 #  define PuglWindowDelegate DAF_MACOS_NAMESPACE_MACRO(DGL_NAMESPACE, DAF_MACOS_NAMESPACE_TIME, PuglWindowDelegate)
+#  define PuglApplicationDelegate DAF_MACOS_NAMESPACE_MACRO(DGL_NAMESPACE, DAF_MACOS_NAMESPACE_TIME, PuglApplicationDelegate)
 #  define PuglWrapperView    DAF_MACOS_NAMESPACE_MACRO(DGL_NAMESPACE, DAF_MACOS_NAMESPACE_TIME, PuglWrapperView)
 # endif
 # pragma clang diagnostic push
@@ -197,8 +198,14 @@ bool puglBackendIsCurrent(PuglView* const view, const bool fallback)
 // --------------------------------------------------------------------------------------------------------------------
 // DGL specific, assigns backend that matches current DGL build
 
-void puglSetMatchingBackendForCurrentBuild(PuglView* const view)
+void puglSetMatchingBackendForCurrentBuild(PuglView* const view, const bool externalContent)
 {
+    if (externalContent)
+    {
+        puglSetBackend(view, puglStubBackend());
+        return;
+    }
+
    #ifdef DGL_CAIRO
     puglSetBackend(view, puglCairoBackend());
    #endif
@@ -238,6 +245,89 @@ void puglSetMatchingBackendForCurrentBuild(PuglView* const view)
     }
 }
 
+bool puglFocusExternalContent(PuglView* const view)
+{
+   #ifdef DAF_OS_WINDOWS
+    const HWND window = view->impl->hwnd;
+    if (IsChild(window, GetFocus()))
+        return true;
+
+    for (HWND child = GetWindow(window, GW_CHILD); child != nullptr; child = GetWindow(child, GW_HWNDNEXT))
+    {
+        if (IsWindowVisible(child) && IsWindowEnabled(child))
+        {
+            SetFocus(child);
+            return GetFocus() == child;
+        }
+    }
+   #elif defined(DAF_OS_MAC)
+    PuglWrapperView* const parent = view->impl->wrapperView;
+    NSWindow* const window = [parent window];
+    NSResponder* const responder = [window firstResponder];
+    if (responder != parent && [responder isKindOfClass:[NSView class]]
+        && [(NSView*)responder isDescendantOf:parent])
+        return true;
+
+    for (NSView* child in [[parent subviews] reverseObjectEnumerator])
+    {
+        if (child != view->impl->drawView && ![child isHidden] && [window makeFirstResponder:child])
+            return true;
+    }
+   #elif defined(DGL_PUGL_X11)
+    Display* const display = view->world->impl->display;
+    const Window parent = view->impl->win;
+    PuglX11ErrorTrap trap;
+    puglX11BeginErrorTrap(&trap, display);
+
+    Window current = None;
+    int revert = 0;
+    XGetInputFocus(display, &current, &revert);
+    bool focused = false;
+    while (current != None && current != PointerRoot && current != parent)
+    {
+        Window root = None, ancestor = None;
+        Window* children = nullptr;
+        unsigned count = 0;
+        if (!XQueryTree(display, current, &root, &ancestor, &children, &count))
+            break;
+        if (children != nullptr)
+            XFree(children);
+        focused = ancestor == parent;
+        if (focused || ancestor == root)
+            break;
+        current = ancestor;
+    }
+    if (!focused)
+    {
+        Window root = None, ancestor = None;
+        Window* children = nullptr;
+        unsigned count = 0;
+        if (XQueryTree(display, parent, &root, &ancestor, &children, &count))
+        {
+            while (count != 0)
+            {
+                const Window child = children[--count];
+                XWindowAttributes attrs = {};
+                if (XGetWindowAttributes(display, child, &attrs)
+                    && attrs.c_class == InputOutput && attrs.map_state == IsViewable)
+                {
+                    XSetInputFocus(display, child, RevertToPointerRoot, CurrentTime);
+                    focused = true;
+                    break;
+                }
+            }
+        }
+        if (children != nullptr)
+            XFree(children);
+    }
+    return !puglX11EndErrorTrap(&trap) && focused;
+   #else
+    (void)view;
+   #endif
+
+    return false;
+}
+
 // --------------------------------------------------------------------------------------------------------------------
 // bring view window into the foreground, aka "raise" window
 
@@ -252,8 +342,10 @@ void puglRaiseWindow(PuglView* const view)
    #elif defined(DAF_OS_WASM)
     // nothing
    #elif defined(DAF_OS_WINDOWS)
-    SetForegroundWindow(view->impl->hwnd);
-    SetActiveWindow(view->impl->hwnd);
+    const HWND window = view->impl->hwnd;
+    SetForegroundWindow(window);
+    if (IsWindow(window))
+        SetActiveWindow(window);
    #elif defined(DGL_PUGL_X11)
     XRaiseWindow(view->world->impl->display, view->impl->win);
    #elif defined(DGL_PUGL_WAYLAND)
@@ -399,9 +491,15 @@ void puglSetResizable(PuglView* const view, const bool resizable)
 
     if (const HWND hwnd = view->impl->hwnd)
     {
-        const uint winFlags = resizable ? GetWindowLong(hwnd, GWL_STYLE) |  (WS_SIZEBOX | WS_MAXIMIZEBOX)
-                                        : GetWindowLong(hwnd, GWL_STYLE) & ~(WS_SIZEBOX | WS_MAXIMIZEBOX);
-        SetWindowLong(hwnd, GWL_STYLE, winFlags);
+        const LONG style = GetWindowLong(hwnd, GWL_STYLE);
+        const LONG updated = resizable ? style |  (WS_SIZEBOX | WS_MAXIMIZEBOX)
+                                       : style & ~(WS_SIZEBOX | WS_MAXIMIZEBOX);
+        if (updated != style)
+        {
+            SetWindowLong(hwnd, GWL_STYLE, updated);
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE
+                       | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER);
+        }
     }
    #elif defined(DGL_PUGL_X11)
     puglUpdateSizeHints(view);

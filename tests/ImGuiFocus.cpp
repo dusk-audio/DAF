@@ -3,6 +3,7 @@
 #include "Application.hpp"
 #include "Window.hpp"
 #include "DearImGui.hpp"
+#include "ImGuiNativeCursor.hpp"
 
 #include <cstdio>
 
@@ -12,6 +13,7 @@ struct State
 {
     bool ctrl = false, shift = false, alt = false, super = false;
     bool up = false, a = false, mouse = false;
+    bool enter = false, keypadEnter = false;
     int characters = 0;
 };
 
@@ -74,6 +76,8 @@ private:
         state.super = io.KeySuper;
         state.up = ImGui::IsKeyPressed(ImGuiKey_UpArrow, false);
         state.a = ImGui::IsKeyDown(ImGuiKey_A);
+        state.enter = ImGui::IsKeyDown(ImGuiKey_Enter);
+        state.keypadEnter = ImGui::IsKeyDown(ImGuiKey_KeypadEnter);
         state.mouse = io.MouseDown[0];
         state.characters = io.InputQueueCharacters.Size;
     }
@@ -159,6 +163,70 @@ int main()
         check(view.frame().mouse, "keyboard focus loss cancelled a mouse drag");
         view.mouse(false);
         check(!view.frame().mouse, "mouse release did not finish the drag");
+    }
+    {
+        Harness view(window);
+        view.frame();
+        view.key(DGL::kKeyPadEnter, 0, true);
+        const auto keypad = view.frame();
+        check(keypad.keypadEnter && !keypad.enter, "keypad Enter press reached the wrong ImGui key");
+        view.key(DGL::kKeyPadEnter, 0, false);
+        check(!view.frame().keypadEnter, "keypad Enter release was discarded");
+        view.key(DGL::kKeyEnter, 0, true);
+        const auto enter = view.frame();
+        check(enter.enter && !enter.keypadEnter, "main Enter press reached the wrong ImGui key");
+    }
+    {
+        constexpr DGL::MouseCursor expected[] = {
+            DGL::kMouseCursorArrow,
+            DGL::kMouseCursorCaret,
+            DGL::kMouseCursorAllScroll,
+            DGL::kMouseCursorUpDown,
+            DGL::kMouseCursorLeftRight,
+            DGL::kMouseCursorUpRightDownLeft,
+            DGL::kMouseCursorUpLeftDownRight,
+            DGL::kMouseCursorHand,
+            DGL::kMouseCursorArrow, // Wait
+            DGL::kMouseCursorArrow, // Progress
+            DGL::kMouseCursorNotAllowed,
+            DGL::kMouseCursorGrab,
+            DGL::kMouseCursorGrabbing,
+        };
+        static_assert(sizeof(expected) / sizeof(expected[0]) == ImGuiMouseCursor_COUNT,
+                      "check every ImGui cursor");
+        for (int cursor = ImGuiMouseCursor_Arrow; cursor < ImGuiMouseCursor_COUNT; ++cursor)
+        {
+            ++checks;
+            if (DGL::mapImGuiMouseCursor(cursor) != expected[cursor])
+            {
+                ++failures;
+                std::fprintf(stderr, "FAIL: incorrect DGL mapping for ImGui cursor %d\n", cursor);
+            }
+        }
+        check(DGL::mapImGuiMouseCursor(ImGuiMouseCursor_None) == DGL::kMouseCursorNone,
+              "ImGui cursor None did not map to a hidden pointer");
+
+        DGL::ImGuiNativeCursor native;
+        ImGuiIO io;
+        DGL::MouseCursor applied = DGL::kMouseCursorNone;
+        int calls = 0;
+        const auto apply = [&](DGL::MouseCursor cursor) { applied = cursor; ++calls; };
+        native.update(ImGuiMouseCursor_Arrow, io, apply);
+        native.update(ImGuiMouseCursor_Arrow, io, apply);
+        native.update(ImGuiMouseCursor_Wait, io, apply);
+        check(calls == 1 && applied == DGL::kMouseCursorArrow, "native cursor received redundant updates");
+        native.update(ImGuiMouseCursor_Grab, io, apply);
+        check(calls == 2 && applied == DGL::kMouseCursorGrab, "native cursor missed a changed shape");
+        io.MouseDrawCursor = true;
+        native.update(ImGuiMouseCursor_Grab, io, apply);
+        check(calls == 3 && applied == DGL::kMouseCursorNone, "software cursor did not hide the pointer");
+        io.MouseDrawCursor = false;
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+        native.update(ImGuiMouseCursor_Grabbing, io, apply);
+        check(calls == 3, "native cursor changed despite the ImGui opt-out");
+        io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+        native.update(ImGuiMouseCursor_Grabbing, io, apply);
+        check(calls == 4 && applied == DGL::kMouseCursorGrabbing, "native cursor did not resume after opt-out");
     }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

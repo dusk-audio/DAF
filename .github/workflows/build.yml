@@ -109,6 +109,15 @@ jobs:
         cmake -S tests/displays -B build-displays -DCMAKE_BUILD_TYPE=Release
         cmake --build build-displays -j ${{ env.JOBS }}
         ctest --test-dir build-displays --output-on-failure --no-tests=error
+    - name: Cocoa application menu and staged quit
+      if: ${{ runner.os == 'macOS' }}
+      env:
+        CFLAGS: -Werror
+        CXXFLAGS: -Werror
+      run: |
+        make -C dgl ../build/libdgl-stub.a USE_WEB_VIEW=false -j5
+        make -C tests ../build/tests/CocoaApplication.stub USE_WEB_VIEW=false -j5
+        ./build/tests/CocoaApplication.stub
     - name: Cocoa file drop target
       if: ${{ runner.os == 'macOS' }}
       env:

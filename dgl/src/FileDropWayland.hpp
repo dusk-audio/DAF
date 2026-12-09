@@ -466,10 +466,15 @@ static void puglWaylandDropReadable(PuglWorldInternals* const impl)
     puglWaylandDropPost(impl, PuglWaylandDropTarget::Message::kReadable);
 }
 
+static double puglWaylandDropDeadline(const PuglWorldInternals* const impl)
+{
+    return impl->drop != nullptr && ! impl->drop->busy ? impl->drop->session.getDeadline() : 0.0;
+}
+
 static void puglWaylandDropTick(PuglWorldInternals* const impl)
 {
     // a nested event loop ticks over and over; the call it is nested in ticks when it is done
-    if (impl->drop != nullptr && ! impl->drop->busy && impl->drop->session.getDeadline() > 0.0)
+    if (puglWaylandDropDeadline(impl) > 0.0)
         puglWaylandDropPost(impl, PuglWaylandDropTarget::Message::kTick);
 }
 

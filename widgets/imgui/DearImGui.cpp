@@ -17,6 +17,7 @@
 
 #include "DearImGui.hpp"
 #include "Application.hpp"
+#include "ImGuiNativeCursor.hpp"
 
 #ifndef DGL_NO_SHARED_RESOURCES
 # include "src/Resources.hpp"
@@ -128,6 +129,7 @@ struct ImGuiWidget<BaseWidget>::PrivateData {
     double scaleFactor;
     float fontSize;
     double lastFrameTime;
+    ImGuiNativeCursor nativeCursor;
 
     // the font this widget added to the atlas itself, nullptr if none
     ImFont* ownFont;
@@ -158,6 +160,9 @@ struct ImGuiWidget<BaseWidget>::PrivateData {
 
         ImGuiIO& io(ImGui::GetIO());
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+       #if !defined(DAF_OS_HAIKU) && !defined(DAF_OS_WASM)
+        io.BackendFlags |= ImGuiBackendFlags_HasMouseCursors;
+       #endif
         io.DisplaySize.x = self->getWidth() != 0 ? self->getWidth() : 640 * scaleFactor;
         io.DisplaySize.y = self->getHeight() != 0 ? self->getHeight() : 480 * scaleFactor;
         // not needed, we handle this ourselves
@@ -371,6 +376,11 @@ void ImGuiWidget<BaseWidget>::onDisplay()
 
     ImGui::NewFrame();
     onImGuiDisplay();
+   #if !defined(DAF_OS_HAIKU) && !defined(DAF_OS_WASM)
+    imData->nativeCursor.update(ImGui::GetMouseCursor(), io, [this](const MouseCursor cursor) {
+        this->getTopLevelWidget()->getWindow().setCursor(cursor);
+    });
+   #endif
     ImGui::Render();
 
     /*
@@ -518,8 +528,8 @@ bool ImGuiWidget<BaseWidget>::onKeyboard(const Widget::KeyboardEvent& event)
     case kKeyPad7: key = ImGuiKey_Keypad7; break;
     case kKeyPad8: key = ImGuiKey_Keypad8; break;
     case kKeyPad9: key = ImGuiKey_Keypad9; break;
+    case kKeyPadEnter: key = ImGuiKey_KeypadEnter; break;
     /*
-    case kKeyPadEnter: key = ImGuiKey_; break;
     case kKeyPadPageUp: key = ImGuiKey_; break;
     case kKeyPadPageDown: key = ImGuiKey_; break;
     case kKeyPadEnd: key = ImGuiKey_; break;
@@ -541,7 +551,6 @@ bool ImGuiWidget<BaseWidget>::onKeyboard(const Widget::KeyboardEvent& event)
     case kKeyPadSubtract: key = ImGuiKey_KeypadSubtract; break;
     case kKeyPadDecimal: key = ImGuiKey_KeypadDecimal; break;
     case kKeyPadDivide: key = ImGuiKey_KeypadDivide; break;
-    /* FIXME missing ImGuiKey_KeypadEnter */
     // A key ImGui has no name for (space, for one) still belongs to a text field being edited.
     default: return io.WantTextInput;
     }

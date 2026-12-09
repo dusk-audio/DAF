@@ -22,7 +22,11 @@
 #include "PuglDisplayInfo.hpp"
 
 #include <list>
+#include <atomic>
+#include <chrono>
+#include <deque>
 #include <memory>
+#include <mutex>
 
 #ifdef DAF_OS_WINDOWS
 # ifndef NOMINMAX
@@ -30,7 +34,7 @@
 # endif
 # include <winsock2.h>
 # include <windows.h>
-typedef HANDLE d_ThreadHandle;
+typedef DWORD d_ThreadHandle;
 #else
 # include <pthread.h>
 typedef pthread_t d_ThreadHandle;
@@ -64,10 +68,10 @@ struct Application::PrivateData : IdleCallback {
     bool isStarting;
 
     /** Whether the applicating is about to quit, or already stopped. Defaults to false. */
-    bool isQuitting;
+    std::atomic<bool> isQuitting;
 
     /** Helper for safely close everything from main thread. */
-    bool isQuittingInNextCycle;
+    std::atomic<bool> isQuittingInNextCycle;
 
     /** When true force all windows to be repainted on next idle. */
     bool needsRepaint;
@@ -89,6 +93,36 @@ struct Application::PrivateData : IdleCallback {
     std::shared_ptr<std::function<void()>> displayChangeCallback;
     std::vector<PuglDisplayInfo> displaySnapshot;
     uint64_t displayRevision = 0;
+    bool needsTimedIdle = false;
+
+   #ifdef DAF_OS_MAC
+    std::shared_ptr<std::function<void()>> macActionCallbacks[3];
+    std::shared_ptr<std::function<void(const std::vector<std::string>&)>> macOpenFilesCallback;
+    void setMacActionCallback(Application& app, unsigned action, std::function<void()> callback);
+    void registerMacQuitIdleHandler();
+   #endif
+
+    enum class QuitRequestState { Idle, Queued, Pending };
+    std::atomic<QuitRequestState> quitRequestState{QuitRequestState::Idle};
+    std::shared_ptr<std::function<void()>> quitRequestCallback;
+
+    typedef std::chrono::steady_clock Clock;
+    struct Timer {
+        uint64_t id;
+        std::chrono::milliseconds interval;
+        Clock::time_point deadline;
+        std::function<void()> callback;
+        bool active;
+        bool running;
+    };
+
+    mutable std::mutex postMutex;
+    std::deque<std::function<void()>> posts;
+    std::vector<std::shared_ptr<Timer>> timers;
+    uint64_t nextTimer = 1;
+
+    static thread_local PrivateData* standaloneWorlds;
+    PrivateData* nextStandalone = nullptr;
 
     /** Constructor and destructor */
     explicit PrivateData(bool standalone, Type type, WindowSystem windowSystem);
@@ -108,6 +142,10 @@ struct Application::PrivateData : IdleCallback {
 
     /** Run Pugl world update for @a timeoutInMs, and then each idle callback in order of registration. */
     void idle(uint timeoutInMs);
+    void exec(double maximumWait);
+    void dispatchPostedWork();
+    void dispatchTimers();
+    double nextDeadline() const;
 
     /** Run each idle callback without updating pugl world. */
     void triggerIdleCallbacks();
@@ -121,6 +159,10 @@ struct Application::PrivateData : IdleCallback {
     /** Set flag indicating application is quitting, and close all windows in reverse order of registration.
         For standalone mode only. */
     void quit();
+    bool requestQuit();
+    void respondToQuitRequest(bool accept);
+    void dispatchQuitRequest();
+    void updateNativeQuitRequestHandler();
 
     /** Get time via pugl */
     double getTime() const;

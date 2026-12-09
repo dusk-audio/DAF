@@ -16,14 +16,21 @@ typedef PIXELFORMATDESCRIPTOR PuglWinPFD;
 
 // DGL: the OLE target of a view that accepts file drops, see FileDropWin.hpp
 struct PuglWinDropTarget;
+struct PuglWinFrameClock;
 
 struct PuglWorldInternalsImpl {
   double    timerFrequency;
   uint64_t  displayRevision;
   HWND      displayListener;
+  HWND      wakeWindow;
   HANDLE    displayScaleEvent;
+  HANDLE    displayScaleWait;
   HMODULE   displayScaleModule;
   DWORD_PTR displayScaleCookie;
+  HCURSOR   handCursors[2];
+  bool      (*quitRequest)(void*, bool);
+  void*     quitRequestData;
+  bool      canDeferQuit;
 };
 
 struct PuglInternalsImpl {
@@ -38,6 +45,7 @@ struct PuglInternalsImpl {
   PuglBlob        clipboard;
   PuglSurface*    surface;
   PuglWinDropTarget* drop; // DGL: null until the view first accepts file drops
+  PuglWinFrameClock* frameClock;
   double          scaleFactor;
   bool            mapped;
   bool            flashing;

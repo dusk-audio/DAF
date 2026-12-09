@@ -10,6 +10,7 @@
 #include "macros.h"
 #include "platform.h"
 #include "types.h"
+#include "../../pugl-extra/HandCursors.h"
 
 #include <pugl/pugl.h>
 
@@ -18,8 +19,13 @@
 #include <X11/Xlib.h>
 #include <X11/Xresource.h>
 #include <X11/Xutil.h>
+#include <X11/cursorfont.h>
 #include <X11/keysym.h>
 #include <sys/time.h>
+
+#ifdef DGL_OPENGL
+#  include <GL/glx.h>
+#endif
 
 #ifndef USE_XRANDR
 #  if __has_include(<X11/extensions/Xrandr.h>)
@@ -58,8 +64,6 @@
 #  include <X11/Xcursor/Xcursor.h>
 #endif
 
-#include <sys/select.h>
-
 #include <limits.h>
 #include <math.h>
 #include <stdbool.h>
@@ -68,6 +72,8 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "../../pugl-extra/UnixWake.hpp"
 
 #ifdef __cplusplus
 #  define PUGL_INIT_STRUCT \
@@ -96,6 +102,8 @@ static const char* const cursorNames[PUGL_NUM_CURSORS] = {
   "size_bdiag",        // UP_RIGHT_DOWN_LEFT
   "all-scroll",        // ALL_SCROLL
   NULL,                // NONE, drawn from an empty pixmap instead of a theme
+  "grab",              // GRAB
+  "grabbing",          // GRABBING
 };
 #endif
 
@@ -164,16 +172,16 @@ puglX11BeginErrorTrap(PuglX11ErrorTrap* const trap, Display* const display)
   puglX11ActiveErrorTrap = trap;
 }
 
-/// Return the error code of the first request inside the trap that failed, or 0
+/// Return the first trapped error code, optionally waiting for outstanding requests.
 static unsigned char
-puglX11EndErrorTrap(PuglX11ErrorTrap* const trap)
+puglX11EndErrorTrap(PuglX11ErrorTrap* const trap, const bool sync = true)
 {
   // Wait for the server to answer every request made inside the trap, and so
   // to report its errors while the trap still catches them. With no request
   // outstanding, every error has already been read, and syncing would only
   // cost each idle update a round trip.
-  if (trap->display && LastKnownRequestProcessed(trap->display) + 1U !=
-                         NextRequest(trap->display)) {
+  if (sync && trap->display && LastKnownRequestProcessed(trap->display) + 1U !=
+                                 NextRequest(trap->display)) {
     XSync(trap->display, False);
   }
   puglX11ActiveErrorTrap = trap->outer;
@@ -288,6 +296,12 @@ puglInitWorldInternals(const PuglWorldType type, const PuglWorldFlags flags)
   PuglWorldInternals* impl =
     (PuglWorldInternals*)calloc(1, sizeof(PuglWorldInternals));
 
+  if (!impl || !puglCreateWakePipe(impl->wakeFds)) {
+    free(impl);
+    XCloseDisplay(display);
+    return NULL;
+  }
+
   impl->display     = display;
   impl->scaleFactor = puglX11ScaleFromResources(XResourceManagerString(display));
 
@@ -366,10 +380,6 @@ puglInitViewInternals(PuglWorld* const world)
 
   impl->clipboard.selection = world->impl->atoms.CLIPBOARD;
   impl->clipboard.property  = XA_PRIMARY;
-
-#if USE_XCURSOR
-  impl->cursorName = cursorNames[PUGL_CURSOR_ARROW];
-#endif
 
   return impl;
 }
@@ -499,29 +509,154 @@ puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
 }
 
 static PuglStatus
-pollX11Socket(PuglWorld* const world, const double timeout)
+pollX11Socket(PuglWorld* const world,
+              const double timeout,
+              bool* const woken = NULL)
 {
+  if (woken) {
+    *woken = puglDrainWakePipe(world->impl->wakeFds[0]);
+    if (*woken) {
+      return PUGL_SUCCESS;
+    }
+  }
   if (XPending(world->impl->display) > 0) {
     return PUGL_SUCCESS;
   }
 
-  const int fd   = ConnectionNumber(world->impl->display);
-  const int nfds = fd + 1;
-  int       ret  = 0;
-  fd_set    fds;
-  FD_ZERO(&fds); // NOLINT
-  FD_SET(fd, &fds);
-
-  if (timeout < 0.0) {
-    ret = select(nfds, &fds, NULL, NULL, NULL);
-  } else {
-    const long     sec  = (long)timeout;
-    const long     usec = (long)((timeout - (double)sec) * 1e6);
-    struct timeval tv   = {sec, usec};
-    ret                 = select(nfds, &fds, NULL, NULL, &tv);
+  struct pollfd fds[] = {{ConnectionNumber(world->impl->display), POLLIN, 0},
+                         {world->impl->wakeFds[0], POLLIN, 0}};
+  const int ret = poll(fds, woken ? 2U : 1U, puglPollTimeoutMs(timeout));
+  if (woken && ret > 0 && (fds[1].revents & POLLIN)) {
+    *woken = puglDrainWakePipe(fds[1].fd);
   }
 
   return ret < 0 ? PUGL_UNKNOWN_ERROR : PUGL_SUCCESS;
+}
+
+static bool
+puglPlatformWake(const PuglWorld* const world) noexcept
+{
+  return puglSignalWakePipe(world->impl->wakeFds[1]);
+}
+
+static bool
+puglX11FrameVisible(const PuglInternals* const impl)
+{
+  return impl->frameRequested && impl->win && impl->mapped && !impl->iconified &&
+         !impl->frameObscured;
+}
+
+static bool
+puglPlatformSetFrameCallback(PuglView* const view, const bool enabled)
+{
+  PuglInternals* const impl = view->impl;
+  if (impl->frameRequested == enabled) {
+    return true;
+  }
+  if (enabled) {
+#if defined(DGL_OPENGL) && defined(GLX_OML_sync_control)
+    const char* const extensions =
+      glXQueryExtensionsString(view->world->impl->display, impl->screen);
+    if (!extensions || !strstr(extensions, "GLX_OML_sync_control")) {
+      return false;
+    }
+#else
+    return false;
+#endif
+  }
+
+  impl->frameRequested = enabled;
+  impl->frameSequenceKnown = false;
+  impl->frameProbeTime = 0.0;
+  impl->frameRateProbeTime = 0.0;
+  impl->frameRate = 0.0;
+  return true;
+}
+
+static bool
+puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
+{
+#if defined(DGL_OPENGL) && defined(GLX_OML_sync_control)
+  PuglInternals* const impl = view->impl;
+  if (!puglX11FrameVisible(impl)) {
+    impl->frameSequenceKnown = false;
+    return false;
+  }
+
+  const double now = puglGetTime(view->world);
+  if (now < impl->frameProbeTime) {
+    return false;
+  }
+
+  static const auto getSyncValues =
+    (PFNGLXGETSYNCVALUESOMLPROC)glXGetProcAddress((const GLubyte*)"glXGetSyncValuesOML");
+  static const auto getMscRate =
+    (PFNGLXGETMSCRATEOMLPROC)glXGetProcAddress((const GLubyte*)"glXGetMscRateOML");
+  Display* const display = view->world->impl->display;
+
+  // A wait for MSC would block native event dispatch. Probe at most twice per refresh and
+  // signal only a real counter advance. An unknown rate still never creates timer-only ticks.
+  int64_t ust = 0, msc = 0, sbc = 0;
+  PuglX11ErrorTrap trap;
+  puglX11BeginErrorTrap(&trap, display);
+  const bool sampled = getSyncValues && getSyncValues(display, impl->win, &ust, &msc, &sbc);
+  if (sampled && now >= impl->frameRateProbeTime) {
+    int32_t numerator = 0, denominator = 0;
+    impl->frameRate = getMscRate && getMscRate(display, impl->win, &numerator, &denominator) &&
+                          numerator > 0 && denominator > 0
+                        ? (double)numerator / denominator : 0.0;
+    impl->frameRateProbeTime = now + 1.0;
+  }
+  const bool failed = puglX11EndErrorTrap(&trap, false) || !sampled;
+  impl->frameProbeTime = now + (failed ? 0.25 : 0.5 / MAX(60.0, impl->frameRate));
+  if (failed) {
+    impl->frameSequenceKnown = false;
+    return false;
+  }
+
+  const bool ready = impl->frameSequenceKnown && msc > impl->frameSequence;
+  impl->frameSequence = msc;
+  impl->frameSequenceKnown = true;
+  time = now;
+  refreshRate = impl->frameRate;
+  return ready;
+#else
+  (void)view;
+  (void)time;
+  (void)refreshRate;
+  return false;
+#endif
+}
+
+static double
+puglPlatformCollectWaitFds(const PuglWorld* const world,
+                           std::vector<struct pollfd>& fds)
+{
+  Display* const display = world->impl->display;
+  fds.push_back({ConnectionNumber(display), POLLIN, 0});
+  fds.push_back({world->impl->wakeFds[0], POLLIN, 0});
+
+  // XPending checks Xlib's own queue and flushes requests before the shared poll.
+  // Catch any errors it reads without adding a synchronous round trip to the wait.
+  PuglX11ErrorTrap trap;
+  puglX11BeginErrorTrap(&trap, display);
+  const bool pending = XPending(display) > 0;
+  puglX11EndErrorTrap(&trap, false);
+  if (pending) {
+    return 0.0;
+  }
+
+  const double now = puglGetTime(world);
+  const double deadline = puglX11DropDeadline(world);
+  double wait = deadline > 0.0 ? MAX(0.0, deadline - now) : -1.0;
+  for (size_t i = 0; i < world->numViews; ++i) {
+    const PuglInternals* const impl = world->views[i]->impl;
+    if (puglX11FrameVisible(impl)) {
+      const double frameWait = MAX(0.0, impl->frameProbeTime - now);
+      wait = wait < 0.0 ? frameWait : MIN(wait, frameWait);
+    }
+  }
+  return wait;
 }
 
 static PuglView*
@@ -653,6 +788,7 @@ defineCursorName(PuglView* const view, const char* const name)
   XFreeCursor(display, cur);
   return PUGL_SUCCESS;
 }
+#endif
 
 static PuglStatus
 defineEmptyCursor(PuglView* const view)
@@ -679,7 +815,64 @@ defineEmptyCursor(PuglView* const view)
   XFreeCursor(display, cur);
   return PUGL_SUCCESS;
 }
-#endif
+
+static Cursor
+loadHandCursor(Display* const display, const Window window, const unsigned hand)
+{
+  const unsigned size = PUGL_HAND_CURSOR_SIZE;
+  char source[PUGL_HAND_CURSOR_SIZE * PUGL_HAND_CURSOR_SIZE / 8] = {0};
+  char mask[PUGL_HAND_CURSOR_SIZE * PUGL_HAND_CURSOR_SIZE / 8] = {0};
+
+  for (unsigned y = 0; y < size; ++y) {
+    for (unsigned x = 0; x < size; ++x) {
+      const char pixel = puglHandCursorPixels[hand][y][x];
+      const unsigned byte = (y * size + x) / 8U;
+      const unsigned bit = 1U << (x % 8U);
+      if (pixel == 'X') {
+        source[byte] |= (char)bit;
+      }
+      if (pixel == 'X' || pixel == '.') {
+        mask[byte] |= (char)bit;
+      }
+    }
+  }
+
+  const Pixmap shape = XCreateBitmapFromData(display, window, source, size, size);
+  if (!shape) {
+    return 0;
+  }
+  const Pixmap coverage = XCreateBitmapFromData(display, window, mask, size, size);
+  XColor black = PUGL_INIT_STRUCT;
+  XColor white = PUGL_INIT_STRUCT;
+  white.red = white.green = white.blue = 65535;
+  const Cursor cursor = coverage ? XCreatePixmapCursor(display, shape, coverage, &black, &white,
+                                                        PUGL_HAND_CURSOR_HOTSPOT, PUGL_HAND_CURSOR_HOTSPOT) : 0;
+  if (coverage) {
+    XFreePixmap(display, coverage);
+  }
+  XFreePixmap(display, shape);
+  return cursor;
+}
+
+static PuglStatus
+defineFallbackCursor(PuglView* const view, const PuglCursor cursor)
+{
+  static const unsigned glyphs[] = {XC_left_ptr, XC_xterm, XC_crosshair, XC_hand2, XC_X_cursor,
+                                    XC_sb_h_double_arrow, XC_sb_v_double_arrow,
+                                    XC_bottom_right_corner, XC_bottom_left_corner, XC_fleur};
+  Display* const display = view->world->impl->display;
+  const Window window = view->impl->win;
+  const unsigned index = (unsigned)cursor;
+  const Cursor cur = index < sizeof(glyphs) / sizeof(glyphs[0])
+                       ? XCreateFontCursor(display, glyphs[index])
+                       : loadHandCursor(display, window, cursor == PUGL_CURSOR_GRABBING);
+  if (!cur) {
+    return PUGL_UNKNOWN_ERROR;
+  }
+  XDefineCursor(display, window, cur);
+  XFreeCursor(display, cur);
+  return PUGL_SUCCESS;
+}
 
 static void
 clearX11Clipboard(PuglX11Clipboard* const board)
@@ -1015,6 +1208,8 @@ puglFreeWorldInternals(PuglWorld* const world)
   }
   puglX11EndErrorTrap(&trap);
   XCloseDisplay(world->impl->display);
+  close(world->impl->wakeFds[0]);
+  close(world->impl->wakeFds[1]);
   free(world->impl->timers);
   free(world->impl);
 }
@@ -1453,6 +1648,7 @@ translateEvent(PuglView* const view, XEvent xevent)
     event = translatePropertyNotify(view, &xevent);
     break;
   case VisibilityNotify:
+    view->impl->frameObscured = xevent.xvisibility.state == VisibilityFullyObscured;
     event = getCurrentConfiguration(view, &xevent);
     break;
   case MapNotify:
@@ -2225,17 +2421,19 @@ puglUpdate(PuglWorld* const world, const double timeout)
   PuglX11ErrorTrap trap;
   puglX11BeginErrorTrap(&trap, world->impl->display);
 
+  bool woken = false;
   if (timeout < 0.0) {
-    if (!(st0 = pollX11Socket(world, timeout))) {
+    if (!(st0 = pollX11Socket(world, timeout, &woken))) {
       st0 = dispatchX11Events(world);
     }
   } else if (timeout <= 0.001) {
+    puglDrainWakePipe(world->impl->wakeFds[0]);
     st0 = dispatchX11Events(world);
   } else {
     const double endTime = startTime + timeout - 0.001;
     double       t       = startTime;
-    while (!st0 && t < endTime) {
-      if (!(st0 = pollX11Socket(world, endTime - t))) {
+    while (!st0 && !woken && t < endTime) {
+      if (!(st0 = pollX11Socket(world, endTime - t, &woken))) {
         st0 = dispatchX11Events(world);
       }
 
@@ -2492,27 +2690,30 @@ puglSetClipboard(PuglView* const   view,
 PuglStatus
 puglSetCursor(PuglView* const view, const PuglCursor cursor)
 {
-#if USE_XCURSOR
-  PuglInternals* const impl  = view->impl;
-  const unsigned       index = (unsigned)cursor;
-  const unsigned       count = sizeof(cursorNames) / sizeof(cursorNames[0]);
-  if (index >= count) {
+  PuglInternals* const impl = view->impl;
+  if ((unsigned)cursor >= PUGL_NUM_CURSORS) {
     return PUGL_BAD_PARAMETER;
   }
 
-  const char* const name = cursorNames[index];
-  if (!impl->win || impl->cursorName == name) {
+  if (!impl->win || impl->cursor == cursor) {
     return PUGL_SUCCESS;
   }
 
-  impl->cursorName = name;
-
-  return name ? defineCursorName(view, name) : defineEmptyCursor(view);
-#else
-  (void)view;
-  (void)cursor;
-  return PUGL_UNSUPPORTED;
+  PuglStatus status = PUGL_FAILURE;
+  if (cursor == PUGL_CURSOR_NONE) {
+    status = defineEmptyCursor(view);
+  } else {
+#if USE_XCURSOR
+    status = defineCursorName(view, cursorNames[(unsigned)cursor]);
 #endif
+    if (status) {
+      status = defineFallbackCursor(view, cursor);
+    }
+  }
+  if (!status) {
+    impl->cursor = cursor;
+  }
+  return status;
 }
 
 // Semi-public platform API used by backends

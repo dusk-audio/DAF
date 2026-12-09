@@ -20,6 +20,11 @@
 
 #include "pugl.hpp"
 
+#if defined(DAF_OS_LINUX) || defined(DAF_OS_MAC)
+# include "ApplicationSignals.hpp"
+#endif
+
+#include <algorithm>
 #include <ctime>
 #include <utility>
 
@@ -31,7 +36,7 @@ typedef std::list<DGL_NAMESPACE::Window*>::reverse_iterator WindowListReverseIte
 static d_ThreadHandle getCurrentThreadHandle() noexcept
 {
    #ifdef DAF_OS_WINDOWS
-    return GetCurrentThread();
+    return GetCurrentThreadId();
    #else
     return pthread_self();
    #endif
@@ -40,10 +45,81 @@ static d_ThreadHandle getCurrentThreadHandle() noexcept
 static bool isThisTheMainThread(const d_ThreadHandle mainThreadHandle) noexcept
 {
    #ifdef DAF_OS_WINDOWS
-    return GetCurrentThread() == mainThreadHandle; // IsGUIThread ?
+    return getCurrentThreadHandle() == mainThreadHandle;
    #else
     return pthread_equal(getCurrentThreadHandle(), mainThreadHandle) != 0;
    #endif
+}
+
+thread_local Application::PrivateData* Application::PrivateData::standaloneWorlds = nullptr;
+
+bool Application::isMainThread() const noexcept
+{
+    return isThisTheMainThread(pData->mainThreadHandle);
+}
+
+bool Application::post(std::function<void()> callback)
+{
+    if (!callback || pData->world == nullptr)
+        return false;
+
+    const std::lock_guard<std::mutex> lock(pData->postMutex);
+    pData->posts.push_back(std::move(callback));
+    if (pData->isStandalone && !puglWakeWorld(pData->world))
+    {
+        pData->posts.pop_back();
+        return false;
+    }
+    return true;
+}
+
+void Application::setQuitRequestCallback(std::function<void()> callback)
+{
+    DAF_SAFE_ASSERT_RETURN(isMainThread(),);
+    pData->quitRequestCallback = callback
+        ? std::make_shared<std::function<void()>>(std::move(callback)) : nullptr;
+    pData->updateNativeQuitRequestHandler();
+}
+
+void Application::requestQuit()
+{
+    pData->requestQuit();
+}
+
+void Application::respondToQuitRequest(const bool accept)
+{
+    DAF_SAFE_ASSERT_RETURN(isMainThread(),);
+    pData->respondToQuitRequest(accept);
+}
+
+uint64_t Application::addTimer(const uint intervalInMs, std::function<void()> callback)
+{
+    DAF_SAFE_ASSERT_RETURN(isMainThread(), 0);
+    if (!intervalInMs || !callback || !pData->nextTimer)
+        return 0;
+
+    const uint64_t id = pData->nextTimer++;
+    const std::chrono::milliseconds interval(intervalInMs);
+    pData->timers.push_back(std::make_shared<PrivateData::Timer>(
+        PrivateData::Timer{id, interval, PrivateData::Clock::now() + interval,
+                           std::move(callback), true, false}));
+    return id;
+}
+
+bool Application::removeTimer(const uint64_t timer)
+{
+    DAF_SAFE_ASSERT_RETURN(isMainThread(), false);
+    auto& timers = pData->timers;
+    const auto found = std::find_if(timers.begin(), timers.end(),
+        [timer](const std::shared_ptr<PrivateData::Timer>& entry) {
+            return entry->id == timer;
+        });
+    if (found == timers.end())
+        return false;
+
+    (*found)->active = false;
+    timers.erase(found);
+    return true;
 }
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -176,11 +252,42 @@ Application::PrivateData::PrivateData(PuglWorld* const nativeWorld, const bool s
    #else
     puglSetWorldString(world, PUGL_CLASS_NAME, DAF_MACRO_AS_STRING(DGL_NAMESPACE));
    #endif
+
+    if (isStandalone)
+    {
+        nextStandalone = standaloneWorlds;
+        standaloneWorlds = this;
+        updateNativeQuitRequestHandler();
+       #if defined(DAF_OS_LINUX) || defined(DAF_OS_MAC)
+        applicationSignals().attach(this, [](void* const handle) {
+            return static_cast<PrivateData*>(handle)->requestQuit();
+        });
+       #endif
+    }
 }
 
 Application::PrivateData::~PrivateData()
 {
     *alive = false;
+    if (isStandalone)
+    {
+       #if defined(DAF_OS_LINUX) || defined(DAF_OS_MAC)
+        if (world != nullptr)
+            applicationSignals().detach(this);
+       #endif
+        if (world != nullptr)
+            puglSetNativeQuitRequestHandler(world, nullptr, nullptr, false);
+
+        for (PrivateData** entry = &standaloneWorlds; *entry; entry = &(*entry)->nextStandalone)
+        {
+            if (*entry == this)
+            {
+                *entry = nextStandalone;
+                break;
+            }
+        }
+    }
+
     DAF_SAFE_ASSERT(isStarting || isQuitting);
     DAF_SAFE_ASSERT(visibleWindows == 0);
 
@@ -206,18 +313,27 @@ void Application::PrivateData::oneWindowClosed() noexcept
 {
     DAF_SAFE_ASSERT_RETURN(visibleWindows != 0,);
 
-    if (--visibleWindows == 0)
-        isQuitting = true;
+    if (--visibleWindows != 0)
+        return;
+
+   #ifdef DAF_OS_MAC
+    if (macActionCallbacks[static_cast<unsigned>(PuglMacAppAction::Reopen)])
+        return;
+   #endif
+    isQuitting = true;
 }
 
 // --------------------------------------------------------------------------------------------------------------------
 
 void Application::PrivateData::idle(const uint timeoutInMs)
 {
-    if (isQuittingInNextCycle)
+    const auto running = alive;
+    needsTimedIdle = false;
+    if (isQuittingInNextCycle.exchange(false))
     {
         quit();
-        isQuittingInNextCycle = false;
+        if (!*running)
+            return;
     }
 
     if (world != nullptr)
@@ -229,7 +345,149 @@ void Application::PrivateData::idle(const uint timeoutInMs)
         puglUpdate(world, timeoutInSeconds);
     }
 
-    triggerIdleCallbacks();
+    if (*running)
+        dispatchQuitRequest();
+    if (*running)
+        triggerIdleCallbacks();
+}
+
+void Application::PrivateData::exec(const double maximumWait)
+{
+    if (world == nullptr)
+        return;
+
+    static thread_local bool dispatching = false;
+    DAF_SAFE_ASSERT_RETURN(!dispatching,);
+    struct Scope {
+        bool& active;
+        ~Scope() { active = false; }
+    } scope{dispatching};
+    dispatching = true;
+
+    const auto running = alive;
+    struct Entry {
+        PrivateData* app;
+        std::shared_ptr<bool> alive;
+    };
+    std::vector<Entry> apps;
+    std::vector<PuglWorld*> worlds;
+    while (*running && !isQuitting)
+    {
+        PrivateData* const previousHead = standaloneWorlds;
+        apps.clear();
+        apps.push_back({this, running});
+        for (PrivateData* entry = standaloneWorlds; entry; entry = entry->nextStandalone)
+            if (entry != this)
+                apps.push_back({entry, entry->alive});
+
+        for (const Entry& entry : apps)
+        {
+            if (*entry.alive && !entry.app->isQuitting)
+                entry.app->idle(0);
+            if (!*running || isQuitting)
+                return;
+        }
+
+        // Include applications created by a callback in the next dispatch cycle.
+        if (standaloneWorlds != previousHead)
+            continue;
+
+        double timeout = maximumWait;
+        worlds.clear();
+        for (PrivateData* entry = standaloneWorlds; entry; entry = entry->nextStandalone)
+        {
+            if (entry->isQuitting)
+                continue;
+
+            worlds.push_back(entry->world);
+            const double next = entry->nextDeadline();
+            if (next >= 0.0 && (timeout < 0.0 || next < timeout))
+                timeout = next;
+        }
+        puglWaitForWorlds(worlds.data(), worlds.size(), timeout);
+    }
+}
+
+double Application::PrivateData::nextDeadline() const
+{
+    if (isQuittingInNextCycle || quitRequestState == QuitRequestState::Queued)
+        return 0.0;
+    {
+        const std::lock_guard<std::mutex> lock(postMutex);
+        if (!posts.empty())
+            return 0.0;
+    }
+
+    const auto now = Clock::now();
+    double seconds = needsTimedIdle ? 0.03 : -1.0;
+    for (const auto& timer : timers)
+    {
+        if (timer->running)
+            continue;
+
+        const double delay = std::max(0.0, std::chrono::duration<double>(timer->deadline - now).count());
+        if (seconds < 0.0 || delay < seconds)
+            seconds = delay;
+    }
+    return seconds;
+}
+
+void Application::PrivateData::dispatchPostedWork()
+{
+    const auto running = alive;
+    size_t count;
+    {
+        const std::lock_guard<std::mutex> lock(postMutex);
+        count = posts.size();
+    }
+
+    while (count-- != 0 && *running)
+    {
+        std::function<void()> callback;
+        {
+            const std::lock_guard<std::mutex> lock(postMutex);
+            if (posts.empty())
+                break;
+
+            callback = std::move(posts.front());
+            posts.pop_front();
+        }
+        callback();
+    }
+}
+
+static std::chrono::steady_clock::time_point nextTimerTick(
+    const std::chrono::steady_clock::time_point deadline,
+    const std::chrono::steady_clock::time_point now,
+    const std::chrono::milliseconds interval)
+{
+    return deadline + interval * ((now - deadline) / interval + 1);
+}
+
+void Application::PrivateData::dispatchTimers()
+{
+    const auto running = alive;
+    const auto now = Clock::now();
+    auto pending = timers;
+    std::stable_sort(pending.begin(), pending.end(),
+        [](const std::shared_ptr<Timer>& a, const std::shared_ptr<Timer>& b) {
+            return a->deadline < b->deadline;
+        });
+    for (const auto& timer : pending)
+    {
+        if (!*running)
+            return;
+        if (!timer->active || timer->running || timer->deadline > now)
+            continue;
+
+        timer->deadline = nextTimerTick(timer->deadline, now, timer->interval);
+        struct Scope {
+            Timer& timer;
+            ~Scope() { timer.running = false; }
+        } scope{*timer};
+        timer->running = true;
+        timer->callback();
+    }
 }
 
 void Application::PrivateData::idleCallback()
@@ -250,7 +508,12 @@ void Application::PrivateData::idleCallback()
 
 void Application::PrivateData::triggerIdleCallbacks()
 {
-    idleCallbacks.trigger();
+    const auto running = alive;
+    dispatchPostedWork();
+    if (*running)
+        dispatchTimers();
+    if (*running)
+        idleCallbacks.trigger();
 }
 
 void Application::PrivateData::repaintIfNeeeded()
@@ -267,18 +530,74 @@ void Application::PrivateData::repaintIfNeeeded()
     }
 }
 
+void Application::PrivateData::updateNativeQuitRequestHandler()
+{
+    if (isStandalone && world != nullptr)
+        puglSetNativeQuitRequestHandler(world, [](void* const handle, const bool sessionEnding) {
+            PrivateData& app = *static_cast<PrivateData*>(handle);
+            if (sessionEnding)
+            {
+                app.quit();
+                return true;
+            }
+            return app.requestQuit();
+        }, this, quitRequestCallback != nullptr);
+}
+
+bool Application::PrivateData::requestQuit()
+{
+    if (isQuitting || isQuittingInNextCycle)
+        return false;
+
+    QuitRequestState state = QuitRequestState::Idle;
+    if (quitRequestState.compare_exchange_strong(state, QuitRequestState::Queued) && isStandalone)
+        puglWakeWorld(world);
+    return !isQuitting && !isQuittingInNextCycle;
+}
+
+void Application::PrivateData::dispatchQuitRequest()
+{
+    QuitRequestState state = QuitRequestState::Queued;
+    if (isQuitting || !quitRequestState.compare_exchange_strong(state, QuitRequestState::Pending))
+        return;
+
+    const auto callback = quitRequestCallback;
+    if (callback)
+        (*callback)();
+    else
+        respondToQuitRequest(true);
+}
+
+void Application::PrivateData::respondToQuitRequest(const bool accept)
+{
+    QuitRequestState state = QuitRequestState::Pending;
+    if (!quitRequestState.compare_exchange_strong(state, QuitRequestState::Idle))
+        return;
+
+    const auto running = alive;
+    const bool handled = world != nullptr && puglRespondToNativeQuitRequest(world, accept);
+    if (accept && !handled && *running)
+        quit();
+}
+
 void Application::PrivateData::quit()
 {
     if (! isThisTheMainThread(mainThreadHandle))
     {
-        if (! isQuittingInNextCycle)
-        {
-            isQuittingInNextCycle = true;
-            return;
-        }
+        if (!isQuittingInNextCycle.exchange(true))
+            puglWakeWorld(world);
+        return;
     }
 
-    isQuitting = true;
+    if (isQuitting.exchange(true))
+        return;
+
+    quitRequestState = QuitRequestState::Idle;
+    const auto running = alive;
+    if (world != nullptr)
+        puglRespondToNativeQuitRequest(world, true);
+    if (!*running)
+        return;
 
    #ifndef DAF_TEST_APPLICATION_CPP
     for (WindowListReverseIterator rit = windows.rbegin(), rite = windows.rend(); rit != rite; ++rit)

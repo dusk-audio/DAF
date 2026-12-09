@@ -439,6 +439,7 @@ affected `bin/` bundles, otherwise objects and binaries from the other backend a
 - [FEATURES.md](FEATURES.md): what each plugin format supports, and why where it does not.
 - [dgl/src/runtime-backend.md](dgl/src/runtime-backend.md): choosing X11 or Wayland at runtime.
 - [dgl/src/drop-targets.md](dgl/src/drop-targets.md): receiving file drops.
+- [dgl/src/external-editors.md](dgl/src/external-editors.md): hosting third-party plug-in editors.
 - [widgets/README.md](widgets/README.md): the Dear ImGui bridge and the Dusk widget kit.
 - [LICENSING.md](LICENSING.md): the licences of the format headers and bundled libraries.
 

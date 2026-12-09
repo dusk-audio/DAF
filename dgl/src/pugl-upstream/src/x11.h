@@ -75,6 +75,7 @@ typedef struct {
 
 struct PuglWorldInternalsImpl {
   Display*     display;
+  int          wakeFds[2];
   PuglX11Atoms atoms;
   XIM          xim;
   double       scaleFactor;
@@ -102,9 +103,16 @@ struct PuglInternalsImpl {
   long             frameExtentLeft;
   long             frameExtentTop;
   int              screen;
-  const char*      cursorName;
+  PuglCursor       cursor;
   bool             mapped;
   bool             iconified;
+  bool             frameRequested;
+  bool             frameObscured;
+  bool             frameSequenceKnown;
+  int64_t          frameSequence;
+  double           frameRate;
+  double           frameProbeTime;
+  double           frameRateProbeTime;
   unsigned long    iconifySerial;
   unsigned long    restoreSerial;
   struct PuglX11DropTarget* drop;
@@ -116,6 +124,7 @@ puglX11Configure(PuglView* view);
 // Receiving file drops, see FileDropX11.hpp
 static bool puglX11DropFilter(PuglWorld* world, const XEvent* event);
 static void puglX11DropTick(PuglWorld* world);
+static double puglX11DropDeadline(const PuglWorld* world);
 static void puglX11DropDetach(PuglView* view);
 static void puglX11DropFreeWorld(PuglWorld* world);
 

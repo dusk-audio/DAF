@@ -47,6 +47,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "HandCursors.h"
+#include "UnixWake.hpp"
+
 #ifdef __linux__
 #  include <sys/timerfd.h>
 #  define PUGL_WAYLAND_HAVE_TIMERFD 1
@@ -110,6 +113,41 @@
 
 // --------------------------------------------------------------------------------------------
 // Small helpers
+
+/// Create an anonymous file suitable for a wl_shm pool
+static int
+puglWaylandCreateShmFile(const size_t size)
+{
+  int fd = -1;
+
+#if defined(__linux__) && defined(MFD_CLOEXEC)
+  fd = memfd_create("pugl-shm", MFD_CLOEXEC);
+#endif
+
+  if (fd < 0) {
+    const char* const dir = getenv("XDG_RUNTIME_DIR");
+    if (!dir) {
+      return -1;
+    }
+
+    char      path[PATH_MAX];
+    const int n = snprintf(path, sizeof(path), "%s/pugl-shm-XXXXXX", dir);
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+      return -1;
+    }
+    fd = mkostemp(path, O_CLOEXEC);
+    if (fd < 0) {
+      return -1;
+    }
+    unlink(path);
+  }
+
+  if (ftruncate(fd, (off_t)size) != 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
 
 static PuglSpan
 puglWaylandSpan(const double value)
@@ -756,6 +794,13 @@ puglWaylandRequestFrame(PuglView* const view)
     impl->frameCallback, &puglWaylandFrameListener, view);
 }
 
+static double
+puglWaylandFrameTimeout(const PuglInternals* const impl)
+{
+  return impl->frameCallbackWorks ? PUGL_WAYLAND_FRAME_TIMEOUT
+                                  : PUGL_WAYLAND_FIRST_FRAME_TIMEOUT;
+}
+
 /**
    Return whether it is worth drawing this view right now.
 
@@ -772,11 +817,8 @@ puglWaylandCanDraw(PuglView* const view)
     return true;
   }
 
-  const double timeout = impl->frameCallbackWorks
-                           ? PUGL_WAYLAND_FRAME_TIMEOUT
-                           : PUGL_WAYLAND_FIRST_FRAME_TIMEOUT;
-
-  if (puglWaylandTime(view->world) - impl->frameCallbackTime > timeout) {
+  if (puglWaylandTime(view->world) >=
+      impl->frameCallbackTime + puglWaylandFrameTimeout(impl)) {
     // Stale: drop it, and ask again with the next frame that actually gets drawn
     wl_callback_destroy(impl->frameCallback);
     impl->frameCallback = NULL;
@@ -784,6 +826,94 @@ puglWaylandCanDraw(PuglView* const view)
   }
 
   return false;
+}
+
+// --------------------------------------------------------------------------------------------
+// Animation callbacks
+
+static void
+puglWaylandAnimationFrameDone(void* const data,
+                             struct wl_callback* const callback,
+                             const uint32_t PUGL_UNUSED(time))
+{
+  PuglView* const view = (PuglView*)data;
+  view->impl->animationFrame = NULL;
+  view->impl->animationFrameTime = puglWaylandTime(view->world);
+  wl_callback_destroy(callback);
+}
+
+static void
+puglWaylandCancelAnimationFrame(PuglInternals* const impl)
+{
+  if (impl->animationFrame) {
+    wl_callback_destroy(impl->animationFrame);
+    impl->animationFrame = NULL;
+  }
+  impl->animationFrameTime = 0.0;
+}
+
+static bool
+puglPlatformSetFrameCallback(PuglView* const view, const bool enabled)
+{
+  view->impl->animationRequested = enabled;
+  if (!enabled) {
+    puglWaylandCancelAnimationFrame(view->impl);
+  }
+  return true;
+}
+
+static bool
+puglWaylandCanArmAnimationFrame(const PuglInternals* const impl)
+{
+  return impl->animationRequested && impl->visible && impl->configured &&
+         !impl->animationFrame && impl->animationFrameTime == 0.0;
+}
+
+static bool
+puglWaylandArmAnimationFrame(PuglView* const view)
+{
+  PuglInternals* const impl = view->impl;
+  if (!puglWaylandCanArmAnimationFrame(impl)) {
+    return false;
+  }
+
+  static const struct wl_callback_listener listener = {puglWaylandAnimationFrameDone};
+  impl->animationFrame = wl_surface_frame(impl->wlSurface);
+  if (!impl->animationFrame ||
+      wl_callback_add_listener(impl->animationFrame, &listener, view) < 0) {
+    puglWaylandCancelAnimationFrame(impl);
+    impl->animationRequested = false;
+    return false;
+  }
+  return true;
+}
+
+static bool
+puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
+{
+  PuglInternals* const impl = view->impl;
+  if (!impl->animationRequested || !impl->hasPresented || !impl->configured || !impl->visible) {
+    return false;
+  }
+
+  time = impl->animationFrameTime;
+  impl->animationFrameTime = 0.0;
+  if (time == 0.0) {
+    return false;
+  }
+
+  int32_t refresh = 0;
+  for (uint32_t i = 0; i < impl->numEnteredOutputs; ++i) {
+    const PuglWaylandOutput* const out =
+      puglWaylandFindOutput(view->world->impl, impl->enteredOutputs[i]);
+    if (!out || !out->refresh || (refresh && refresh != out->refresh)) {
+      refresh = 0;
+      break;
+    }
+    refresh = out->refresh;
+  }
+  refreshRate = refresh / 1000.0;
+  return true;
 }
 
 // --------------------------------------------------------------------------------------------
@@ -1093,6 +1223,7 @@ puglWaylandPublishOutput(PuglWaylandOutput* const out)
   out->width  = width;
   out->height = height;
   out->scale  = out->pendingScale;
+  out->refresh = out->pendingRefresh;
 
   if (changed && width > 0 && height > 0) {
     ++out->wimpl->displayRevision;
@@ -1153,7 +1284,7 @@ puglWaylandOutputMode(void* const             data,
                       const uint32_t          flags,
                       const int32_t           width,
                       const int32_t           height,
-                      const int32_t           PUGL_UNUSED(refresh))
+                      const int32_t           refresh)
 {
   if (!(flags & WL_OUTPUT_MODE_CURRENT) || width <= 0 || height <= 0) {
     return;
@@ -1162,6 +1293,7 @@ puglWaylandOutputMode(void* const             data,
   PuglWaylandOutput* const out = (PuglWaylandOutput*)data;
   out->modeWidth  = width;
   out->modeHeight = height;
+  out->pendingRefresh = MAX(0, refresh);
 
   // wl_output v1 has no done event, so each update takes effect on arrival.
   if (wl_output_get_version(output) < WL_OUTPUT_DONE_SINCE_VERSION) {
@@ -3112,6 +3244,8 @@ static const char* const puglWaylandCursorNames[PUGL_NUM_CURSORS] = {
   "size_bdiag",        // UP_RIGHT_DOWN_LEFT
   "all-scroll",        // ALL_SCROLL
   NULL,                // NONE, hidden with a null surface instead of a theme image
+  "grab",              // GRAB
+  "grabbing",          // GRABBING
 };
 
 /// Legacy X11 cursor names, for themes that predate the XDG cursor naming spec
@@ -3127,45 +3261,71 @@ static const char* const puglWaylandLegacyCursorNames[PUGL_NUM_CURSORS] = {
   "bottom_left_corner",
   "fleur",
   NULL,
+  "openhand",
+  "closedhand",
 };
 
 static bool
 puglWaylandLoadCursorTheme(PuglWorldInternals* const impl)
 {
-  /* Both halves are needed: the theme supplies the wl_buffer, the surface is what it is attached to.
-     Checking only the theme would let a previous run that loaded the theme but failed to create the
-     surface report success, and puglWaylandApplyCursor() would then attach to a NULL surface. */
-  if (impl->cursorTheme && impl->cursorSurface) {
+  if (impl->cursorTheme) {
     return true;
   }
 
-  if (impl->cursorLoadFailed || !impl->shm || !impl->compositor) {
+  if (impl->cursorLoadFailed) {
     return false;
   }
 
-  if (!impl->cursorTheme) {
-    const char* const sizeEnv = getenv("XCURSOR_SIZE");
-    if (sizeEnv) {
-      const int size = atoi(sizeEnv);
-      if (size > 0) {
-        impl->cursorSize = size;
-      }
-    }
-
-    impl->cursorTheme = wl_cursor_theme_load(
-      getenv("XCURSOR_THEME"), impl->cursorSize, impl->shm);
-
-    if (!impl->cursorTheme) {
-      impl->cursorLoadFailed = true;
-      return false;
+  const char* const sizeEnv = getenv("XCURSOR_SIZE");
+  if (sizeEnv) {
+    const int size = atoi(sizeEnv);
+    if (size > 0) {
+      impl->cursorSize = size;
     }
   }
 
-  if (!impl->cursorSurface) {
-    impl->cursorSurface = wl_compositor_create_surface(impl->compositor);
+  impl->cursorTheme = wl_cursor_theme_load(
+    getenv("XCURSOR_THEME"), impl->cursorSize, impl->shm);
+  impl->cursorLoadFailed = !impl->cursorTheme;
+  return impl->cursorTheme != NULL;
+}
+
+/// Use a built-in hand image when older or minimal themes lack the named cursor.
+static struct wl_buffer*
+puglWaylandLoadHandCursor(PuglWorldInternals* const impl, const unsigned hand)
+{
+  if (impl->handCursors[hand]) {
+    return impl->handCursors[hand];
   }
 
-  return impl->cursorSurface != NULL;
+  enum { size = PUGL_HAND_CURSOR_SIZE, stride = size * sizeof(uint32_t), length = size * stride };
+  const int fd = puglWaylandCreateShmFile(length);
+  if (fd < 0) {
+    return NULL;
+  }
+
+  void* const data = mmap(NULL, length, PROT_WRITE, MAP_SHARED, fd, 0);
+  if (data == MAP_FAILED) {
+    close(fd);
+    return NULL;
+  }
+  uint32_t* const pixels = (uint32_t*)data;
+  for (unsigned y = 0; y < size; ++y) {
+    for (unsigned x = 0; x < size; ++x) {
+      const char pixel = puglHandCursorPixels[hand][y][x];
+      pixels[y * size + x] = pixel == 'X' ? 0xFF000000U : pixel == '.' ? 0xFFFFFFFFU : 0;
+    }
+  }
+  munmap(data, length);
+
+  struct wl_shm_pool* const pool = wl_shm_create_pool(impl->shm, fd, length);
+  close(fd);
+  if (pool) {
+    impl->handCursors[hand] =
+      wl_shm_pool_create_buffer(pool, 0, size, size, stride, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+  }
+  return impl->handCursors[hand];
 }
 
 static PuglStatus
@@ -3187,39 +3347,49 @@ puglWaylandApplyCursor(PuglWorldInternals* const impl, const PuglCursor cursor)
     return PUGL_SUCCESS;
   }
 
-  if (!puglWaylandLoadCursorTheme(impl)) {
+  if (!impl->shm || !impl->compositor) {
     return PUGL_UNSUPPORTED;
   }
 
-  struct wl_cursor* wlCursor = wl_cursor_theme_get_cursor(
-    impl->cursorTheme, puglWaylandCursorNames[index]);
-
-  if (!wlCursor) {
-    wlCursor = wl_cursor_theme_get_cursor(
-      impl->cursorTheme, puglWaylandLegacyCursorNames[index]);
+  struct wl_cursor_image* image = NULL;
+  if (puglWaylandLoadCursorTheme(impl)) {
+    struct wl_cursor* wlCursor = wl_cursor_theme_get_cursor(
+      impl->cursorTheme, puglWaylandCursorNames[index]);
+    if (!wlCursor) {
+      wlCursor = wl_cursor_theme_get_cursor(
+        impl->cursorTheme, puglWaylandLegacyCursorNames[index]);
+    }
+    if (wlCursor && wlCursor->image_count) {
+      image = wlCursor->images[0];
+    }
   }
 
-  if (!wlCursor || wlCursor->image_count == 0) {
-    return PUGL_FAILURE;
+  struct wl_buffer* buffer = image ? wl_cursor_image_get_buffer(image) : NULL;
+  if (!buffer && (cursor == PUGL_CURSOR_GRAB || cursor == PUGL_CURSOR_GRABBING)) {
+    buffer = puglWaylandLoadHandCursor(impl, cursor == PUGL_CURSOR_GRABBING);
+    image = NULL;
   }
-
-  struct wl_cursor_image* const image  = wlCursor->images[0];
-  struct wl_buffer* const       buffer = wl_cursor_image_get_buffer(image);
-
   if (!buffer) {
     return PUGL_FAILURE;
   }
 
+  if (!impl->cursorSurface) {
+    impl->cursorSurface = wl_compositor_create_surface(impl->compositor);
+    if (!impl->cursorSurface) {
+      return PUGL_FAILURE;
+    }
+  }
   wl_surface_attach(impl->cursorSurface, buffer, 0, 0);
-  puglWaylandDamageSurface(
-    impl->cursorSurface, (int32_t)image->width, (int32_t)image->height);
+  const int32_t width = image ? (int32_t)image->width : PUGL_HAND_CURSOR_SIZE;
+  const int32_t height = image ? (int32_t)image->height : PUGL_HAND_CURSOR_SIZE;
+  puglWaylandDamageSurface(impl->cursorSurface, width, height);
   wl_surface_commit(impl->cursorSurface);
 
   wl_pointer_set_cursor(impl->pointer,
                         impl->pointerEnterSerial,
                         impl->cursorSurface,
-                        (int32_t)image->hotspot_x,
-                        (int32_t)image->hotspot_y);
+                        image ? (int32_t)image->hotspot_x : PUGL_HAND_CURSOR_HOTSPOT,
+                        image ? (int32_t)image->hotspot_y : PUGL_HAND_CURSOR_HOTSPOT);
 
   return PUGL_SUCCESS;
 }
@@ -3528,6 +3698,8 @@ puglWaylandDestroyWorldInternals(PuglWorldInternals* const impl)
   }
   free(impl->timers);
   free(impl->pollFds);
+  close(impl->wakeFds[0]);
+  close(impl->wakeFds[1]);
   free(impl->heldKeys.data);
   free(impl->heldButtons.data);
 
@@ -3552,6 +3724,11 @@ puglWaylandDestroyWorldInternals(PuglWorldInternals* const impl)
   }
   if (impl->cursorTheme) {
     wl_cursor_theme_destroy(impl->cursorTheme);
+  }
+  for (unsigned i = 0; i < 2; ++i) {
+    if (impl->handCursors[i]) {
+      wl_buffer_destroy(impl->handCursors[i]);
+    }
   }
 
   if (impl->keyboard && !impl->hostManagedInput) {
@@ -3658,6 +3835,14 @@ puglWaylandInitWorldInternals(struct wl_display* const display,
     if (ownsDisplay) {
       wl_display_disconnect(display);
     }
+    return NULL;
+  }
+
+  if (!puglCreateWakePipe(impl->wakeFds)) {
+    if (ownsDisplay) {
+      wl_display_disconnect(display);
+    }
+    free(impl);
     return NULL;
   }
 
@@ -3897,6 +4082,7 @@ static void
 puglWaylandDestroyViewSurface(PuglInternals* const impl)
 {
   puglWaylandCancelActivation(impl);
+  puglWaylandCancelAnimationFrame(impl);
   impl->hasPresented = false;
   impl->visible = false;
   if (impl->frameCallback) {
@@ -4184,6 +4370,7 @@ puglHide(PuglView* const view)
   }
 
   puglWaylandCancelActivation(impl);
+  puglWaylandCancelAnimationFrame(impl);
   impl->hasPresented = false;
   impl->visible = false;
   puglWaylandForgetInput(view);
@@ -4269,13 +4456,41 @@ puglFreeViewInternals(PuglView* const view)
 // --------------------------------------------------------------------------------------------
 // Event loop
 
-/// Rebuild the poll set: the display socket, the key repeat timer, any application timers, and the
-/// file list of a drag being received
-static nfds_t
-puglWaylandBuildPollFds(PuglWorldInternals* const impl)
+/// Enumerate the sources for the dispatch poll and the application's shared wait across worlds.
+template <class Append>
+static void
+puglWaylandAppendPollFds(const PuglWorldInternals* const impl,
+                         const short displayEvents,
+                         const bool includeWake,
+                         const int dropFd,
+                         Append append)
 {
-  const int    dropFd = puglWaylandDropFd(impl);
-  const size_t needed = 3U + impl->numTimers;
+  if (impl->ownsDisplay) {
+    append({wl_display_get_fd(impl->display), displayEvents, 0});
+  }
+  if (includeWake) {
+    append({impl->wakeFds[0], POLLIN, 0});
+  }
+  if (impl->repeat.fd >= 0) {
+    append({impl->repeat.fd, POLLIN, 0});
+  }
+  for (size_t i = 0; i < impl->numTimers; ++i) {
+    if (impl->timers[i].fd >= 0) {
+      append({impl->timers[i].fd, POLLIN, 0});
+    }
+  }
+  if (dropFd >= 0) {
+    append({dropFd, POLLIN, 0});
+  }
+}
+
+static nfds_t
+puglWaylandBuildPollFds(PuglWorldInternals* const impl,
+                        const short displayEvents,
+                        const bool includeWake,
+                        const int dropFd)
+{
+  const size_t needed = 4U + impl->numTimers;
 
   if (impl->numPollFds < needed) {
     struct pollfd* const grown = (struct pollfd*)realloc(
@@ -4290,38 +4505,79 @@ puglWaylandBuildPollFds(PuglWorldInternals* const impl)
   }
 
   nfds_t n = 0;
+  puglWaylandAppendPollFds(impl, displayEvents, includeWake, dropFd,
+                           [impl, &n](const struct pollfd& fd) {
+                             impl->pollFds[n++] = fd;
+                           });
+  return n;
+}
 
-  if (impl->ownsDisplay) {
-    impl->pollFds[n].fd      = wl_display_get_fd(impl->display);
-    impl->pollFds[n].events  = POLLIN;
-    impl->pollFds[n].revents = 0;
-    ++n;
+static bool
+puglPlatformWake(const PuglWorld* const world) noexcept
+{
+  return puglSignalWakePipe(world->impl->wakeFds[1]);
+}
+
+static double
+puglPlatformCollectWaitFds(const PuglWorld* const world,
+                           std::vector<struct pollfd>& fds)
+{
+  PuglWorldInternals* const impl    = world->impl;
+  struct wl_display* const  display = impl->display;
+
+  if (wl_display_get_error(display)) {
+    // The connection cannot recover. Keep servicing application work without polling a dead socket.
+    fds.push_back({impl->wakeFds[0], POLLIN, 0});
+    return -1.0;
   }
 
-  if (impl->repeat.fd >= 0) {
-    impl->pollFds[n].fd      = impl->repeat.fd;
-    impl->pollFds[n].events  = POLLIN;
-    impl->pollFds[n].revents = 0;
-    ++n;
+  // An event may already be queued in libwayland, even when its socket is empty.
+  // Leave the connection unprepared: the normal update performs the actual read.
+  if (wl_display_prepare_read_queue(display, impl->queue) != 0) {
+    return 0.0;
+  }
+  wl_display_cancel_read(display);
+
+  short displayEvents = POLLIN;
+  if (impl->ownsDisplay && wl_display_flush(display) < 0) {
+    if (errno != EAGAIN) {
+      return 0.0;
+    }
+    displayEvents |= POLLOUT;
   }
 
-  for (size_t i = 0; i < impl->numTimers; ++i) {
-    if (impl->timers[i].fd >= 0) {
-      impl->pollFds[n].fd      = impl->timers[i].fd;
-      impl->pollFds[n].events  = POLLIN;
-      impl->pollFds[n].revents = 0;
-      ++n;
+  puglWaylandAppendPollFds(impl, displayEvents, true, puglWaylandDropFd(impl),
+                           [&fds](const struct pollfd& fd) { fds.push_back(fd); });
+
+  const double now = puglWaylandTime(world);
+  double deadline = puglWaylandDropDeadline(impl);
+  for (size_t i = 0; i < world->numViews; ++i) {
+    const PuglInternals* const view = world->views[i]->impl;
+    if (view->pendingConfigure.type) {
+      return 0.0;
+    }
+    if (view->hasPresented && puglWaylandCanArmAnimationFrame(view)) {
+      return 0.0;
+    }
+    if (!view->visible || !view->configured ||
+        (!view->pendingExpose.type && !view->needsRedisplay)) {
+      continue;
+    }
+
+    if (view->pendingExpose.type && !view->frameCallback) {
+      return 0.0;
+    }
+
+    // If entering the drawing context failed, retry at the fallback frame rate.
+    const double frame = view->frameCallback
+                           ? view->frameCallbackTime + puglWaylandFrameTimeout(view)
+                           : now + PUGL_WAYLAND_FIRST_FRAME_TIMEOUT;
+    if (deadline <= 0.0 || frame < deadline) {
+      deadline = frame;
     }
   }
 
-  if (dropFd >= 0) {
-    impl->pollFds[n].fd      = dropFd;
-    impl->pollFds[n].events  = POLLIN;
-    impl->pollFds[n].revents = 0;
-    ++n;
-  }
-
-  return n;
+  return deadline > 0.0 ? MAX(0.0, deadline - now) : -1.0;
 }
 
 static void
@@ -4368,7 +4624,9 @@ puglWaylandHandleTimers(PuglWorldInternals* const impl)
    wl_display_dispatch(), because the latter blocks with no timeout.
 */
 static PuglStatus
-puglWaylandDispatchEvents(PuglWorld* const world, const double timeout)
+puglWaylandDispatchEvents(PuglWorld* const world,
+                          const double timeout,
+                          bool* const woken = NULL)
 {
   PuglWorldInternals* const impl    = world->impl;
   struct wl_display* const  display = impl->display;
@@ -4387,15 +4645,20 @@ puglWaylandDispatchEvents(PuglWorld* const world, const double timeout)
     }
   }
 
-  if (wl_display_flush(display) < 0 && errno != EAGAIN) {
-    if (impl->ownsDisplay) {
-      wl_display_cancel_read(display);
+  short displayEvents = POLLIN;
+  if (wl_display_flush(display) < 0) {
+    if (errno != EAGAIN) {
+      if (impl->ownsDisplay) {
+        wl_display_cancel_read(display);
+      }
+      return PUGL_UNKNOWN_ERROR;
     }
-    return PUGL_UNKNOWN_ERROR;
+    displayEvents |= POLLOUT;
   }
 
-  const nfds_t nfds   = puglWaylandBuildPollFds(impl);
   const int    dropFd = puglWaylandDropFd(impl);
+  const nfds_t nfds =
+    puglWaylandBuildPollFds(impl, displayEvents, woken != NULL, dropFd);
   if (nfds == (nfds_t)-1) {
     if (impl->ownsDisplay) {
       wl_display_cancel_read(display);
@@ -4403,8 +4666,7 @@ puglWaylandDispatchEvents(PuglWorld* const world, const double timeout)
     return PUGL_NO_MEMORY;
   }
 
-  const int timeoutMs =
-    !impl->ownsDisplay ? 0 : (timeout < 0.0) ? -1 : (int)(timeout * 1000.0 + 0.5);
+  const int timeoutMs = impl->ownsDisplay ? puglPollTimeoutMs(timeout) : 0;
 
   const int ret = poll(impl->pollFds, nfds, timeoutMs);
 
@@ -4444,7 +4706,9 @@ puglWaylandDispatchEvents(PuglWorld* const world, const double timeout)
       continue;
     }
 
-    if (impl->pollFds[i].fd == impl->repeat.fd) {
+    if (woken && impl->pollFds[i].fd == impl->wakeFds[0]) {
+      *woken = puglDrainWakePipe(impl->wakeFds[0]);
+    } else if (impl->pollFds[i].fd == impl->repeat.fd) {
       puglWaylandHandleRepeat(impl);
     } else {
       timersReady = true;
@@ -4489,9 +4753,8 @@ puglWaylandFlushExposures(PuglWorld* const world)
        what the timeouts in puglWaylandCanDraw() exist for -- would otherwise drop the repaint on
        the floor forever, because nothing else consumes needsRedisplay.
 
-       This is reached often enough to matter because DGL always calls puglUpdate() with a finite
-       timeout (Application::PrivateData::idle(), dgl/src/ApplicationPrivateData.cpp), which bounds
-       the poll() deadline in puglWaylandDispatchEvents() even when the compositor sends nothing. */
+       The application's shared wait includes the frame deadline even if the compositor sends
+       nothing. */
     if (impl->needsRedisplay && impl->visible && impl->configured &&
         puglWaylandCanDraw(view)) {
       impl->needsRedisplay = false;
@@ -4525,6 +4788,11 @@ puglWaylandFlushExposures(PuglWorld* const world)
     }
 
     if (!expose.type) {
+      // Arm with the normal buffer commit when possible. An animation that does not repaint
+      // still needs a commit so the compositor can deliver the callback.
+      if (impl->hasPresented && puglWaylandArmAnimationFrame(view)) {
+        wl_surface_commit(impl->wlSurface);
+      }
       continue;
     }
 
@@ -4534,6 +4802,7 @@ puglWaylandFlushExposures(PuglWorld* const world)
       /* Ask for the next frame before leaving the context: the backend's leave() is what commits
          the surface, and the frame request has to ride along with that same commit. */
       puglWaylandRequestFrame(view);
+      puglWaylandArmAnimationFrame(view);
 
       st2 = view->backend->leave(view, &expose.expose);
       if (!st2) {
@@ -4546,6 +4815,9 @@ puglWaylandFlushExposures(PuglWorld* const world)
          off pendingExpose, so hand it to needsRedisplay or it is lost; the retry at the top of this
          loop picks it up again next pass.  No leave() to match a failed enter(). */
       impl->needsRedisplay = true;
+      if (impl->hasPresented && puglWaylandArmAnimationFrame(view)) {
+        wl_surface_commit(impl->wlSurface);
+      }
     }
   }
 
@@ -4557,6 +4829,11 @@ puglWaylandFlushExposures(PuglWorld* const world)
 PuglStatus
 puglUpdate(PuglWorld* const world, const double timeout)
 {
+  if (wl_display_get_error(world->impl->display)) {
+    puglDrainWakePipe(world->impl->wakeFds[0]);
+    return PUGL_UNKNOWN_ERROR;
+  }
+
   const double         startTime  = puglWaylandTime(world);
   const PuglWorldState startState = world->state;
   PuglStatus           st0        = PUGL_SUCCESS;
@@ -4568,18 +4845,19 @@ puglUpdate(PuglWorld* const world, const double timeout)
     return PUGL_BAD_CALL;
   }
 
+  bool woken = false;
   if (!world->impl->ownsDisplay) {
-    st0 = puglWaylandDispatchEvents(world, 0.0);
+    st0 = puglWaylandDispatchEvents(world, 0.0, &woken);
   } else if (timeout < 0.0) {
-    st0 = puglWaylandDispatchEvents(world, timeout);
+    st0 = puglWaylandDispatchEvents(world, timeout, &woken);
   } else if (timeout <= 0.001) {
-    st0 = puglWaylandDispatchEvents(world, 0.0);
+    st0 = puglWaylandDispatchEvents(world, 0.0, &woken);
   } else {
     const double endTime = startTime + timeout - 0.001;
     double       t       = startTime;
 
-    while (!st0 && t < endTime) {
-      st0 = puglWaylandDispatchEvents(world, endTime - t);
+    while (!st0 && !woken && t < endTime) {
+      st0 = puglWaylandDispatchEvents(world, endTime - t, &woken);
       t   = puglWaylandTime(world);
     }
   }
