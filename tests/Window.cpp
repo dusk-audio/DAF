@@ -235,6 +235,36 @@ public:
         return pData->followsPuglScaleFactor;
     }
 
+   #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
+    unsigned closeRequests = 0;
+    bool acceptClose = true;
+
+    bool sendCloseRequest()
+    {
+        USE_NAMESPACE_DGL;
+       #ifdef DGL_USING_X11
+        if (DGL_VIEW_IS_X11(pData->view))
+        {
+            Display* const display = static_cast<Display*>(puglGetNativeWorld(puglGetWorld(pData->view)));
+            XEvent event = {};
+            event.xclient.type = ClientMessage;
+            event.xclient.display = display;
+            event.xclient.window = getNativeWindowHandle();
+            event.xclient.message_type = XInternAtom(display, "WM_PROTOCOLS", False);
+            event.xclient.format = 32;
+            event.xclient.data.l[0] = static_cast<long>(XInternAtom(display, "WM_DELETE_WINDOW", False));
+            event.xclient.data.l[1] = CurrentTime;
+            const bool sent = XSendEvent(display, event.xclient.window, False, NoEventMask, &event) != 0;
+            XFlush(display);
+            return sent;
+        }
+       #endif
+        // Wayland has no client request to synthesize xdg_toplevel.close on the wire.
+        const PuglEvent event = {{PUGL_CLOSE, 0}};
+        return puglSendEvent(pData->view, &event) == PUGL_SUCCESS;
+    }
+   #endif
+
    #ifdef DGL_USING_X11
     bool runsWithoutX11WindowManager() const
     {
@@ -258,6 +288,14 @@ public:
    #endif
 
 protected:
+   #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
+    bool onClose() override
+    {
+        ++closeRequests;
+        return acceptClose;
+    }
+   #endif
+
     void onScaleFactorChanged(const double scaleFactor) override
     {
         ++scaleFactorChanges;
@@ -299,6 +337,38 @@ int main()
     using DGL_NAMESPACE::Application;
     using DGL_NAMESPACE::ApplicationQuitter;
     using DGL_NAMESPACE::Window;
+
+   #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
+    {
+        Application app(true);
+        DAF_NAMESPACE::PluginWindow win(app, 300, 200, 1.0);
+        DAF_ASSERT_NOT_EQUAL(win.getNativeWindowHandle(), 0u, "close test opens a native window");
+        win.show();
+        app.idle();
+
+        const auto requestClose = [&](const unsigned expected) {
+            if (!win.sendCloseRequest())
+                return false;
+            for (unsigned attempt = 0; win.closeRequests < expected && attempt < 200; ++attempt)
+            {
+                app.idle();
+                if (win.closeRequests < expected)
+                    d_msleep(5);
+            }
+            return win.closeRequests == expected;
+        };
+
+        win.acceptClose = false;
+        DAF_ASSERT_EQUAL(requestClose(1), true, "native close reaches the window exactly once");
+        DAF_ASSERT_EQUAL(win.isVisible(), true, "refusing native close keeps the window open");
+        DAF_ASSERT_EQUAL(app.isQuitting(), false, "refusing native close keeps the application running");
+
+        win.acceptClose = true;
+        DAF_ASSERT_EQUAL(requestClose(2), true, "the next native close reaches the window");
+        DAF_ASSERT_EQUAL(win.isVisible(), false, "accepting native close hides the window");
+        DAF_ASSERT_EQUAL(app.isQuitting(), true, "accepting close of the last window quits the application");
+    }
+   #endif
 
     {
         Application app(true);

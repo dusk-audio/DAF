@@ -272,6 +272,39 @@ void checkExternalEditor()
     owner.close();
 }
 
+#ifdef _WIN32
+void checkNativeClose()
+{
+    class CloseWindow : public DGL_NAMESPACE::Window
+    {
+    public:
+        using Window::Window;
+        unsigned requests = 0;
+        bool accept = false;
+
+    protected:
+        bool onClose() override { ++requests; return accept; }
+    };
+
+    Application app(true);
+    CloseWindow window(app);
+    const HWND hwnd = reinterpret_cast<HWND>(window.getNativeWindowHandle());
+    assert(hwnd);
+    WindowManager manager(window.getNativeWindowHandle());
+    window.show();
+    waitFor(app, manager, "the close test window to show", [&] { return IsWindowVisible(hwnd); });
+
+    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+    waitFor(app, manager, "the refused WM_CLOSE", [&] { return window.requests == 1; });
+    assert(window.isVisible() && IsWindowVisible(hwnd) && !app.isQuitting());
+
+    window.accept = true;
+    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+    waitFor(app, manager, "the accepted WM_CLOSE", [&] { return window.requests == 2; });
+    assert(!window.isVisible() && !IsWindowVisible(hwnd) && app.isQuitting());
+}
+#endif
+
 } // namespace
 
 int main()
@@ -279,6 +312,9 @@ int main()
     checkApplicationEventLoop();
     checkApplicationQuitRequests();
     checkExternalEditor();
+   #ifdef _WIN32
+    checkNativeClose();
+   #endif
     Application app(true);
     const auto displays = app.getDisplays();
     assert(!displays.empty());

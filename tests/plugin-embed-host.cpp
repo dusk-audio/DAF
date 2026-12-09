@@ -20,6 +20,14 @@
 // Linux also accepts vst2=PATH and clap-wayland=PATH and modes mixed (a Wayland main window with an X11
 // editor) and refused (a Wayland compositor with no X server, where an X11 attach must be rejected).
 
+#ifdef _WIN32
+# include <windows.h>
+#elif defined(__APPLE__)
+# include <CoreFoundation/CoreFoundation.h>
+#else
+# include <dlfcn.h>
+#endif
+
 #include "dgl/Application.hpp"
 #include "dgl/ExternalEditorWindow.hpp"
 #include "clap/entry.h"
@@ -38,14 +46,6 @@
 #  define __cdecl
 # endif
 # include "xaymar-vst2/vst.h"
-#endif
-
-#ifdef _WIN32
-# include <windows.h>
-#elif defined(__APPLE__)
-# include <CoreFoundation/CoreFoundation.h>
-#else
-# include <dlfcn.h>
 #endif
 
 #include <cmath>

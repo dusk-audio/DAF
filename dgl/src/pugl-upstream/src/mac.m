@@ -1465,6 +1465,8 @@ static PuglWorldInternals* puglMacPrograms;
 @public
   PuglWorldInternals* pendingQuit;
   NSMenu*             installedMenu;
+  NSMenuItem*         installedAppItem;
+  bool                createdMainMenu;
   NSMenuItem*         aboutItem;
   NSMenuItem*         settingsItem;
   NSMenuItem*         actionsSeparator;
@@ -1473,6 +1475,7 @@ static PuglWorldInternals* puglMacPrograms;
 }
 - (void)dispatchQuitIdle:(id)unused;
 - (void)installMenu:(NSApplication*)app;
+- (void)removeMenu:(NSApplication*)app;
 - (void)updateMenu;
 - (void)deliverPendingEvents;
 @end
@@ -1506,6 +1509,7 @@ puglMacQueueProgramQuit(void)
 - (void)dealloc
 {
   [pendingFiles release];
+  [installedAppItem release];
   [installedMenu release];
   [super dealloc];
 }
@@ -1522,7 +1526,8 @@ puglMacAddMenuItem(NSMenu* const menu, NSString* const title, id target,
 
 - (void)installMenu:(NSApplication*)app
 {
-  if ([app mainMenu]) {
+  NSMenu* const existingMenu = [app mainMenu];
+  if ([existingMenu numberOfItems]) {
     return;
   }
 
@@ -1535,10 +1540,11 @@ puglMacAddMenuItem(NSMenu* const menu, NSString* const title, id target,
     name = [[NSProcessInfo processInfo] processName];
   }
 
-  installedMenu = [[NSMenu alloc] initWithTitle:@""];
-  NSMenuItem* const appItem = [installedMenu addItemWithTitle:name action:NULL keyEquivalent:@""];
+  createdMainMenu = !existingMenu;
+  installedMenu = existingMenu ? [existingMenu retain] : [[NSMenu alloc] initWithTitle:@""];
+  installedAppItem = [[installedMenu addItemWithTitle:name action:NULL keyEquivalent:@""] retain];
   NSMenu* const menu = [[[NSMenu alloc] initWithTitle:name] autorelease];
-  [appItem setSubmenu:menu];
+  [installedAppItem setSubmenu:menu];
 
   const NSEventModifierFlags command = NSEventModifierFlagCommand;
   aboutItem = puglMacAddMenuItem(menu, [@"About " stringByAppendingString:name],
@@ -1554,7 +1560,18 @@ puglMacAddMenuItem(NSMenu* const menu, NSString* const title, id target,
   puglMacAddMenuItem(menu, [@"Quit " stringByAppendingString:name], self, @selector(quitFromMenu:), @"q", command);
 
   [self updateMenu];
-  [app setMainMenu:installedMenu];
+  if (createdMainMenu) {
+    [app setMainMenu:installedMenu];
+  }
+}
+
+- (void)removeMenu:(NSApplication*)app
+{
+  // Remove only the item we installed, including when AppKit keeps an empty menu around.
+  [[installedAppItem menu] removeItem:installedAppItem];
+  if (createdMainMenu && [app mainMenu] == installedMenu && ![installedMenu numberOfItems]) {
+    [app setMainMenu:nil];
+  }
 }
 
 - (void)updateMenu
@@ -1747,9 +1764,7 @@ puglMacUnregisterProgram(PuglWorldInternals* const impl)
 
   puglMacRespondToQuitRequest(impl, false);
   if (!puglMacPrograms && puglMacApplicationDelegate) {
-    if ([impl->app mainMenu] == puglMacApplicationDelegate->installedMenu) {
-      [impl->app setMainMenu:nil];
-    }
+    [puglMacApplicationDelegate removeMenu:impl->app];
     if ([impl->app delegate] == puglMacApplicationDelegate) {
       [impl->app setDelegate:nil];
     }

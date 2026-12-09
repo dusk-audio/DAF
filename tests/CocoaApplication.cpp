@@ -103,11 +103,15 @@ int main()
         char option[] = "--";
         char* args[] = {executable, option, startupPath, nullptr};
 
+        NSMenuItem* installedAppItem = nil;
+        id<NSApplicationDelegate> installedDelegate = nil;
         {
             Application app(3, args);
             const id<NSApplicationDelegate> delegate = [native delegate];
             assert(delegate != nil && [native activationPolicy] == NSApplicationActivationPolicyRegular);
-            NSMenu* const menu = [[[native mainMenu] itemAtIndex:0] submenu];
+            installedDelegate = [delegate retain];
+            installedAppItem = [[[native mainMenu] itemAtIndex:0] retain];
+            NSMenu* const menu = [installedAppItem submenu];
             assert([menu numberOfItems] == 8);
             NSMenuItem* const about = [menu itemAtIndex:0];
             NSMenuItem* const settings = [menu itemAtIndex:1];
@@ -189,7 +193,19 @@ int main()
             [native terminate:nil];
             assert(peerQuitCalls == 1 && !peer.isQuitting());
         }
-        assert([native delegate] == nil && [native mainMenu] == nil);
+        assert([native delegate] != installedDelegate);
+        assert([installedAppItem menu] == nil);
+        [installedDelegate release];
+        [installedAppItem release];
+
+        {
+            Application replacementOwner(true);
+            assert([native delegate] != nil);
+            assert([[native mainMenu] numberOfItems] > 0);
+            [native setDelegate:host];
+            [native setMainMenu:hostMenu];
+        }
+        assert([native delegate] == host && [native mainMenu] == hostMenu);
         unlink(startupPath);
         unlink(documentPath);
     }
