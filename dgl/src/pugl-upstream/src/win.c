@@ -537,6 +537,7 @@ initMouseEvent(PuglEvent* event,
   event->button.yRoot  = pt.y;
   event->button.state  = getModifiers();
   event->button.button = (uint32_t)button;
+  event->button.serial = 0U;
 }
 
 static void

@@ -257,7 +257,7 @@ puglDispatchSimpleEvent(PuglView* view, const PuglEventType type)
 {
   assert(type == PUGL_REALIZE || type == PUGL_UNREALIZE ||
          type == PUGL_UPDATE || type == PUGL_CLOSE || type == PUGL_LOOP_ENTER ||
-         type == PUGL_LOOP_LEAVE);
+         type == PUGL_LOOP_LEAVE || type == PUGL_DECORATION);
 
   const PuglEvent event = {{type, 0U}};
   return puglDispatchEvent(view, &event);

@@ -250,6 +250,16 @@ PuglStatus puglWaylandActivate(PuglView* view, const char* token);
 // The host commits the parent after changing a subsurface's logical rectangle.
 PuglStatus puglWaylandSetEmbeddedGeometry(PuglView* view, int x, int y, unsigned width, unsigned height);
 
+bool puglWaylandHasServerSideDecorations(const PuglView* view);
+PuglStatus puglWaylandBeginInteractiveMove(PuglView* view, uint32_t serial);
+PuglStatus puglWaylandBeginInteractiveResize(PuglView* view, unsigned edge, uint32_t serial);
+PuglStatus puglWaylandShowWindowMenu(PuglView* view, uint32_t serial, int x, int y);
+PuglStatus puglWaylandSetWindowGeometryInsets(PuglView* view, unsigned left, unsigned top,
+                                             unsigned right, unsigned bottom);
+
+// Explicit style requests are made even while earlier requests await a configure.
+PuglStatus puglWaylandRequestViewStyle(PuglView* view, PuglViewStyleFlags flags, PuglViewStyleFlags mask);
+
 // Wayland specific, get this view's xdg-foreign handle, or null if it has none
 // The handle is asked for while realizing and arrives in a later event, so it is null until the
 // compositor answers, and stays null on a compositor without xdg-foreign.

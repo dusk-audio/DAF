@@ -357,6 +357,34 @@ puglWaylandUpdateScale(PuglView* const view)
   return impl->scale != oldScale || impl->bufferScale != oldBuffer;
 }
 
+typedef struct {
+  PuglPoint origin;
+  PuglArea  size;
+} PuglWaylandGeometry;
+
+static PuglWaylandInsets
+puglWaylandEffectiveInsets(const PuglInternals* const impl)
+{
+  const PuglWaylandInsets none = PUGL_INIT_STRUCT;
+  return impl->serverSideDecorations ? none : impl->geometryInsets;
+}
+
+static PuglWaylandGeometry
+puglWaylandWindowGeometry(const PuglInternals* const impl, const PuglArea size)
+{
+  const PuglWaylandInsets insets = puglWaylandEffectiveInsets(impl);
+
+  // Even a surface smaller than its requested insets needs a non-empty geometry.
+  const unsigned x = MIN(insets.left, size.width - 1U);
+  const unsigned y = MIN(insets.top, size.height - 1U);
+  const unsigned right = MIN(insets.right, size.width - x - 1U);
+  const unsigned bottom = MIN(insets.bottom, size.height - y - 1U);
+  const PuglWaylandGeometry geometry = {
+    {(PuglCoord)x, (PuglCoord)y},
+    {(PuglSpan)(size.width - x - right), (PuglSpan)(size.height - y - bottom)}};
+  return geometry;
+}
+
 /**
    Push the current logical size and scale down to the compositor, if they changed.
 
@@ -395,8 +423,12 @@ puglWaylandApplyGeometry(PuglView* const view)
   }
 
   if (impl->xdgSurface) {
-    xdg_surface_set_window_geometry(
-      impl->xdgSurface, 0, 0, impl->logicalSize.width, impl->logicalSize.height);
+    const PuglWaylandGeometry geometry = puglWaylandWindowGeometry(impl, impl->logicalSize);
+    xdg_surface_set_window_geometry(impl->xdgSurface,
+                                    geometry.origin.x,
+                                    geometry.origin.y,
+                                    geometry.size.width,
+                                    geometry.size.height);
   }
 }
 
@@ -430,6 +462,16 @@ puglWaylandConstrainSize(const PuglView* const view, PuglArea size)
   return size;
 }
 
+static const PuglViewStyleFlags puglWaylandMaximizedStyles =
+  PUGL_VIEW_STYLE_TALL | PUGL_VIEW_STYLE_WIDE;
+
+static bool
+puglWaylandHasMaximizedSize(const PuglInternals* const impl)
+{
+  return (impl->styleFlags & puglWaylandMaximizedStyles) == puglWaylandMaximizedStyles &&
+         (impl->requestedLogicalSize.width || impl->requestedLogicalSize.height);
+}
+
 /**
    Settle on a new view size.
 
@@ -457,8 +499,10 @@ puglWaylandSetSize(PuglView* const view, const PuglArea logicalRequest)
   }
 
   PuglArea pixels = puglWaylandLogicalToPixels(logical, impl->scale);
-  // Host-sized subsurfaces keep their logical extent even when fixed pixel hints would constrain it.
-  if (!impl->subsurface || !puglIsValidArea(impl->requestedLogicalSize)) {
+  // xdg-shell requires the compositor's exact maximized geometry. Host-sized subsurfaces
+  // likewise keep their logical extent even when the view's size hints would constrain it.
+  if (!puglWaylandHasMaximizedSize(impl) &&
+      (!impl->subsurface || !puglIsValidArea(impl->requestedLogicalSize))) {
     pixels  = puglWaylandConstrainSize(view, pixels);
     logical = puglWaylandPixelsToLogical(pixels, impl->scale);
     pixels  = puglWaylandLogicalToPixels(logical, impl->scale);
@@ -469,6 +513,37 @@ puglWaylandSetSize(PuglView* const view, const PuglArea logicalRequest)
   impl->geometryDirty = true;
 
   return oldSize.width != pixels.width || oldSize.height != pixels.height;
+}
+
+static const PuglViewStyleFlags puglWaylandManagedSizeStyles =
+  puglWaylandMaximizedStyles | PUGL_VIEW_STYLE_FULLSCREEN;
+
+/// Resolve a compositor configure's window geometry size to a full surface size.
+static void
+puglWaylandApplyRequestedSize(PuglView* const view)
+{
+  const PuglInternals* const impl = view->impl;
+  PuglArea request = impl->requestedLogicalSize;
+
+  if (impl->xdgToplevel) {
+    const PuglWaylandInsets insets = puglWaylandEffectiveInsets(impl);
+    PuglArea fallback = puglIsValidArea(impl->logicalSize) ? impl->logicalSize
+                                                          : puglGetInitialSize(view);
+    if (!(impl->styleFlags & puglWaylandManagedSizeStyles) &&
+        puglIsValidArea(impl->restoreLogicalSize)) {
+      fallback = impl->restoreLogicalSize;
+    }
+
+    // The compositor leaves either dimension up to us by sending zero for it.
+    request.width = request.width
+                      ? puglWaylandSpan(request.width + insets.left + insets.right)
+                      : fallback.width;
+    request.height = request.height
+                       ? puglWaylandSpan(request.height + insets.top + insets.bottom)
+                       : fallback.height;
+  }
+
+  puglWaylandSetSize(view, request);
 }
 
 // --------------------------------------------------------------------------------------------
@@ -493,18 +568,20 @@ puglUpdateSizeHints(PuglView* const view)
     }
 
     const PuglArea logical = puglWaylandPixelsToLogical(size, impl->scale);
+    const PuglArea geometry = puglWaylandWindowGeometry(impl, logical).size;
     xdg_toplevel_set_min_size(
-      impl->xdgToplevel, logical.width, logical.height);
+      impl->xdgToplevel, geometry.width, geometry.height);
     xdg_toplevel_set_max_size(
-      impl->xdgToplevel, logical.width, logical.height);
+      impl->xdgToplevel, geometry.width, geometry.height);
     return PUGL_SUCCESS;
   }
 
   const PuglArea minSize = view->sizeHints[PUGL_MIN_SIZE];
   if (puglIsValidArea(minSize)) {
     const PuglArea logical = puglWaylandPixelsToLogical(minSize, impl->scale);
+    const PuglArea geometry = puglWaylandWindowGeometry(impl, logical).size;
     xdg_toplevel_set_min_size(
-      impl->xdgToplevel, logical.width, logical.height);
+      impl->xdgToplevel, geometry.width, geometry.height);
   } else {
     xdg_toplevel_set_min_size(impl->xdgToplevel, 0, 0);
   }
@@ -512,8 +589,9 @@ puglUpdateSizeHints(PuglView* const view)
   const PuglArea maxSize = view->sizeHints[PUGL_MAX_SIZE];
   if (puglIsValidArea(maxSize)) {
     const PuglArea logical = puglWaylandPixelsToLogical(maxSize, impl->scale);
+    const PuglArea geometry = puglWaylandWindowGeometry(impl, logical).size;
     xdg_toplevel_set_max_size(
-      impl->xdgToplevel, logical.width, logical.height);
+      impl->xdgToplevel, geometry.width, geometry.height);
   } else {
     xdg_toplevel_set_max_size(impl->xdgToplevel, 0, 0);
   }
@@ -637,13 +715,32 @@ puglWaylandSurfaceConfigure(void* const               data,
 
   xdg_surface_ack_configure(xdgSurface, serial);
 
+  const bool decorationsChanged =
+    impl->serverSideDecorations != impl->pendingServerSideDecorations;
+  const bool notifyDecoration = !impl->decorationModeKnown || decorationsChanged;
+  impl->serverSideDecorations = impl->pendingServerSideDecorations;
+  impl->decorationModeKnown   = true;
+
   puglWaylandUpdateScale(view);
-  puglWaylandSetSize(view, impl->requestedLogicalSize);
+  puglWaylandApplyRequestedSize(view);
+
+  if (!(impl->styleFlags & puglWaylandManagedSizeStyles)) {
+    impl->restoreLogicalSize.width  = 0;
+    impl->restoreLogicalSize.height = 0;
+  }
+
+  if (decorationsChanged) {
+    puglUpdateSizeHints(view);
+  }
 
   impl->configured = true;
 
   puglWaylandQueueConfigure(view);
   puglWaylandQueueFullExpose(view);
+
+  if (notifyDecoration) {
+    puglDispatchSimpleEvent(view, PUGL_DECORATION);
+  }
 }
 
 static const struct xdg_surface_listener puglWaylandSurfaceListener = {
@@ -680,6 +777,12 @@ puglWaylandToplevelConfigure(void* const                data,
     }
   }
 
+  // A zero-size configure on restore leaves the choice of the normal size to the client.
+  if ((flags & puglWaylandManagedSizeStyles) &&
+      !(impl->styleFlags & puglWaylandManagedSizeStyles) &&
+      !puglIsValidArea(impl->restoreLogicalSize)) {
+    impl->restoreLogicalSize = impl->logicalSize;
+  }
   impl->styleFlags = flags;
 
   impl->requestedLogicalSize.width =
@@ -720,13 +823,13 @@ static const struct xdg_toplevel_listener puglWaylandToplevelListener = {
 
 static void
 puglWaylandDecorationConfigure(
-  void* const                               PUGL_UNUSED(data),
+  void* const                               data,
   struct zxdg_toplevel_decoration_v1* const PUGL_UNUSED(decoration),
-  const uint32_t                            PUGL_UNUSED(mode))
+  const uint32_t                            mode)
 {
-  /* We asked for server-side decorations; if the compositor answers CLIENT_SIDE there is nothing
-     useful to do about it (drawing our own titlebar is well out of scope), so the window simply
-     ends up undecorated on such compositors. */
+  PuglView* const view = (PuglView*)data;
+  view->impl->pendingServerSideDecorations =
+    mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
 }
 
 static const struct zxdg_toplevel_decoration_v1_listener
@@ -762,7 +865,7 @@ puglWaylandPreferredScale(void* const                          data,
   impl->preferredFractionalScale = scale;
 
   if (puglWaylandUpdateScale(view) && impl->configured) {
-    puglWaylandSetSize(view, impl->requestedLogicalSize);
+    puglWaylandApplyRequestedSize(view);
     puglWaylandQueueConfigure(view);
     puglWaylandQueueFullExpose(view);
   }
@@ -812,7 +915,7 @@ puglWaylandSurfaceEnter(void* const              data,
   impl->enteredOutputs[impl->numEnteredOutputs++] = output;
 
   if (puglWaylandUpdateScale(view) && impl->configured) {
-    puglWaylandSetSize(view, impl->requestedLogicalSize);
+    puglWaylandApplyRequestedSize(view);
     puglWaylandQueueConfigure(view);
     puglWaylandQueueFullExpose(view);
   }
@@ -840,7 +943,7 @@ puglWaylandForgetOutput(PuglView* const view, struct wl_output* const output)
   }
 
   if (puglWaylandUpdateScale(view) && impl->configured) {
-    puglWaylandSetSize(view, impl->requestedLogicalSize);
+    puglWaylandApplyRequestedSize(view);
     puglWaylandQueueConfigure(view);
     puglWaylandQueueFullExpose(view);
   }
@@ -945,7 +1048,7 @@ puglWaylandOutputDone(void* const             data,
     }
 
     if (entered && puglWaylandUpdateScale(view) && impl->configured) {
-      puglWaylandSetSize(view, impl->requestedLogicalSize);
+      puglWaylandApplyRequestedSize(view);
       puglWaylandQueueConfigure(view);
       puglWaylandQueueFullExpose(view);
     }
@@ -1104,6 +1207,7 @@ puglWaylandClearPointerFocus(PuglWorldInternals* const impl)
 {
   PuglView* const view = impl->pointerFocus;
   impl->pointerFocus = NULL;
+  impl->pointerPressView = NULL;
   memset(&impl->scroll, 0, sizeof(impl->scroll));
   if (view) {
     PuglEvent event      = {{PUGL_POINTER_OUT, 0U}};
@@ -1141,6 +1245,7 @@ puglWaylandPointerEnter(void* const              data,
   impl->lastSerial         = serial;
   impl->pointerEnterSerial = serial;
   impl->pointerFocus       = view;
+  impl->pointerPressView   = NULL;
   memset(&impl->scroll, 0, sizeof(impl->scroll));
 
   if (!view) {
@@ -1262,6 +1367,10 @@ puglWaylandPointerButton(void* const              data,
   const bool consumed = impl->hostManagedInput &&
     puglWaylandRoutePress(&impl->heldButtons, button, pressed, &view);
 
+  if (pressed || button == impl->pointerPressButton) {
+    impl->pointerPressView = NULL;
+  }
+
   if (!view) {
     impl->lastEventConsumed = consumed;
     return;
@@ -1279,9 +1388,7 @@ puglWaylandPointerButton(void* const              data,
   }
 
   PuglEvent event     = {{PUGL_NOTHING, 0U}};
-  event.button.type   = (state == WL_POINTER_BUTTON_STATE_PRESSED)
-                          ? PUGL_BUTTON_PRESS
-                          : PUGL_BUTTON_RELEASE;
+  event.button.type   = pressed ? PUGL_BUTTON_PRESS : PUGL_BUTTON_RELEASE;
   event.button.time   = time / 1e3;
   event.button.x      = impl->pointerX;
   event.button.y      = impl->pointerY;
@@ -1289,6 +1396,14 @@ puglWaylandPointerButton(void* const              data,
   event.button.yRoot  = impl->pointerY;
   event.button.state  = puglWaylandMods(impl);
   event.button.button = number;
+  event.button.serial = pressed ? serial : 0U;
+
+  if (pressed && view->impl->xdgToplevel && view->impl->visible) {
+    impl->pointerPressView   = view;
+    impl->pointerPressSerial = serial;
+    impl->pointerPressButton = button;
+  }
+
   puglDispatchEvent(view, &event);
   impl->lastEventConsumed = consumed;
 }
@@ -1540,9 +1655,12 @@ puglWaylandUpdateHostFocus(PuglWorldInternals* const impl)
 }
 
 static void
-puglWaylandForgetHostInput(PuglView* const view)
+puglWaylandForgetInput(PuglView* const view)
 {
   PuglWorldInternals* const impl = view->world->impl;
+  if (impl->pointerPressView == view) {
+    impl->pointerPressView = NULL;
+  }
   if (impl->hostManagedInput) {
     puglWaylandCancelPresses(&impl->heldKeys, view);
     puglWaylandCancelPresses(&impl->heldButtons, view);
@@ -2071,8 +2189,9 @@ puglWaylandSeatCapabilities(void* const           data,
     wl_pointer_add_listener(impl->pointer, &puglWaylandPointerListener, impl);
   } else if (!hasPointer && impl->pointer) {
     wl_pointer_release(impl->pointer);
-    impl->pointer      = NULL;
-    impl->pointerFocus = NULL;
+    impl->pointer          = NULL;
+    impl->pointerFocus     = NULL;
+    impl->pointerPressView = NULL;
   }
 
   if (hasKeyboard && !impl->keyboard) {
@@ -3699,13 +3818,19 @@ puglWaylandDestroyViewSurface(PuglInternals* const impl)
     impl->wlSurface = NULL;
   }
 
-  impl->configured               = false;
-  impl->geometryDirty            = false;
-  impl->unmapped                 = false;
-  impl->frameCallbackWorks       = false;
-  impl->needsRedisplay           = false;
-  impl->numEnteredOutputs        = 0U;
-  impl->preferredFractionalScale = 0U;
+  impl->configured                   = false;
+  impl->geometryDirty                = false;
+  impl->pendingServerSideDecorations = false;
+  impl->serverSideDecorations        = false;
+  impl->decorationModeKnown          = false;
+  impl->unmapped                     = false;
+  impl->frameCallbackWorks           = false;
+  impl->needsRedisplay               = false;
+  impl->numEnteredOutputs            = 0U;
+  impl->preferredFractionalScale     = 0U;
+  impl->styleFlags                   = 0U;
+  impl->restoreLogicalSize.width     = 0;
+  impl->restoreLogicalSize.height    = 0;
 }
 
 PuglStatus
@@ -3800,10 +3925,12 @@ puglRealize(PuglView* const view)
   if (wimpl->decorationManager && impl->xdgToplevel) {
     impl->decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(
       wimpl->decorationManager, impl->xdgToplevel);
-    zxdg_toplevel_decoration_v1_add_listener(
-      impl->decoration, &puglWaylandDecorationListener, view);
-    zxdg_toplevel_decoration_v1_set_mode(
-      impl->decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    if (impl->decoration) {
+      zxdg_toplevel_decoration_v1_add_listener(
+        impl->decoration, &puglWaylandDecorationListener, view);
+      zxdg_toplevel_decoration_v1_set_mode(
+        impl->decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    }
   }
 
   /* Exported eagerly rather than on demand: the handle comes back in a later event, and the point
@@ -3822,7 +3949,7 @@ puglRealize(PuglView* const view)
 
   // Settle on an initial size before the compositor gets a chance to ask for one
   puglWaylandUpdateScale(view);
-  puglWaylandSetSize(view, impl->requestedLogicalSize);
+  puglWaylandApplyRequestedSize(view);
   puglUpdateSizeHints(view);
 
   // Configure and create the drawing surface
@@ -3852,7 +3979,7 @@ puglUnrealize(PuglView* const view)
 
   puglWaylandCancelActivation(impl);
   impl->visible = false;
-  puglWaylandForgetHostInput(view);
+  puglWaylandForgetInput(view);
   puglDispatchSimpleEvent(view, PUGL_UNREALIZE);
 
   PuglWorldInternals* const wimpl = view->world->impl;
@@ -3939,7 +4066,7 @@ puglHide(PuglView* const view)
   puglWaylandCancelActivation(impl);
   impl->hasPresented = false;
   impl->visible = false;
-  puglWaylandForgetHostInput(view);
+  puglWaylandForgetInput(view);
   if (view->world->impl->activationSource == view) {
     view->world->impl->activationSource = NULL;
   }
@@ -4480,6 +4607,129 @@ puglSetWindowPosition(PuglView* const view, const int x, const int y)
   return PUGL_SUCCESS;
 }
 
+bool
+puglWaylandHasServerSideDecorations(const PuglView* const view)
+{
+  return view->impl->serverSideDecorations;
+}
+
+static bool
+puglWaylandCanStartWindowAction(const PuglView* const view, const uint32_t serial)
+{
+  const PuglInternals* const impl = view->impl;
+  const PuglWorldInternals* const wimpl = view->world->impl;
+
+  // A serial from another view or an old press cannot start a toplevel action. Track
+  // the originating view as well, since zero is a valid serial after wraparound.
+  return impl->xdgToplevel && impl->configured && impl->visible && wimpl->seat &&
+         wimpl->pointerPressView == view && wimpl->pointerPressSerial == serial;
+}
+
+static PuglStatus
+puglWaylandFinishWindowAction(const PuglView* const view)
+{
+  PuglWorldInternals* const wimpl = view->world->impl;
+
+  // Once submitted, this press belongs to the action. The compositor can consume its release.
+  wimpl->pointerPressView = NULL;
+  return (wl_display_flush(wimpl->display) < 0 && errno != EAGAIN)
+           ? PUGL_UNKNOWN_ERROR : PUGL_SUCCESS;
+}
+
+PuglStatus
+puglWaylandBeginInteractiveMove(PuglView* const view, const uint32_t serial)
+{
+  if (!puglWaylandCanStartWindowAction(view, serial)) {
+    return PUGL_BAD_CALL;
+  }
+
+  xdg_toplevel_move(view->impl->xdgToplevel, view->world->impl->seat, serial);
+  return puglWaylandFinishWindowAction(view);
+}
+
+PuglStatus
+puglWaylandBeginInteractiveResize(PuglView* const view,
+                                  const unsigned  edge,
+                                  const uint32_t  serial)
+{
+  switch (edge) {
+  case XDG_TOPLEVEL_RESIZE_EDGE_TOP:
+  case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM:
+  case XDG_TOPLEVEL_RESIZE_EDGE_LEFT:
+  case XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT:
+  case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT:
+  case XDG_TOPLEVEL_RESIZE_EDGE_RIGHT:
+  case XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT:
+  case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT:
+    break;
+  default:
+    return PUGL_BAD_PARAMETER;
+  }
+
+  if (!view->hints[PUGL_RESIZABLE] || !puglWaylandCanStartWindowAction(view, serial)) {
+    return PUGL_BAD_CALL;
+  }
+
+  xdg_toplevel_resize(view->impl->xdgToplevel, view->world->impl->seat, serial, edge);
+  return puglWaylandFinishWindowAction(view);
+}
+
+PuglStatus
+puglWaylandShowWindowMenu(PuglView* const view,
+                         const uint32_t  serial,
+                         const int       x,
+                         const int       y)
+{
+  if (!puglWaylandCanStartWindowAction(view, serial)) {
+    return PUGL_BAD_CALL;
+  }
+
+  xdg_toplevel_show_window_menu(view->impl->xdgToplevel, view->world->impl->seat, serial, x, y);
+  return puglWaylandFinishWindowAction(view);
+}
+
+PuglStatus
+puglWaylandSetWindowGeometryInsets(PuglView* const view,
+                                   const unsigned  left,
+                                   const unsigned  top,
+                                   const unsigned  right,
+                                   const unsigned  bottom)
+{
+  PuglInternals* const impl = view->impl;
+  if (!impl->xdgToplevel) {
+    return PUGL_UNSUPPORTED;
+  }
+
+  if ((uint64_t)left + right >= INT16_MAX || (uint64_t)top + bottom >= INT16_MAX) {
+    return PUGL_BAD_PARAMETER;
+  }
+
+  const PuglWaylandInsets old = impl->geometryInsets;
+  if (left == old.left && top == old.top && right == old.right && bottom == old.bottom) {
+    return PUGL_SUCCESS;
+  }
+
+  if (view->world->state == PUGL_WORLD_EXPOSING) {
+    return PUGL_BAD_CALL;
+  }
+
+  const PuglWaylandInsets insets = {left, top, right, bottom};
+  impl->geometryInsets = insets;
+
+  if (!impl->serverSideDecorations) {
+    if (impl->configured && (impl->requestedLogicalSize.width || impl->requestedLogicalSize.height)) {
+      puglWaylandApplyRequestedSize(view);
+      puglWaylandQueueConfigure(view);
+    }
+
+    puglUpdateSizeHints(view);
+    impl->geometryDirty = true;
+    puglWaylandQueueFullExpose(view);
+  }
+
+  return PUGL_SUCCESS;
+}
+
 PuglStatus
 puglWaylandSetEmbeddedGeometry(PuglView* const view,
                                const int x,
@@ -4559,6 +4809,10 @@ puglSetWindowSize(PuglView* const view,
     return PUGL_BAD_PARAMETER;
   }
 
+  if (puglWaylandHasMaximizedSize(impl)) {
+    return PUGL_BAD_CALL;
+  }
+
   if (!impl->wlSurface) {
     impl->size.width  = (PuglSpan)width;
     impl->size.height = (PuglSpan)height;
@@ -4595,18 +4849,17 @@ puglSetTransientParent(PuglView* const view, const PuglNativeView parent)
 }
 
 PuglStatus
-puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
+puglWaylandRequestViewStyle(PuglView* const view,
+                           const PuglViewStyleFlags flags,
+                           const PuglViewStyleFlags mask)
 {
-  PuglInternals* const     impl     = view->impl;
-  const PuglViewStyleFlags oldFlags = puglGetViewStyle(view);
+  PuglInternals* const impl = view->impl;
 
   if (!impl->xdgToplevel) {
     return PUGL_FAILURE;
   }
 
-  const PuglViewStyleFlags changed = oldFlags ^ flags;
-
-  if (changed & PUGL_VIEW_STYLE_FULLSCREEN) {
+  if (mask & PUGL_VIEW_STYLE_FULLSCREEN) {
     if (flags & PUGL_VIEW_STYLE_FULLSCREEN) {
       xdg_toplevel_set_fullscreen(impl->xdgToplevel, NULL);
     } else {
@@ -4614,7 +4867,7 @@ puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
     }
   }
 
-  if (changed & (PUGL_VIEW_STYLE_TALL | PUGL_VIEW_STYLE_WIDE)) {
+  if (mask & (PUGL_VIEW_STYLE_TALL | PUGL_VIEW_STYLE_WIDE)) {
     if (flags & (PUGL_VIEW_STYLE_TALL | PUGL_VIEW_STYLE_WIDE)) {
       xdg_toplevel_set_maximized(impl->xdgToplevel);
     } else {
@@ -4622,7 +4875,7 @@ puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
     }
   }
 
-  if ((changed & PUGL_VIEW_STYLE_HIDDEN) && (flags & PUGL_VIEW_STYLE_HIDDEN)) {
+  if (mask & flags & PUGL_VIEW_STYLE_HIDDEN) {
     xdg_toplevel_set_minimized(impl->xdgToplevel);
   }
 
@@ -4630,6 +4883,12 @@ puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
      compositor policy on Wayland, not something a client can ask for. */
 
   return PUGL_SUCCESS;
+}
+
+PuglStatus
+puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
+{
+  return puglWaylandRequestViewStyle(view, flags, puglGetViewStyle(view) ^ flags);
 }
 
 PuglStatus

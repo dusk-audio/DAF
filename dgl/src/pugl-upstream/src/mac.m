@@ -724,6 +724,7 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
     [[NSScreen mainScreen] frame].size.height - rloc.y,
     getModifiers(event),
     (uint32_t)[event buttonNumber],
+    0U,
   };
 
   PuglEvent pressEvent;
@@ -754,6 +755,7 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
     [[NSScreen mainScreen] frame].size.height - rloc.y,
     getModifiers(event),
     (uint32_t)[event buttonNumber],
+    0U,
   };
 
   PuglEvent releaseEvent;

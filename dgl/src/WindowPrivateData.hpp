@@ -123,6 +123,7 @@ struct Window::PrivateData : IdleCallback {
 
     /** The mouse buttons held in this window, one bit per pugl button, from its own button events. */
     uint32_t heldButtons = 0;
+    uint32_t lastPressedButtonMask = 0;
 
     /** Automatic scaling to apply on widgets, implemented internally. */
     bool autoScaling;
@@ -295,6 +296,7 @@ struct Window::PrivateData : IdleCallback {
     bool onPuglKey(const Widget::KeyboardEvent& ev);
     void onPuglText(const Widget::CharacterInputEvent& ev);
     void onPuglMouse(const Widget::MouseEvent& ev);
+    bool finishInteractiveRequest(PuglStatus status) noexcept;
     void onPuglMotion(const Widget::MotionEvent& ev);
     void onPuglScroll(const Widget::ScrollEvent& ev);
 

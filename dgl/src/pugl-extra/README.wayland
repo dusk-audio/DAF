@@ -92,8 +92,7 @@ Used when advertised, degraded gracefully when not:
   wl_shm               cursor themes, and the Cairo backend's buffers
   wl_data_device_manager    clipboard get and set
   wp_viewporter        + wp_fractional_scale_v1: exact fractional scaling
-  zxdg_decoration_manager_v1   server-side decorations are requested; compositors without it
-                               (GNOME, notably) leave the window undecorated
+  zxdg_decoration_manager_v1   negotiates server-side decorations when available
   zxdg_exporter_v2             an xdg-foreign handle another process can parent a dialog to
 
 Deliberately not used: cursor-shape-v1 (drags in tablet-v2 for no real gain over wl_cursor themes),
@@ -120,6 +119,43 @@ The scale factor is, in order of preference:
 
 puglGetScaleFactor() returns whichever is in effect, so DGL scales the widget tree the same way it
 does from Xft.dpi on X11.
+
+
+Top-level window decorations
+----------------------------
+
+`Window::getDecorationMode()` reports `DecorationMode::ServerSide` when the compositor agrees
+to decorate the window. It reports `DecorationMode::Undecorated` when the compositor negotiates
+client-side decorations or offers no decoration protocol, as in Mutter and Weston. On Wayland,
+`onDecorationModeChanged(mode)` runs on the first top-level configure and again if the effective
+mode changes. The mode is `Undecorated` while awaiting the first configure and on subsurfaces.
+The application draws its own title bar, borders and controls when the top-level mode is `Undecorated`.
+
+Handle the title bar and the resize grips in the widget's `onMouse` press handler. Pass the same
+window's `MouseEvent::serial` to `Window::beginInteractiveMove(serial)` for a title-bar drag,
+`beginInteractiveResize(edge, serial)` for a resize grip, or `showWindowMenu(serial, x, y)` for
+a context menu. `ResizeEdge` covers the four sides and four corners. The menu point uses logical
+pixels relative to the surface origin. Use the latest press while its button is held and submit
+at most one request per press. Consume decoration presses before forwarding input to content
+widgets, since a compositor grab can consume the corresponding release. A `true` return means
+DAF submitted the request. The compositor controls the interaction and may ignore it.
+X11, macOS and Windows use their regular window decorations and return `false` for these three
+interactive requests.
+
+`setWindowGeometryInsets(left, top, right, bottom)` excludes margins from the surface's logical
+window geometry. For example, eight logical pixels of shadow around the window would use
+`setWindowGeometryInsets(8, 8, 8, 8)`. The next buffer commit sends the inset rectangle via
+`xdg_surface.set_window_geometry`. The window's buffer and pointer coordinates still cover the
+entire surface. The compositor uses the inset rectangle for window placement and resize sizes.
+Insets are clamped to keep at least one logical pixel of geometry per axis and ignored while
+server-side decorations are active. Passing four zeros uses the full surface. The setter returns
+`false` for an embedded window, during drawing, or on other backends.
+
+Title-bar buttons can call `Window::minimize()`, `maximize()`, `restore()` and `close()`. Use
+`isMaximized()` to read the compositor-confirmed state when choosing between maximize and restore.
+The compositor's maximized size takes precedence over the application's size hints. Wayland's
+`restore()` requests the normal state after maximizing. To bring back a minimized window, the user
+uses the compositor's window switcher or task list, where available.
 
 
 Redraw pacing

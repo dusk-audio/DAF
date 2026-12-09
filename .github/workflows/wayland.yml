@@ -103,6 +103,7 @@ jobs:
     # And what the unit tests run against at the end, installed now because nothing can be installed
     # once libx11-dev has been forced out below:
     #   weston            the headless compositor, drawing with pixman (no GPU)
+    #   libweston-9-dev   headers for the test-only module that injects a pointer seat
     #   libgl1-mesa-dri   llvmpipe, Mesa's software rasterizer
     #   libegl-mesa0      Mesa's EGL vendor library, which glvnd's libEGL dispatches to
     - name: Set up dependencies
@@ -113,7 +114,7 @@ jobs:
         apt-get install -yq --no-install-recommends \
           build-essential ca-certificates git pkg-config \
           libegl-dev libgl-dev libwayland-dev libxkbcommon-dev \
-          libegl-mesa0 libgl1-mesa-dri weston
+          libegl-mesa0 libgl1-mesa-dri weston libweston-9-dev
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
@@ -231,6 +232,13 @@ jobs:
         make -C dgl clean
         make -C dgl -j"$(nproc)" USE_FILE_BROWSER=true USE_WEB_VIEW=true
         env -u DISPLAY tests/headless-wayland.sh make -C tests run -j"$(nproc)"
+    - name: Verify Wayland window decorations and interactive requests
+      env:
+        LIBGL_ALWAYS_SOFTWARE: 1
+      run: |
+        make -C tests -j"$(nproc)" ../build/tests/WaylandDecoration ../build/tests/weston-decoration-test.so
+        env -u DISPLAY DAF_TEST_WESTON_MODULE="$PWD/build/tests/weston-decoration-test.so" \
+          tests/headless-wayland.sh timeout 30 ./build/tests/WaylandDecoration
 
   wayland-x11-regression:
     needs: changes

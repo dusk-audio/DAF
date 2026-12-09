@@ -95,6 +95,7 @@ typedef enum {
   PUGL_DRAG_MOTION,    ///< Files dragged within the view, a #PuglDropEvent
   PUGL_DRAG_LEAVE,     ///< File drag left the view without a drop, a #PuglDropEvent
   PUGL_DROP,           ///< Files dropped on the view, a #PuglDropEvent
+  PUGL_DECORATION,     ///< Window decoration mode became known or changed
 } PuglEventType;
 
 /// Common flags for all event types
@@ -514,6 +515,7 @@ typedef struct {
   double         yRoot;  ///< Root-relative Y coordinate
   PuglMods       state;  ///< Bitwise OR of #PuglMod flags
   uint32_t       button; ///< Button number starting from 0
+  uint32_t       serial; ///< Wayland pointer press serial, zero on releases and other platforms
 } PuglButtonEvent;
 
 /**

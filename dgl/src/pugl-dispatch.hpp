@@ -700,6 +700,47 @@ PuglStatus puglWaylandSetEmbeddedGeometry(PuglView* const view, const int x, con
          : PUGL_UNSUPPORTED;
 }
 
+bool puglWaylandHasServerSideDecorations(const PuglView* const view)
+{
+    return puglIsWayland(view) && pugl_wl::puglWaylandHasServerSideDecorations(asWayland(view));
+}
+
+PuglStatus puglWaylandBeginInteractiveMove(PuglView* const view, const uint32_t serial)
+{
+    return puglIsWayland(view) ? pugl_wl::puglWaylandBeginInteractiveMove(asWayland(view), serial) : PUGL_UNSUPPORTED;
+}
+
+PuglStatus puglWaylandBeginInteractiveResize(PuglView* const view, const unsigned edge, const uint32_t serial)
+{
+    return puglIsWayland(view)
+         ? pugl_wl::puglWaylandBeginInteractiveResize(asWayland(view), edge, serial)
+         : PUGL_UNSUPPORTED;
+}
+
+PuglStatus puglWaylandShowWindowMenu(PuglView* const view, const uint32_t serial, const int x, const int y)
+{
+    return puglIsWayland(view)
+         ? pugl_wl::puglWaylandShowWindowMenu(asWayland(view), serial, x, y)
+         : PUGL_UNSUPPORTED;
+}
+
+PuglStatus puglWaylandSetWindowGeometryInsets(PuglView* const view, const unsigned left, const unsigned top,
+                                             const unsigned right, const unsigned bottom)
+{
+    return puglIsWayland(view)
+         ? pugl_wl::puglWaylandSetWindowGeometryInsets(asWayland(view), left, top, right, bottom)
+         : PUGL_UNSUPPORTED;
+}
+
+PuglStatus puglWaylandRequestViewStyle(PuglView* const view,
+                                     const PuglViewStyleFlags flags,
+                                     const PuglViewStyleFlags mask)
+{
+    return puglIsWayland(view)
+         ? pugl_wl::puglWaylandRequestViewStyle(asWayland(view), flags, mask)
+         : PUGL_UNSUPPORTED;
+}
+
 const char* puglWaylandGetExportedHandle(const PuglView* const view)
 {
     return view != nullptr && puglIsWayland(view) ? pugl_wl::puglWaylandGetExportedHandle(asWayland(view)) : nullptr;

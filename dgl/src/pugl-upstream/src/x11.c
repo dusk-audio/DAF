@@ -264,6 +264,7 @@ puglInitWorldInternals(const PuglWorldType type, const PuglWorldFlags flags)
   impl->atoms.WM_PROTOCOLS      = XInternAtom(display, "WM_PROTOCOLS", 0);
   impl->atoms.WM_DELETE_WINDOW  = XInternAtom(display, "WM_DELETE_WINDOW", 0);
   impl->atoms.PUGL_CLIENT_MSG   = XInternAtom(display, "_PUGL_CLIENT_MSG", 0);
+  impl->atoms.NET_ACTIVE_WINDOW = XInternAtom(display, "_NET_ACTIVE_WINDOW", 0);
   impl->atoms.NET_CLOSE_WINDOW  = XInternAtom(display, "_NET_CLOSE_WINDOW", 0);
   impl->atoms.NET_FRAME_EXTENTS = XInternAtom(display, "_NET_FRAME_EXTENTS", 0);
   impl->atoms.NET_WM_NAME       = XInternAtom(display, "_NET_WM_NAME", 0);
@@ -398,27 +399,39 @@ puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
       continue;
     }
 
+    if (stateAtom == atoms->NET_WM_STATE_HIDDEN && newValue) {
+      if (!XIconifyWindow(display, impl->win, impl->screen)) {
+        return PUGL_UNKNOWN_ERROR;
+      }
+      continue;
+    }
+
+    XEvent event         = {ClientMessage};
+    event.xclient.window = impl->win;
+    event.xclient.format = 32;
+    event.xclient.data.l[2] = 0;
+    event.xclient.data.l[3] = 0;
+    event.xclient.data.l[4] = 0;
+
     if (stateAtom == atoms->NET_WM_STATE_HIDDEN) {
-      // KDE annoyingly doesn't support clients setting the hidden hint
-      XIconifyWindow(display, impl->win, impl->screen);
+      // A compositing WM can keep an iconified window mapped, so also request activation.
+      XMapWindow(display, impl->win);
+      event.xclient.message_type = atoms->NET_ACTIVE_WINDOW;
+      event.xclient.data.l[0]    = 1; // Source is an application
+      event.xclient.data.l[1]    = CurrentTime;
     } else {
-      XEvent event               = {ClientMessage};
-      event.xclient.window       = impl->win;
-      event.xclient.format       = 32;
       event.xclient.message_type = atoms->NET_WM_STATE;
       event.xclient.data.l[0]    = newValue ? WM_STATE_ADD : WM_STATE_REMOVE;
       event.xclient.data.l[1]    = (long)stateAtom;
-      event.xclient.data.l[2]    = 0;
       event.xclient.data.l[3]    = 1;
-      event.xclient.data.l[4]    = 0;
+    }
 
-      if (!XSendEvent(display,
-                      RootWindow(display, impl->screen),
-                      False,
-                      SubstructureNotifyMask | SubstructureRedirectMask,
-                      &event)) {
-        return PUGL_UNKNOWN_ERROR;
-      }
+    if (!XSendEvent(display,
+                    RootWindow(display, impl->screen),
+                    False,
+                    SubstructureNotifyMask | SubstructureRedirectMask,
+                    &event)) {
+      return PUGL_UNKNOWN_ERROR;
     }
   }
 
@@ -1403,6 +1416,7 @@ translateEvent(PuglView* const view, XEvent xevent)
       event.button.yRoot  = xevent.xbutton.y_root;
       event.button.state  = translateModifiers(xevent.xbutton.state);
       event.button.button = xevent.xbutton.button - 1;
+      event.button.serial = 0U;
       if (event.button.button == 1) {
         event.button.button = 2;
       } else if (event.button.button == 2) {
