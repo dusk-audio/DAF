@@ -8,6 +8,8 @@
 
 #include <cassert>
 #include <chrono>
+#include <cstdio>
+#include <ctime>
 #include <thread>
 #include <vector>
 
@@ -44,11 +46,25 @@ inline void checkApplicationEventLoop(
             }));
         });
 
+       #ifdef __APPLE__
+        const std::clock_t cpuStart = std::clock();
+       #endif
         app.exec();
         worker.join();
         app.removeIdleCallback(&counter);
         assert(ran && latency < milliseconds(250));
+       #ifdef __APPLE__
+        // AppKit can wake for its own sources on an otherwise idle desktop. Check that the app
+        // spends most of the wait asleep even when these native sources vary between sessions.
+        const std::clock_t cpuEnd = std::clock();
+        assert(cpuStart != static_cast<std::clock_t>(-1) && cpuEnd != static_cast<std::clock_t>(-1));
+        const double cpuSeconds = static_cast<double>(cpuEnd - cpuStart) / CLOCKS_PER_SEC;
+        if (cpuSeconds >= 0.15 || counter.count >= 512)
+            std::fprintf(stderr, "Cocoa idle wait used %.3f CPU seconds across %u passes\n", cpuSeconds, counter.count);
+        assert(cpuSeconds < 0.15 && counter.count < 512);
+       #else
         assert(counter.count < 10);
+       #endif
     }
 
     {

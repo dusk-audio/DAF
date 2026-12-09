@@ -1479,6 +1479,7 @@ static PuglWorldInternals* puglMacPrograms;
 
 static PuglApplicationDelegate* puglMacApplicationDelegate;
 static bool puglMacFinishedLaunching;
+static thread_local bool puglMacWakeDispatched;
 
 static PuglWorldInternals*
 puglMacQueueProgramQuit(void)
@@ -1763,6 +1764,7 @@ puglMacUnregisterProgram(PuglWorldInternals* const impl)
 static void
 puglMacPerformWake(void* const info)
 {
+  puglMacWakeDispatched = true;
   PuglWorldInternals* const impl = (PuglWorldInternals*)info;
   if (!puglMacApplicationDelegate || puglMacApplicationDelegate->pendingQuit != impl ||
       !impl->quitIdle) {
@@ -1977,14 +1979,17 @@ puglPlatformWait(PuglWorld* const* const worlds, const size_t count, const doubl
 {
   @autoreleasepool {
     NSApplication* const app = worlds[0]->impl->app;
-    if ([app nextEventMatchingMask:NSAnyEventMask
-                         untilDate:[NSDate distantPast]
-                            inMode:NSDefaultRunLoopMode
-                           dequeue:NO]) {
-      return;
+    // A peer's update or the AppKit event peek can dispatch our wake source. Give all worlds
+    // another pass before blocking, even if the source did not put an event in AppKit's queue.
+    if (!puglMacWakeDispatched &&
+        ![app nextEventMatchingMask:NSAnyEventMask
+                          untilDate:[NSDate distantPast]
+                             inMode:NSDefaultRunLoopMode
+                            dequeue:NO] &&
+        !puglMacWakeDispatched) {
+      CFRunLoopRunInMode(kCFRunLoopDefaultMode, timeout < 0.0 ? DBL_MAX : timeout, true);
     }
-
-    CFRunLoopRunInMode(kCFRunLoopDefaultMode, timeout < 0.0 ? DBL_MAX : timeout, true);
+    puglMacWakeDispatched = false;
   }
   (void)count;
 }
@@ -2032,6 +2037,11 @@ puglInitWorldInternals(PuglWorldType type, PuglWorldFlags PUGL_UNUSED(flags))
             usingBlock:^(NSNotification* notification) {
               (void)notification;
               ++impl->displayRevision;
+              if (impl->wakeSource) {
+                puglMacWakeDispatched = true;
+                CFRunLoopSourceSignal(impl->wakeSource);
+                CFRunLoopWakeUp(impl->runLoop);
+              }
             }] retain];
 
   return impl;
