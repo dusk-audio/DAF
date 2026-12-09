@@ -138,9 +138,10 @@ bool ExternalEditorWindow::requestContentSize(const uint width, const uint heigh
         return getSize() == Size<uint>(width, height);
 
     const auto minimum = pData->scaleGeometrySize(pData->minWidth, pData->minHeight);
-    const auto maximum = pData->scaleGeometrySize(pData->maxWidth, pData->maxHeight);
+    const auto maximum = pData->effectiveMaximumSize(minimum);
     if (width < minimum.getWidth() || height < minimum.getHeight()
-        || (maximum.isValid() && (width > maximum.getWidth() || height > maximum.getHeight())))
+        || (maximum.getWidth() != 0 && width > maximum.getWidth())
+        || (maximum.getHeight() != 0 && height > maximum.getHeight()))
         return false;
 
     return onContentSizeRequest(width, height);

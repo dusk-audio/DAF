@@ -13,7 +13,9 @@
 #ifdef _WIN32
 # include <windows.h>
 #elif defined(__linux__) || defined(__APPLE__)
+# include <cerrno>
 # include <csignal>
+# include <sys/wait.h>
 # include <unistd.h>
 #endif
 
@@ -129,6 +131,27 @@ inline void checkApplicationQuitRequests()
             else
                 app.respondToQuitRequest(true);
         });
+
+        const pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0)
+        {
+            struct sigaction interrupt = {}, termination = {};
+            const bool restored = sigaction(SIGINT, nullptr, &interrupt) == 0
+                && sigaction(SIGTERM, nullptr, &termination) == 0
+                && interrupt.sa_handler == hostHandler.sa_handler
+                && termination.sa_handler == hostHandler.sa_handler;
+            const bool sent = kill(getpid(), SIGTERM) == 0;
+            _exit(restored && sent ? 0 : 1);
+        }
+        int status = 0;
+        pid_t waited;
+        do { waited = waitpid(child, &status, 0); }
+        while (waited == -1 && errno == EINTR);
+        assert(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        app.idle();
+        assert(requests == 0);
+
         const auto watchdog = app.addTimer(2500, [&] { app.quit(); });
         std::thread worker([] {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));

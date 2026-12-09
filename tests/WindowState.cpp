@@ -255,6 +255,14 @@ void checkExternalEditor()
     waitFor(app, manager, "external editor visibility and size", [&] {
         return editor.visible && editor.configured == DGL_NAMESPACE::Size<uint>(320, 200);
     });
+    {
+        DGL_NAMESPACE::Window child(app, editor);
+        DGL_NAMESPACE::Window::ScopedGraphicsContext context(child, editor);
+        context.done();
+        context.reinit();
+    }
+    if (app.getWindowSystem() == Application::kWindowSystemX11)
+        assert(!editor.setFrameCallback([](double, double) {}));
     assert(editor.requestContentSize(320, 200));
     assert(!editor.requestContentSize(380, 240));
     editor.setResizable(true);
@@ -266,6 +274,13 @@ void checkExternalEditor()
     waitFor(app, manager, "external editor resize", [&] {
         return editor.configured == DGL_NAMESPACE::Size<uint>(380, 240);
     });
+    editor.setGeometryConstraints(320, 200, false, false);
+    editor.setMaximumSize(300, 360);
+    assert(editor.requestContentSize(320, 240));
+    assert(!editor.requestContentSize(321, 240));
+    assert(!editor.requestContentSize(320, 361));
+    editor.setMaximumSize(0, 0);
+    assert(editor.requestContentSize(380, 240));
     assert(editor.getCompletedDisplayCount() == 0);
     editor.close();
     waitFor(app, manager, "external editor hidden", [&] { return !editor.visible; });

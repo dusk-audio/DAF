@@ -29,6 +29,17 @@ typedef NSUInteger NSEventSubtype;
 typedef NSUInteger NSWindowStyleMask;
 #endif
 
+class PuglMacAutoreleaseScope {
+public:
+  PuglMacAutoreleaseScope() : pool([NSAutoreleasePool new]) {}
+  ~PuglMacAutoreleaseScope() { [pool drain]; }
+  PuglMacAutoreleaseScope(const PuglMacAutoreleaseScope&) = delete;
+  PuglMacAutoreleaseScope& operator=(const PuglMacAutoreleaseScope&) = delete;
+
+private:
+  NSAutoreleasePool* const pool;
+};
+
 typedef struct {
   const char* uti;
   const char* mimeType;
@@ -1830,6 +1841,7 @@ void
 puglSetMacAppActionHandler(PuglWorld* const world, const PuglMacAppAction action,
                            const PuglMacAppActionFunc callback, void* const userData)
 {
+  const PuglMacAutoreleaseScope pool;
   world->impl->actions[(unsigned)action] = {callback, userData};
   if (world->impl == puglMacPrograms) {
     [puglMacApplicationDelegate updateMenu];
@@ -1840,9 +1852,16 @@ puglSetMacAppActionHandler(PuglWorld* const world, const PuglMacAppAction action
 void
 puglSetMacOpenFilesHandler(PuglWorld* const world, const PuglMacOpenFilesFunc callback, void* const userData)
 {
-  world->impl->openFiles = callback;
-  world->impl->openFilesData = userData;
-  if (world->impl == puglMacPrograms) {
+  const PuglMacAutoreleaseScope pool;
+  PuglWorldInternals* const impl = world->impl;
+  impl->openFiles = callback;
+  impl->openFilesData = userData;
+  if (callback && impl->startupFiles) {
+    NSArray<NSURL*>* const files = [impl->startupFiles autorelease];
+    impl->startupFiles = nil;
+    puglMacSendOpenFiles(impl, files);
+  }
+  if (impl == puglMacPrograms) {
     [puglMacApplicationDelegate deliverPendingEvents];
   }
 }
@@ -1850,7 +1869,7 @@ puglSetMacOpenFilesHandler(PuglWorld* const world, const PuglMacOpenFilesFunc ca
 void
 puglMacCollectStartupFiles(PuglWorld* const world, const int argc, char* argv[])
 {
-  if (!world || !argv || world->impl != puglMacPrograms || !puglMacApplicationDelegate) {
+  if (!world || !argv || world->type != PUGL_PROGRAM) {
     return;
   }
 
@@ -1872,7 +1891,8 @@ puglMacCollectStartupFiles(PuglWorld* const world, const int argc, char* argv[])
         [urls addObject:[NSURL fileURLWithPath:path]];
       }
     }
-    [puglMacApplicationDelegate application:world->impl->app openURLs:urls];
+    [world->impl->startupFiles release];
+    world->impl->startupFiles = [urls count] ? [urls copy] : nil;
   }
 }
 
@@ -1951,6 +1971,7 @@ puglPlatformSetFrameCallback(PuglView* const view, const bool enabled)
 static bool
 puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
 {
+  const PuglMacAutoreleaseScope pool;
   PuglMacFrameClock* const clock = view->impl->frameClock;
   NSView* const wrapper = view->impl->wrapperView;
   NSWindow* const window = [wrapper window];
@@ -2012,6 +2033,7 @@ puglPlatformWait(PuglWorld* const* const worlds, const size_t count, const doubl
 PuglWorldInternals*
 puglInitWorldInternals(PuglWorldType type, PuglWorldFlags PUGL_UNUSED(flags))
 {
+  const PuglMacAutoreleaseScope pool;
   PuglWorldInternals* impl =
     (PuglWorldInternals*)calloc(1, sizeof(PuglWorldInternals));
   if (!impl) {
@@ -2026,7 +2048,6 @@ puglInitWorldInternals(PuglWorldType type, PuglWorldFlags PUGL_UNUSED(flags))
   }
 
   if (type == PUGL_PROGRAM) {
-    impl->autoreleasePool = [NSAutoreleasePool new];
     impl->runLoop = CFRunLoopGetCurrent();
     CFRetain(impl->runLoop);
     CFRunLoopSourceContext context = {};
@@ -2035,7 +2056,6 @@ puglInitWorldInternals(PuglWorldType type, PuglWorldFlags PUGL_UNUSED(flags))
     impl->wakeSource = CFRunLoopSourceCreate(NULL, 0, &context);
     if (!impl->wakeSource) {
       CFRelease(impl->runLoop);
-      [impl->autoreleasePool drain];
       free(impl);
       return NULL;
     }
@@ -2065,6 +2085,7 @@ puglInitWorldInternals(PuglWorldType type, PuglWorldFlags PUGL_UNUSED(flags))
 void
 puglFreeWorldInternals(PuglWorld* world)
 {
+  const PuglMacAutoreleaseScope pool;
   if (world->impl->wakeSource) {
     if (world->impl->eventPumpAlive) {
       *world->impl->eventPumpAlive = false;
@@ -2078,10 +2099,7 @@ puglFreeWorldInternals(PuglWorld* world)
   [[NSNotificationCenter defaultCenter] removeObserver:world->impl->screenParametersObserver];
   [world->impl->screenParametersObserver release];
 
-  if (world->impl->autoreleasePool) {
-    [world->impl->autoreleasePool drain];
-  }
-
+  [world->impl->startupFiles release];
   free(world->impl);
 }
 
@@ -2094,9 +2112,12 @@ puglGetNativeWorld(PuglWorld* world)
 PuglInternals*
 puglInitViewInternals(PuglWorld* PUGL_UNUSED(world))
 {
+  const PuglMacAutoreleaseScope pool;
   PuglInternals* impl = (PuglInternals*)calloc(1, sizeof(PuglInternals));
 
-  impl->cursor = [NSCursor arrowCursor];
+  if (impl) {
+    impl->cursor = [[NSCursor arrowCursor] retain];
+  }
 
   return impl;
 }
@@ -2183,6 +2204,7 @@ puglGetAncestorCenter(const PuglView* const view)
 PuglStatus
 puglRealize(PuglView* view)
 {
+  const PuglMacAutoreleaseScope pool;
   PuglInternals* impl = view->impl;
   PuglStatus     st   = PUGL_SUCCESS;
 
@@ -2406,6 +2428,7 @@ puglUnrealize(PuglView* const view)
 PuglStatus
 puglShow(PuglView* view, const PuglShowCommand command)
 {
+  const PuglMacAutoreleaseScope pool;
   PuglInternals* impl = view->impl;
   PuglStatus     st   = impl->wrapperView ? PUGL_SUCCESS : puglRealize(view);
   if (st || !impl->wrapperView) {
@@ -2441,6 +2464,7 @@ puglShow(PuglView* view, const PuglShowCommand command)
 PuglStatus
 puglHide(PuglView* view)
 {
+  const PuglMacAutoreleaseScope pool;
   NSView* const wrapper = view->impl->wrapperView;
   if (view->parent && wrapper) {
     NSWindow* const window = [wrapper window];
@@ -2494,6 +2518,7 @@ puglFreeViewInternals(PuglView* view)
 
       [view->impl->fileDragEvent release];
       view->impl->fileDragEvent = nil;
+      [view->impl->cursor release];
       free(view->impl);
     }
   }
@@ -2635,6 +2660,7 @@ puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
 PuglStatus
 puglStartTimer(PuglView* view, uintptr_t id, double timeout)
 {
+  const PuglMacAutoreleaseScope pool;
   puglStopTimer(view, id);
 
   NSNumber* idNumber = [NSNumber numberWithUnsignedLong:id];
@@ -2655,6 +2681,7 @@ puglStartTimer(PuglView* view, uintptr_t id, double timeout)
 PuglStatus
 puglStopTimer(PuglView* view, uintptr_t id)
 {
+  const PuglMacAutoreleaseScope pool;
   NSNumber* idNumber = [NSNumber numberWithUnsignedLong:id];
   NSTimer*  timer    = view->impl->wrapperView->userTimers[idNumber];
 
@@ -3133,12 +3160,15 @@ puglGetNsCursor(const PuglCursor cursor)
 PuglStatus
 puglSetCursor(PuglView* view, PuglCursor cursor)
 {
+  const PuglMacAutoreleaseScope pool;
   PuglInternals* const impl = view->impl;
   NSCursor* const      cur  = puglGetNsCursor(cursor);
   if (!cur) {
     return PUGL_FAILURE;
   }
 
+  [cur retain];
+  [impl->cursor release];
   impl->cursor = cur;
 
   if (impl->mouseTracked) {

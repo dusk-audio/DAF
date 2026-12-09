@@ -47,6 +47,8 @@ END_NAMESPACE_DGL
 START_NAMESPACE_DGL
 static std::function<void(PuglView*)> configureOnHide;
 static WebViewHandle destroyedWebView = nullptr;
+static WebViewHandle timedWebView = nullptr;
+static unsigned webViewIdleCount = 0;
 static bool resizedAfterDestroy = false;
 static PuglStatus testHide(PuglView* const view)
 {
@@ -58,6 +60,13 @@ static void testWebViewDestroy(const WebViewHandle handle)
 {
     destroyedWebView = handle;
 }
+static void testWebViewIdle(const WebViewHandle handle)
+{
+    if (handle == timedWebView)
+        ++webViewIdleCount;
+    else
+        webViewIdle(handle);
+}
 static void testWebViewResize(const WebViewHandle handle, uint, uint, double)
 {
     if (handle != nullptr && handle == destroyedWebView)
@@ -66,6 +75,7 @@ static void testWebViewResize(const WebViewHandle handle, uint, uint, double)
 END_NAMESPACE_DGL
 # define puglHide testHide
 # define webViewDestroy testWebViewDestroy
+# define webViewIdle testWebViewIdle
 # define webViewResize testWebViewResize
 #endif
 
@@ -74,6 +84,7 @@ END_NAMESPACE_DGL
 #undef puglRealize
 #undef puglHide
 #undef webViewDestroy
+#undef webViewIdle
 #undef webViewResize
 
 #ifdef DGL_OPENGL
@@ -567,6 +578,34 @@ int main()
     }
 
    #ifdef DGL_USE_WEB_VIEW
+   # if defined(DAF_OS_LINUX) && defined(DGL_USING_X11)
+    {
+        Application app(true);
+        if (app.getWindowSystem() == Application::kWindowSystemX11)
+        {
+            DAF_NAMESPACE::PluginWindow window(app, 200, 200, 1.0);
+            app.idle();
+            char webView;
+            DGL_NAMESPACE::timedWebView = reinterpret_cast<DGL_NAMESPACE::WebViewHandle>(&webView);
+            window.installWebView(DGL_NAMESPACE::timedWebView);
+            DGL_NAMESPACE::configureOnHide = nullptr;
+
+            ClosingIdle check;
+            check.step = [&] {
+                if (DGL_NAMESPACE::webViewIdleCount >= 3)
+                    app.quit();
+            };
+            app.addIdleCallback(&check);
+            bool timedOut = false;
+            const auto watchdog = app.addTimer(500, [&] { timedOut = true; app.quit(); });
+            app.exec();
+            app.removeTimer(watchdog);
+            app.removeIdleCallback(&check);
+            DGL_NAMESPACE::timedWebView = nullptr;
+            DAF_ASSERT_EQUAL(timedOut, false, "the standalone event loop services a web view between native events");
+        }
+    }
+   # endif
     // An embedded window destroys its web view before it hides, and nothing the hide sets off reaches it. A
     // Wayland host embeds through an Application of its own on the shared display (see RuntimeBackendWindow),
     // so the destructor is covered where a child can share its parent's Application.

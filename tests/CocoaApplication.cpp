@@ -10,7 +10,9 @@
 #include "dgl/Window.hpp"
 
 #include <cassert>
+#include <chrono>
 #include <cstdlib>
+#include <memory>
 #include <unistd.h>
 
 @interface CocoaMenuTestApplication : NSApplication {
@@ -70,6 +72,66 @@ bool usesKey(NSMenuItem* item, NSString* key, NSEventModifierFlags mask)
     return [[item keyEquivalent] isEqualToString:key] && [item keyEquivalentModifierMask] == mask;
 }
 
+void checkStartupFiles(Application& app, const char* const startupPath)
+{
+    std::vector<std::string> files;
+    app.setOpenFilesCallback([&](const std::vector<std::string>& batch) {
+        assert(app.isMainThread());
+        files.insert(files.end(), batch.begin(), batch.end());
+    });
+    app.idle();
+    assert(files == std::vector<std::string>{startupPath});
+    app.setOpenFilesCallback({});
+}
+
+void checkNativeTimerRegistersDglTimer()
+{
+    using namespace std::chrono;
+    Application app(true);
+    app.idle();
+
+    struct TimerState {
+        Application& app;
+        steady_clock::time_point scheduled;
+        milliseconds latency;
+    } state{app, {}, milliseconds::max()};
+    TimerState* const timerState = &state;
+    NSTimer* const nativeTimer = [NSTimer timerWithTimeInterval:0.05 repeats:NO block:^(NSTimer*) {
+        timerState->scheduled = steady_clock::now();
+        assert(timerState->app.addTimer(10, [timerState] {
+            timerState->latency = duration_cast<milliseconds>(steady_clock::now() - timerState->scheduled);
+            timerState->app.quit();
+        }));
+    }];
+    [[NSRunLoop currentRunLoop] addTimer:nativeTimer forMode:NSDefaultRunLoopMode];
+    const auto watchdog = app.addTimer(1500, [&] { app.quit(); });
+    assert(watchdog);
+    app.exec();
+    [nativeTimer invalidate];
+    assert(app.removeTimer(watchdog));
+    assert(state.latency < milliseconds(500));
+}
+
+void checkNativeWaitPeerLifetime()
+{
+    Application app(true);
+    app.idle();
+    std::unique_ptr<Application> peer;
+    auto* const createdPeer = &peer;
+    Application* const runningApp = &app;
+    NSTimer* const nativeTimer = [NSTimer timerWithTimeInterval:0.05 repeats:NO block:^(NSTimer*) {
+        createdPeer->reset(new Application(true));
+        assert(runningApp->post([runningApp] { runningApp->quit(); }));
+    }];
+    [[NSRunLoop currentRunLoop] addTimer:nativeTimer forMode:NSDefaultRunLoopMode];
+    app.exec();
+    [nativeTimer invalidate];
+
+    // This world was created inside the wait and outlives its native autorelease scope.
+    assert(peer);
+    peer.reset();
+}
+
 } // namespace
 
 int main()
@@ -89,9 +151,6 @@ int main()
             assert([native delegate] == host && [native mainMenu] == hostMenu);
         }
         assert([native delegate] == host && [native mainMenu] == hostMenu);
-        [native setDelegate:nil];
-        [native setMainMenu:nil];
-
         char startupPath[] = "/tmp/daf-cocoa-startup-XXXXXX";
         char documentPath[] = "/tmp/daf-cocoa-document-XXXXXX";
         const int startup = mkstemp(startupPath);
@@ -102,6 +161,14 @@ int main()
         char executable[] = "CocoaApplication";
         char option[] = "--";
         char* args[] = {executable, option, startupPath, nullptr};
+
+        {
+            Application hosted(3, args);
+            checkStartupFiles(hosted, startupPath);
+        }
+        assert([native delegate] == host && [native mainMenu] == hostMenu);
+        [native setDelegate:nil];
+        [native setMainMenu:nil];
 
         NSMenuItem* installedAppItem = nil;
         id<NSApplicationDelegate> installedDelegate = nil;
@@ -184,7 +251,8 @@ int main()
             assert(reopenCalls == 2);
             app.quit();
 
-            Application peer(true);
+            Application peer(3, args);
+            checkStartupFiles(peer, startupPath);
             unsigned peerQuitCalls = 0;
             peer.setQuitRequestCallback([&] {
                 ++peerQuitCalls;
@@ -206,6 +274,10 @@ int main()
             [native setMainMenu:hostMenu];
         }
         assert([native delegate] == host && [native mainMenu] == hostMenu);
+        [native setDelegate:nil];
+        [native setMainMenu:nil];
+        checkNativeTimerRegistersDglTimer();
+        checkNativeWaitPeerLifetime();
         unlink(startupPath);
         unlink(documentPath);
     }

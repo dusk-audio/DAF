@@ -633,19 +633,24 @@ Size<uint> Window::PrivateData::scaleGeometrySize(const uint width, const uint h
     return Size<uint>(scaleSizeLimit(width, factor), scaleSizeLimit(height, factor));
 }
 
+Size<uint> Window::PrivateData::effectiveMaximumSize(const Size<uint>& minimum) const noexcept
+{
+    const Size<uint> maximum = scaleGeometrySize(maxWidth, maxHeight);
+    return Size<uint>(maxWidth != 0 ? std::max(maximum.getWidth(), minimum.getWidth()) : 0,
+                      maxHeight != 0 ? std::max(maximum.getHeight(), minimum.getHeight()) : 0);
+}
+
 void Window::PrivateData::updateGeometryConstraints()
 {
     if (view == nullptr)
         return;
 
     const Size<uint> minimum = scaleGeometrySize(minWidth, minHeight);
-    const Size<uint> maximum = scaleGeometrySize(maxWidth, maxHeight);
+    const Size<uint> maximum = effectiveMaximumSize(minimum);
     const bool scaleWithOutput = autoScaling && maxWidth != 0 && followsPuglScaleFactor
                               && getenv("DAF_SCALE_FACTOR") == nullptr;
     puglSetGeometryConstraints(view, minimum.getWidth(), minimum.getHeight(), keepAspectRatio,
-                               maxWidth != 0 ? std::max(maximum.getWidth(), minimum.getWidth()) : 0,
-                               maxHeight != 0 ? std::max(maximum.getHeight(), minimum.getHeight()) : 0,
-                               scaleWithOutput);
+                               maximum.getWidth(), maximum.getHeight(), scaleWithOutput);
 }
 
 // -----------------------------------------------------------------------
@@ -797,7 +802,13 @@ void Window::PrivateData::idleCallback()
 
 #ifdef DGL_USE_WEB_VIEW
     if (webViewHandle != nullptr)
+    {
+       #if defined(DAF_OS_LINUX) && defined(HAVE_X11)
+        // The child uses shared memory for messages and sends no native window event.
+        appData->needsTimedIdle = true;
+       #endif
         webViewIdle(webViewHandle);
+    }
 #endif
 }
 
@@ -899,6 +910,10 @@ bool Window::PrivateData::createWebView(const char* const url, const DGL_NAMESPA
                                   autoScaling ? autoScaleFactor : scaleFactor,
                                   options);
 
+   #if defined(DAF_OS_LINUX) && defined(HAVE_X11)
+    if (webViewHandle != nullptr)
+        appData->needsTimedIdle = true;
+   #endif
     return webViewHandle != nullptr;
 }
 #endif // DGL_USE_WEB_VIEW

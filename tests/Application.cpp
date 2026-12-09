@@ -155,6 +155,26 @@ int main()
                == deadline + milliseconds(30));
     }
 
+   #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND) || defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+    {
+        using namespace std::chrono;
+        Application app(true);
+        unsigned ticks = 0;
+        const auto timer = app.addTimer(200, [&] {
+            if (++ticks == 1)
+                std::this_thread::sleep_for(milliseconds(230));
+        });
+        assert(timer);
+        std::this_thread::sleep_for(milliseconds(210));
+        app.idle();
+        assert(ticks == 1);
+        // The deadline that passed during the callback must not trigger a catch-up tick.
+        app.idle();
+        assert(ticks == 1);
+        assert(app.removeTimer(timer));
+    }
+   #endif
+
     {
         Application app(Application::ExternalWaylandDisplay{nullptr});
         DAF_ASSERT_EQUAL(app.getWindowSystem(), Application::kWindowSystemAuto,

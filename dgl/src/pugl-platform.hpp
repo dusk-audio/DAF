@@ -170,11 +170,10 @@ bool puglBackendLeave(PuglView* const view)
 bool puglBackendIsCurrent(PuglView* const view, const bool fallback)
 {
    #if defined(DGL_OPENGL) && (defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS) || defined(DGL_PUGL_X11) || defined(DGL_PUGL_WAYLAND))
-    // these platforms can always be asked
-    (void)fallback;
-
     if (view == nullptr || view->impl == nullptr)
         return false;
+    if (view->backend != puglGlBackend())
+        return fallback;
 
    #if defined(DAF_OS_MAC)
     PuglOpenGLView* const drawView = (PuglOpenGLView*)view->impl->drawView;

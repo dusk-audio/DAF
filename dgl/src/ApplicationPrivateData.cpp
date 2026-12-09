@@ -103,6 +103,8 @@ uint64_t Application::addTimer(const uint intervalInMs, std::function<void()> ca
     pData->timers.push_back(std::make_shared<PrivateData::Timer>(
         PrivateData::Timer{id, interval, PrivateData::Clock::now() + interval,
                            std::move(callback), true, false}));
+    if (pData->isStandalone)
+        puglWakeWorld(pData->world);
     return id;
 }
 
@@ -419,7 +421,8 @@ double Application::PrivateData::nextDeadline() const
     }
 
     const auto now = Clock::now();
-    double seconds = needsTimedIdle ? 0.03 : -1.0;
+    constexpr double timedIdlePeriodSeconds = 0.03;
+    double seconds = needsTimedIdle ? timedIdlePeriodSeconds : -1.0;
     for (const auto& timer : timers)
     {
         if (timer->running)
@@ -480,13 +483,14 @@ void Application::PrivateData::dispatchTimers()
         if (!timer->active || timer->running || timer->deadline > now)
             continue;
 
-        timer->deadline = nextTimerTick(timer->deadline, now, timer->interval);
         struct Scope {
             Timer& timer;
             ~Scope() { timer.running = false; }
         } scope{*timer};
         timer->running = true;
         timer->callback();
+        if (timer->active)
+            timer->deadline = nextTimerTick(timer->deadline, Clock::now(), timer->interval);
     }
 }
 

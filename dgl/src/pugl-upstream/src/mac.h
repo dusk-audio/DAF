@@ -42,7 +42,6 @@ struct PuglMacActionHandler {
 
 struct PuglWorldInternalsImpl {
   NSApplication*            app;
-  NSAutoreleasePool*        autoreleasePool;
   id                        screenParametersObserver;
   uint64_t                  displayRevision;
   CFRunLoopRef              runLoop;
@@ -56,6 +55,7 @@ struct PuglWorldInternalsImpl {
   PuglMacActionHandler      actions[(unsigned)PuglMacAppAction::Count];
   PuglMacOpenFilesFunc      openFiles;
   void*                     openFilesData;
+  NSArray<NSURL*>*          startupFiles;
   struct mach_timebase_info timebaseInfo;
 };
 

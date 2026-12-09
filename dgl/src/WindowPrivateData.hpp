@@ -275,6 +275,7 @@ struct Window::PrivateData : IdleCallback {
 
     void setResizable(bool resizable);
     Size<uint> scaleGeometrySize(uint width, uint height) const noexcept;
+    Size<uint> effectiveMaximumSize(const Size<uint>& minimum) const noexcept;
     void updateGeometryConstraints();
 
     /** Change the scale factor from outside the windowing system, as a plugin host does.

@@ -546,6 +546,10 @@ puglX11FrameVisible(const PuglInternals* const impl)
          !impl->frameObscured;
 }
 
+#if defined(DGL_OPENGL) && defined(GLX_OML_sync_control)
+static GLXContext puglX11GlContext(const PuglView* view);
+#endif
+
 static bool
 puglPlatformSetFrameCallback(PuglView* const view, const bool enabled)
 {
@@ -557,7 +561,7 @@ puglPlatformSetFrameCallback(PuglView* const view, const bool enabled)
 #if defined(DGL_OPENGL) && defined(GLX_OML_sync_control)
     const char* const extensions =
       glXQueryExtensionsString(view->world->impl->display, impl->screen);
-    if (!extensions || !strstr(extensions, "GLX_OML_sync_control")) {
+    if (!extensions || !strstr(extensions, "GLX_OML_sync_control") || !puglX11GlContext(view)) {
       return false;
     }
 #else
@@ -593,13 +597,25 @@ puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
   static const auto getMscRate =
     (PFNGLXGETMSCRATEOMLPROC)glXGetProcAddress((const GLubyte*)"glXGetMscRateOML");
   Display* const display = view->world->impl->display;
+  const GLXContext context = puglX11GlContext(view);
+  if (!context) {
+    return false;
+  }
+
+  const GLXContext previousContext = glXGetCurrentContext();
+  Display* const previousDisplay = glXGetCurrentDisplay();
+  const GLXDrawable previousDraw = glXGetCurrentDrawable();
+  const GLXDrawable previousRead = glXGetCurrentReadDrawable();
+  const bool switchContext = previousContext != context || previousDisplay != display ||
+                             previousDraw != impl->win || previousRead != impl->win;
 
   // A wait for MSC would block native event dispatch. Probe at most twice per refresh and
   // signal only a real counter advance. An unknown rate still never creates timer-only ticks.
   int64_t ust = 0, msc = 0, sbc = 0;
   PuglX11ErrorTrap trap;
   puglX11BeginErrorTrap(&trap, display);
-  const bool sampled = getSyncValues && getSyncValues(display, impl->win, &ust, &msc, &sbc);
+  const bool bound = !switchContext || glXMakeContextCurrent(display, impl->win, impl->win, context);
+  const bool sampled = bound && getSyncValues && getSyncValues(display, impl->win, &ust, &msc, &sbc);
   if (sampled && now >= impl->frameRateProbeTime) {
     int32_t numerator = 0, denominator = 0;
     impl->frameRate = getMscRate && getMscRate(display, impl->win, &numerator, &denominator) &&
@@ -607,7 +623,10 @@ puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
                         ? (double)numerator / denominator : 0.0;
     impl->frameRateProbeTime = now + 1.0;
   }
-  const bool failed = puglX11EndErrorTrap(&trap, false) || !sampled;
+  const bool restored = !switchContext || !bound ||
+    (previousContext ? glXMakeContextCurrent(previousDisplay, previousDraw, previousRead, previousContext)
+                     : glXMakeContextCurrent(display, None, None, NULL));
+  const bool failed = puglX11EndErrorTrap(&trap, false) || !sampled || !restored;
   impl->frameProbeTime = now + (failed ? 0.25 : 0.5 / MAX(60.0, impl->frameRate));
   if (failed) {
     impl->frameSequenceKnown = false;
