@@ -159,7 +159,7 @@ puglWinGetWindowFlags(const PuglView* const view)
   }
 
   if (view->impl->fullscreen) {
-    return commonFlags | WS_POPUPWINDOW;
+    return commonFlags | WS_POPUP;
   }
 
   const unsigned typeFlags =
@@ -177,6 +177,34 @@ static unsigned
 puglWinGetWindowExFlags(const PuglView* const view)
 {
   return WS_EX_NOINHERITLAYOUT | (view->parent ? 0U : WS_EX_APPWINDOW);
+}
+
+static RECT
+adjustedWindowRect(const PuglView* const view,
+                   const long            x,
+                   const long            y,
+                   const long            width,
+                   const long            height)
+{
+  RECT       rect = {x, y, x + width, y + height};
+  const HWND hwnd = view->impl->hwnd;
+  WINDOWINFO info = PUGL_INIT_STRUCT;
+  info.cbSize     = sizeof(info);
+
+  // Use the live non-client frame so the adjustment uses the window's DPI.
+  if (hwnd && !IsIconic(hwnd) && GetWindowInfo(hwnd, &info)) {
+    rect.left   += info.rcWindow.left - info.rcClient.left;
+    rect.top    += info.rcWindow.top - info.rcClient.top;
+    rect.right  += info.rcWindow.right - info.rcClient.right;
+    rect.bottom += info.rcWindow.bottom - info.rcClient.bottom;
+  } else {
+    AdjustWindowRectEx(&rect,
+                       puglWinGetWindowFlags(view),
+                       FALSE,
+                       puglWinGetWindowExFlags(view));
+  }
+
+  return rect;
 }
 
 static HWND
@@ -360,6 +388,8 @@ puglUnrealize(PuglView* const view)
 
   const PuglStatus st = puglWinStatus(DestroyWindow(impl->hwnd));
   impl->hwnd          = NULL;
+  impl->fullscreen    = false;
+  impl->changingStyle = false;
   return st;
 }
 
@@ -647,35 +677,46 @@ ignoreKeyEvent(PuglView* view, LPARAM lParam)
   return view->hints[PUGL_IGNORE_KEY_REPEAT] && (lParam & (1 << 30));
 }
 
-static RECT
+static bool
+isMaximized(const PuglInternals* const impl)
+{
+  return impl->fullscreen ? impl->oldPlacement.showCmd == SW_SHOWMAXIMIZED
+                          : !!IsZoomed(impl->hwnd);
+}
+
+static void
 handleConfigure(PuglView* view, PuglEvent* event)
 {
-  RECT rect;
-  GetClientRect(view->impl->hwnd, &rect);
-  MapWindowPoints(view->impl->hwnd,
-                  view->parent ? (HWND)view->parent : HWND_DESKTOP,
-                  (LPPOINT)&rect,
-                  2);
+  const bool minimized = !!IsIconic(view->impl->hwnd);
 
-  const LONG width  = rect.right - rect.left;
-  const LONG height = rect.bottom - rect.top;
+  if (minimized && view->lastConfigure.type == PUGL_CONFIGURE) {
+    // The iconic window's off-screen rectangle is not a content geometry.
+    const PuglEventFlags flags = event->any.flags;
+    event->configure = view->lastConfigure;
+    event->any.flags = flags;
+  } else {
+    RECT rect = {0, 0, 0, 0};
+    GetClientRect(view->impl->hwnd, &rect);
+    MapWindowPoints(view->impl->hwnd,
+                    view->parent ? (HWND)view->parent : HWND_DESKTOP,
+                    (LPPOINT)&rect,
+                    2);
 
-  event->configure.type   = PUGL_CONFIGURE;
-  event->configure.x      = (PuglCoord)rect.left;
-  event->configure.y      = (PuglCoord)rect.top;
-  event->configure.width  = (PuglSpan)width;
-  event->configure.height = (PuglSpan)height;
+    event->configure.type   = PUGL_CONFIGURE;
+    event->configure.x      = (PuglCoord)rect.left;
+    event->configure.y      = (PuglCoord)rect.top;
+    event->configure.width  = (PuglSpan)(rect.right - rect.left);
+    event->configure.height = (PuglSpan)(rect.bottom - rect.top);
+  }
 
   event->configure.style =
     ((view->impl->mapped ? (unsigned)PUGL_VIEW_STYLE_MAPPED : 0U) |
      (view->resizing ? (unsigned)PUGL_VIEW_STYLE_RESIZING : 0U) |
      (view->impl->fullscreen ? (unsigned)PUGL_VIEW_STYLE_FULLSCREEN : 0U) |
-     (view->impl->minimized ? (unsigned)PUGL_VIEW_STYLE_HIDDEN : 0U) |
-     (view->impl->maximized
+     (minimized ? (unsigned)PUGL_VIEW_STYLE_HIDDEN : 0U) |
+     (isMaximized(view->impl)
         ? (unsigned)(PUGL_VIEW_STYLE_TALL | PUGL_VIEW_STYLE_WIDE)
         : 0U));
-
-  return rect;
 }
 
 static void
@@ -828,7 +869,6 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
   POINT           pt        = {0, 0};
   MINMAXINFO*     mmi       = NULL;
   void*           dummy_ptr = NULL;
-  WINDOWPLACEMENT placement = {sizeof(WINDOWPLACEMENT), 0, 0, pt, pt, rect};
 
   // A key this view already declined, handed back by the host: drop it, the
   // view has no use for it and sending it on again would start a loop
@@ -863,15 +903,6 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     view->impl->scaleFactor = puglWinGetViewScaleFactor(view);
     break;
   case WM_WINDOWPOSCHANGED:
-    view->impl->minimized = false;
-    view->impl->maximized = false;
-    if (GetWindowPlacement(view->impl->hwnd, &placement)) {
-      if (placement.showCmd == SW_SHOWMINIMIZED) {
-        view->impl->minimized = true;
-      } else if (placement.showCmd == SW_SHOWMAXIMIZED) {
-        view->impl->maximized = true;
-      }
-    }
     handleConfigure(view, &event);
     // Preserve WM_SIZE/WM_MOVE generation. In particular, WGL needs WM_SIZE to
     // resize its drawable; a Pugl configure event alone leaves the old buffer
@@ -913,8 +944,11 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     mmi->ptMinTrackSize.x = view->sizeHints[PUGL_MIN_SIZE].width;
     mmi->ptMinTrackSize.y = view->sizeHints[PUGL_MIN_SIZE].height;
     if (puglIsValidArea(view->sizeHints[PUGL_MAX_SIZE])) {
-      mmi->ptMaxTrackSize.x = view->sizeHints[PUGL_MAX_SIZE].width;
-      mmi->ptMaxTrackSize.y = view->sizeHints[PUGL_MAX_SIZE].height;
+      // Track sizes include the frame and title bar, while Pugl size hints describe the client.
+      const PuglArea maxSize = view->sizeHints[PUGL_MAX_SIZE];
+      const RECT maxRect = adjustedWindowRect(view, 0, 0, maxSize.width, maxSize.height);
+      mmi->ptMaxTrackSize.x = maxRect.right - maxRect.left;
+      mmi->ptMaxTrackSize.y = maxRect.bottom - maxRect.top;
     }
     break;
   case WM_PAINT:
@@ -1046,6 +1080,10 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     return DefWindowProc(view->impl->hwnd, message, wParam, lParam);
   }
 
+  if (event.type == PUGL_CONFIGURE && view->impl->changingStyle) {
+    return 0;
+  }
+
   // A key an embedded view does not use goes to the host, so host shortcuts
   // keep working while the view has the keyboard focus, see forwardKeyToHost
   if (puglDispatchEvent(view, &event) == PUGL_UNSUPPORTED && view->parent &&
@@ -1074,69 +1112,115 @@ styleIsMaximized(const PuglViewStyleFlags flags)
   return (flags & PUGL_VIEW_STYLE_TALL) && (flags & PUGL_VIEW_STYLE_WIDE);
 }
 
-PuglStatus
-puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
+static PuglStatus
+setFullscreen(PuglView* const view, const bool fullscreen, const bool maximized)
 {
-  PuglInternals* const     impl     = view->impl;
-  const PuglViewStyleFlags oldFlags = puglGetViewStyle(view);
+  PuglInternals* const impl = view->impl;
+  const HWND           hwnd = impl->hwnd;
+  const LONG           oldStyle = GetWindowLong(hwnd, GWL_STYLE);
+  const bool           wasFullscreen = impl->fullscreen;
 
-  for (uint32_t mask = 1U; mask <= PUGL_MAX_VIEW_STYLE_FLAG; mask <<= 1U) {
-    const bool oldValue = oldFlags & mask;
-    const bool newValue = flags & mask;
-    if (oldValue == newValue) {
-      continue;
-    }
-
-    switch (mask) {
-    case PUGL_VIEW_STYLE_MODAL:
-    case PUGL_VIEW_STYLE_TALL:
-    case PUGL_VIEW_STYLE_WIDE:
-      break;
-
-    case PUGL_VIEW_STYLE_HIDDEN:
-      ShowWindow(impl->hwnd, newValue ? SW_SHOWMINIMIZED : SW_RESTORE);
-      break;
-
-    case PUGL_VIEW_STYLE_FULLSCREEN:
-      impl->fullscreen = newValue;
-      SetWindowLong(impl->hwnd, GWL_STYLE, (LONG)puglWinGetWindowFlags(view));
-      SetWindowLong(
-        impl->hwnd, GWL_EXSTYLE, (LONG)puglWinGetWindowExFlags(view));
-      if (newValue) {
-        GetWindowPlacement(impl->hwnd, &impl->oldPlacement);
-        ShowWindow(impl->hwnd, SW_SHOWMAXIMIZED);
-      } else {
-        impl->oldPlacement.showCmd = SW_RESTORE;
-        SetWindowPlacement(impl->hwnd, &impl->oldPlacement);
-      }
-      break;
-
-    case PUGL_VIEW_STYLE_ABOVE:
-    case PUGL_VIEW_STYLE_BELOW:
-      break;
-
-    case PUGL_VIEW_STYLE_DEMANDING: {
-      FLASHWINFO info = {
-        sizeof(FLASHWINFO), impl->hwnd, FLASHW_ALL | FLASHW_TIMERNOFG, 1, 0};
-
-      FlashWindowEx(&info);
-      break;
-    }
-
-    case PUGL_VIEW_STYLE_RESIZING:
-      break;
-    }
+  WINDOWPLACEMENT placement = PUGL_INIT_STRUCT;
+  placement.length = sizeof(placement);
+  if (!GetWindowPlacement(hwnd, &placement)) {
+    return PUGL_FAILURE;
   }
 
-  // Handle maximization (Windows doesn't have tall/wide styles)
-  const bool oldMaximized = styleIsMaximized(oldFlags);
-  const bool newMaximized = styleIsMaximized(flags);
-  if (oldMaximized != newMaximized) {
-    ShowWindow(impl->hwnd, newMaximized ? SW_SHOWMAXIMIZED : SW_RESTORE);
-    puglObscureView(view);
+  MONITORINFO monitorInfo = PUGL_INIT_STRUCT;
+  monitorInfo.cbSize = sizeof(monitorInfo);
+  if (fullscreen && !GetMonitorInfo(puglWinGetMonitor(view), &monitorInfo)) {
+    return PUGL_FAILURE;
+  }
+
+  if (fullscreen && (IsIconic(hwnd) || IsZoomed(hwnd))) {
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+  }
+
+  impl->fullscreen = fullscreen;
+  const LONG currentStyle = GetWindowLong(hwnd, GWL_STYLE);
+  const LONG runtimeStyle = WS_VISIBLE | WS_DISABLED | WS_MINIMIZE | WS_MAXIMIZE;
+  const LONG style = (LONG)puglWinGetWindowFlags(view) | (currentStyle & runtimeStyle);
+  SetLastError(ERROR_SUCCESS);
+  const bool changed = SetWindowLong(hwnd, GWL_STYLE, style) || GetLastError() == ERROR_SUCCESS;
+
+  const UINT frameFlags = SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER;
+  bool       positioned = false;
+  if (changed && fullscreen) {
+    const RECT screen = monitorInfo.rcMonitor;
+    positioned = !!SetWindowPos(hwnd, NULL, screen.left, screen.top,
+                                screen.right - screen.left, screen.bottom - screen.top, frameFlags);
+    if (positioned) {
+      impl->oldPlacement = placement;
+      impl->oldPlacement.showCmd = maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+    }
+  } else if (changed) {
+    WINDOWPLACEMENT restorePlacement = impl->oldPlacement;
+    restorePlacement.showCmd = maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+    positioned = SetWindowPlacement(hwnd, &restorePlacement) &&
+                 SetWindowPos(hwnd, NULL, 0, 0, 0, 0, frameFlags | SWP_NOMOVE | SWP_NOSIZE);
+  }
+
+  if (!positioned) {
+    impl->fullscreen = wasFullscreen;
+    SetWindowLong(hwnd, GWL_STYLE, oldStyle);
+    SetWindowPlacement(hwnd, &placement);
+    SetWindowPos(hwnd, NULL, 0, 0, 0, 0, frameFlags | SWP_NOMOVE | SWP_NOSIZE);
+    return PUGL_FAILURE;
   }
 
   return PUGL_SUCCESS;
+}
+
+PuglStatus
+puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
+{
+  PuglInternals* const impl = view->impl;
+  const HWND           hwnd = impl->hwnd;
+  if (!hwnd || impl->changingStyle) {
+    return PUGL_BAD_CALL;
+  }
+
+  const bool fullscreen = flags & PUGL_VIEW_STYLE_FULLSCREEN;
+  const bool minimized  = flags & PUGL_VIEW_STYLE_HIDDEN;
+  const bool maximized  = styleIsMaximized(flags);
+  const bool stateChanged = fullscreen != impl->fullscreen ||
+                            minimized != !!IsIconic(hwnd) || maximized != isMaximized(impl);
+  PuglStatus status = PUGL_SUCCESS;
+
+  if (stateChanged) {
+    // A fullscreen transition can require several synchronous window messages.
+    // Publish the final geometry after restoring/applying the frame and placement.
+    impl->changingStyle = true;
+    if (fullscreen != impl->fullscreen) {
+      status = setFullscreen(view, fullscreen, maximized);
+    }
+
+    if (status == PUGL_SUCCESS) {
+      if (fullscreen) {
+        impl->oldPlacement.showCmd = maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+      }
+      if (minimized) {
+        if (!IsIconic(hwnd)) {
+          ShowWindow(hwnd, SW_SHOWMINIMIZED);
+        }
+      } else if (IsIconic(hwnd) || (!fullscreen && maximized != !!IsZoomed(hwnd))) {
+        ShowWindow(hwnd, fullscreen ? SW_RESTORE : (maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL));
+      }
+    }
+    impl->changingStyle = false;
+  }
+
+  if ((puglGetViewStyle(view) ^ flags) & PUGL_VIEW_STYLE_DEMANDING) {
+    FLASHWINFO info = {sizeof(FLASHWINFO), hwnd, FLASHW_ALL | FLASHW_TIMERNOFG, 1, 0};
+    FlashWindowEx(&info);
+  }
+
+  if (stateChanged) {
+    PuglEvent event = {{PUGL_NOTHING, 0U}};
+    handleConfigure(view, &event);
+    puglDispatchEvent(view, &event);
+  }
+  return status;
 }
 
 PUGL_CONST_FUNC PuglStatus
@@ -1393,21 +1477,6 @@ puglApplyViewString(PuglView* const      view,
   }
 
   return st;
-}
-
-static RECT
-adjustedWindowRect(PuglView* const view,
-                   const long      x,
-                   const long      y,
-                   const long      width,
-                   const long      height)
-{
-  const unsigned flags   = puglWinGetWindowFlags(view);
-  const unsigned exFlags = puglWinGetWindowExFlags(view);
-
-  RECT rect = {x, y, x + width, y + height};
-  AdjustWindowRectEx(&rect, flags, FALSE, exFlags);
-  return rect;
 }
 
 double

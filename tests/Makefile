@@ -246,6 +246,11 @@ ifeq ($(LINUX),true)
 ifeq ($(HAVE_X11),true)
 UNIT_TESTS   += X11Drop
 UNIT_TESTS   += X11Focus
+ifneq ($(DGL_BACKEND_WAYLAND),true)
+ifeq ($(HAVE_OPENGL),true)
+UNIT_TESTS   += WindowState.opengl
+endif
+endif
 endif
 endif
 
@@ -380,6 +385,10 @@ clean:
 
 ../build/tests/NanoSubWidgetsClip$(APP_EXT): ../build/tests/NanoSubWidgetsClip.cpp.o ../build/libdgl-opengl.a
 	@echo "Linking NanoSubWidgetsClip (OpenGL)"
+	$(SILENT)$(CXX) $^ $(LINK_FLAGS) $(DGL_SYSTEM_LIBS) $(OPENGL_LIBS) -o $@
+
+../build/tests/WindowState.opengl$(APP_EXT): ../build/tests/WindowState.cpp.opengl.o ../build/libdgl-opengl.a
+	@echo "Linking WindowState (OpenGL)"
 	$(SILENT)$(CXX) $^ $(LINK_FLAGS) $(DGL_SYSTEM_LIBS) $(OPENGL_LIBS) -o $@
 
 ../build/tests/KnobEventHandler.stub$(APP_EXT): ../build/tests/KnobEventHandler.cpp.stub.o ../build/libdgl-stub.a

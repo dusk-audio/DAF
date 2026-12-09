@@ -346,6 +346,15 @@ puglWaylandUpdateScale(PuglView* const view)
       }
     }
 
+    if (impl->xdgToplevel && !impl->viewport) {
+      const PuglSpan extent = MAX(impl->requestedLogicalSize.width, impl->requestedLogicalSize.height);
+      // If configured content alone is too large at the output scale, use a lower integer
+      // buffer scale. Clipping the logical content can invalidate a maximized configure.
+      if (extent) {
+        scale = MIN(scale, INT16_MAX / extent);
+      }
+    }
+
     impl->scale       = (double)scale;
     impl->bufferScale = scale;
   }
@@ -363,25 +372,51 @@ typedef struct {
 } PuglWaylandGeometry;
 
 static PuglWaylandInsets
-puglWaylandEffectiveInsets(const PuglInternals* const impl)
+puglWaylandRequestedInsets(const PuglInternals* const impl)
 {
   const PuglWaylandInsets none = PUGL_INIT_STRUCT;
   return impl->serverSideDecorations ? none : impl->geometryInsets;
 }
 
-static PuglWaylandGeometry
-puglWaylandWindowGeometry(const PuglInternals* const impl, const PuglArea size)
+static PuglWaylandInsets
+puglWaylandFitInsets(PuglWaylandInsets insets,
+                     const unsigned  horizontal,
+                     const unsigned  vertical)
 {
-  const PuglWaylandInsets insets = puglWaylandEffectiveInsets(impl);
+  insets.left   = MIN(insets.left, horizontal);
+  insets.top    = MIN(insets.top, vertical);
+  insets.right  = MIN(insets.right, horizontal - insets.left);
+  insets.bottom = MIN(insets.bottom, vertical - insets.top);
+  return insets;
+}
 
+static PuglSpan
+puglWaylandScaledLogicalLimit(const PuglInternals* const impl)
+{
+  return (PuglSpan)MAX(1.0, INT16_MAX / MAX(1.0, impl->scale));
+}
+
+static PuglWaylandInsets
+puglWaylandConfiguredInsets(const PuglInternals* const impl)
+{
+  const PuglSpan limit = puglWaylandScaledLogicalLimit(impl);
+  const PuglArea request = impl->requestedLogicalSize;
+
+  // Configured dimensions describe the window geometry. Only the space left in the
+  // buffer after those dimensions is available for decoration outside that geometry.
+  return puglWaylandFitInsets(puglWaylandRequestedInsets(impl),
+                             request.width ? limit - MIN(limit, request.width) : INT16_MAX,
+                             request.height ? limit - MIN(limit, request.height) : INT16_MAX);
+}
+
+static PuglWaylandGeometry
+puglWaylandWindowGeometry(const PuglWaylandInsets insets, const PuglArea size)
+{
   // Even a surface smaller than its requested insets needs a non-empty geometry.
-  const unsigned x = MIN(insets.left, size.width - 1U);
-  const unsigned y = MIN(insets.top, size.height - 1U);
-  const unsigned right = MIN(insets.right, size.width - x - 1U);
-  const unsigned bottom = MIN(insets.bottom, size.height - y - 1U);
+  const PuglWaylandInsets fit = puglWaylandFitInsets(insets, size.width - 1U, size.height - 1U);
   const PuglWaylandGeometry geometry = {
-    {(PuglCoord)x, (PuglCoord)y},
-    {(PuglSpan)(size.width - x - right), (PuglSpan)(size.height - y - bottom)}};
+    {(PuglCoord)fit.left, (PuglCoord)fit.top},
+    {(PuglSpan)(size.width - fit.left - fit.right), (PuglSpan)(size.height - fit.top - fit.bottom)}};
   return geometry;
 }
 
@@ -423,7 +458,8 @@ puglWaylandApplyGeometry(PuglView* const view)
   }
 
   if (impl->xdgSurface) {
-    const PuglWaylandGeometry geometry = puglWaylandWindowGeometry(impl, impl->logicalSize);
+    const PuglWaylandGeometry geometry =
+      puglWaylandWindowGeometry(puglWaylandConfiguredInsets(impl), impl->logicalSize);
     xdg_surface_set_window_geometry(impl->xdgSurface,
                                     geometry.origin.x,
                                     geometry.origin.y,
@@ -432,12 +468,38 @@ puglWaylandApplyGeometry(PuglView* const view)
   }
 }
 
-/// Constrain a pixel size to the view's size hints
+/// Keep output-scaled DGL hints current until its configure callback reapplies them.
+static PuglArea
+puglWaylandGeometrySizeHint(const PuglView* const view, const PuglSizeHint hint)
+{
+  const PuglArea size = view->sizeHints[hint];
+  const double hintScale = view->impl->geometryHintScale;
+  const double scale = view->impl->scale;
+  return hintScale > 0.0 && scale != hintScale && puglIsValidArea(size)
+           ? puglWaylandLogicalToPixels(size, scale / hintScale)
+           : size;
+}
+
+/// Round down so converting the limit back to buffer pixels cannot exceed the maximum.
+static PuglArea
+puglWaylandMaximumLogicalSize(const PuglView* const view)
+{
+  const PuglArea maxSize = puglWaylandGeometrySizeHint(view, PUGL_MAX_SIZE);
+  if (!puglIsValidArea(maxSize)) {
+    return maxSize;
+  }
+
+  const double scale = view->impl->scale;
+  const PuglArea logical = {puglWaylandSpan(floor(maxSize.width / scale)),
+                            puglWaylandSpan(floor(maxSize.height / scale))};
+  return logical;
+}
+
+/// Apply the minimum or fixed size in buffer pixels before rounding to logical pixels.
 static PuglArea
 puglWaylandConstrainSize(const PuglView* const view, PuglArea size)
 {
-  const PuglArea minSize = view->sizeHints[PUGL_MIN_SIZE];
-  const PuglArea maxSize = view->sizeHints[PUGL_MAX_SIZE];
+  const PuglArea minSize = puglWaylandGeometrySizeHint(view, PUGL_MIN_SIZE);
 
   if (!view->hints[PUGL_RESIZABLE]) {
     PuglArea fixed = view->sizeHints[PUGL_CURRENT_SIZE];
@@ -454,21 +516,16 @@ puglWaylandConstrainSize(const PuglView* const view, PuglArea size)
     size.height = MAX(size.height, minSize.height);
   }
 
-  if (puglIsValidArea(maxSize)) {
-    size.width  = MIN(size.width, maxSize.width);
-    size.height = MIN(size.height, maxSize.height);
-  }
-
   return size;
 }
 
-static const PuglViewStyleFlags puglWaylandMaximizedStyles =
-  PUGL_VIEW_STYLE_TALL | PUGL_VIEW_STYLE_WIDE;
+static const PuglViewStyleFlags puglWaylandManagedSizeStyles =
+  PUGL_VIEW_STYLE_TALL | PUGL_VIEW_STYLE_WIDE | PUGL_VIEW_STYLE_FULLSCREEN;
 
 static bool
-puglWaylandHasMaximizedSize(const PuglInternals* const impl)
+puglWaylandHasManagedSize(const PuglInternals* const impl)
 {
-  return (impl->styleFlags & puglWaylandMaximizedStyles) == puglWaylandMaximizedStyles &&
+  return (impl->styleFlags & puglWaylandManagedSizeStyles) &&
          (impl->requestedLogicalSize.width || impl->requestedLogicalSize.height);
 }
 
@@ -498,25 +555,35 @@ puglWaylandSetSize(PuglView* const view, const PuglArea logicalRequest)
     logical = puglGetInitialSize(view);
   }
 
-  PuglArea pixels = puglWaylandLogicalToPixels(logical, impl->scale);
-  // xdg-shell requires the compositor's exact maximized geometry. Host-sized subsurfaces
+  // Use the compositor's geometry in maximized and fullscreen states. Host-sized subsurfaces
   // likewise keep their logical extent even when the view's size hints would constrain it.
-  if (!puglWaylandHasMaximizedSize(impl) &&
+  if (!puglWaylandHasManagedSize(impl) &&
       (!impl->subsurface || !puglIsValidArea(impl->requestedLogicalSize))) {
-    pixels  = puglWaylandConstrainSize(view, pixels);
+    const PuglArea pixels = puglWaylandConstrainSize(view, puglWaylandLogicalToPixels(logical, impl->scale));
     logical = puglWaylandPixelsToLogical(pixels, impl->scale);
-    pixels  = puglWaylandLogicalToPixels(logical, impl->scale);
+    if (view->hints[PUGL_RESIZABLE]) {
+      const PuglArea maxSize = puglWaylandMaximumLogicalSize(view);
+      if (puglIsValidArea(maxSize)) {
+        logical.width  = MIN(logical.width, maxSize.width);
+        logical.height = MIN(logical.height, maxSize.height);
+      }
+    }
   }
 
+  // Without a viewport, the buffer extent has to be a multiple of its integer scale.
+  if (impl->xdgToplevel && !impl->viewport && impl->bufferScale > 1) {
+    const PuglSpan limit = puglWaylandScaledLogicalLimit(impl);
+    logical.width = MIN(logical.width, limit);
+    logical.height = MIN(logical.height, limit);
+  }
+
+  const PuglArea pixels = puglWaylandLogicalToPixels(logical, impl->scale);
   impl->size          = pixels;
   impl->logicalSize   = logical;
   impl->geometryDirty = true;
 
   return oldSize.width != pixels.width || oldSize.height != pixels.height;
 }
-
-static const PuglViewStyleFlags puglWaylandManagedSizeStyles =
-  puglWaylandMaximizedStyles | PUGL_VIEW_STYLE_FULLSCREEN;
 
 /// Resolve a compositor configure's window geometry size to a full surface size.
 static void
@@ -526,7 +593,7 @@ puglWaylandApplyRequestedSize(PuglView* const view)
   PuglArea request = impl->requestedLogicalSize;
 
   if (impl->xdgToplevel) {
-    const PuglWaylandInsets insets = puglWaylandEffectiveInsets(impl);
+    const PuglWaylandInsets insets = puglWaylandConfiguredInsets(impl);
     PuglArea fallback = puglIsValidArea(impl->logicalSize) ? impl->logicalSize
                                                           : puglGetInitialSize(view);
     if (!(impl->styleFlags & puglWaylandManagedSizeStyles) &&
@@ -561,6 +628,7 @@ puglUpdateSizeHints(PuglView* const view)
     return PUGL_SUCCESS;
   }
 
+  const PuglWaylandInsets insets = puglWaylandRequestedInsets(impl);
   if (!view->hints[PUGL_RESIZABLE]) {
     PuglArea size = puglGetSizeHint(view, PUGL_CURRENT_SIZE);
     if (!puglIsValidArea(size)) {
@@ -568,7 +636,7 @@ puglUpdateSizeHints(PuglView* const view)
     }
 
     const PuglArea logical = puglWaylandPixelsToLogical(size, impl->scale);
-    const PuglArea geometry = puglWaylandWindowGeometry(impl, logical).size;
+    const PuglArea geometry = puglWaylandWindowGeometry(insets, logical).size;
     xdg_toplevel_set_min_size(
       impl->xdgToplevel, geometry.width, geometry.height);
     xdg_toplevel_set_max_size(
@@ -576,20 +644,24 @@ puglUpdateSizeHints(PuglView* const view)
     return PUGL_SUCCESS;
   }
 
-  const PuglArea minSize = view->sizeHints[PUGL_MIN_SIZE];
+  const PuglArea maxSize = puglWaylandMaximumLogicalSize(view);
+  const PuglArea minSize = puglWaylandGeometrySizeHint(view, PUGL_MIN_SIZE);
   if (puglIsValidArea(minSize)) {
-    const PuglArea logical = puglWaylandPixelsToLogical(minSize, impl->scale);
-    const PuglArea geometry = puglWaylandWindowGeometry(impl, logical).size;
+    PuglArea logical = puglWaylandPixelsToLogical(minSize, impl->scale);
+    // Identical pixel limits can round in different directions. Keep the accepted range valid.
+    if (puglIsValidArea(maxSize)) {
+      logical.width  = MIN(logical.width, maxSize.width);
+      logical.height = MIN(logical.height, maxSize.height);
+    }
+    const PuglArea geometry = puglWaylandWindowGeometry(insets, logical).size;
     xdg_toplevel_set_min_size(
       impl->xdgToplevel, geometry.width, geometry.height);
   } else {
     xdg_toplevel_set_min_size(impl->xdgToplevel, 0, 0);
   }
 
-  const PuglArea maxSize = view->sizeHints[PUGL_MAX_SIZE];
   if (puglIsValidArea(maxSize)) {
-    const PuglArea logical = puglWaylandPixelsToLogical(maxSize, impl->scale);
-    const PuglArea geometry = puglWaylandWindowGeometry(impl, logical).size;
+    const PuglArea geometry = puglWaylandWindowGeometry(insets, maxSize).size;
     xdg_toplevel_set_max_size(
       impl->xdgToplevel, geometry.width, geometry.height);
   } else {
@@ -4700,10 +4772,6 @@ puglWaylandSetWindowGeometryInsets(PuglView* const view,
     return PUGL_UNSUPPORTED;
   }
 
-  if ((uint64_t)left + right >= INT16_MAX || (uint64_t)top + bottom >= INT16_MAX) {
-    return PUGL_BAD_PARAMETER;
-  }
-
   const PuglWaylandInsets old = impl->geometryInsets;
   if (left == old.left && top == old.top && right == old.right && bottom == old.bottom) {
     return PUGL_SUCCESS;
@@ -4809,7 +4877,7 @@ puglSetWindowSize(PuglView* const view,
     return PUGL_BAD_PARAMETER;
   }
 
-  if (puglWaylandHasMaximizedSize(impl)) {
+  if (puglWaylandHasManagedSize(impl)) {
     return PUGL_BAD_CALL;
   }
 

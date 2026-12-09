@@ -640,9 +640,11 @@ PuglStatus puglSetEmbeddedStacking(PuglView* const view, const bool top)
     return DGL_PUGL_FORWARD(view, puglSetEmbeddedStacking, top);
 }
 
-PuglStatus puglSetGeometryConstraints(PuglView* const view, const uint width, const uint height, const bool aspect)
+PuglStatus puglSetGeometryConstraints(PuglView* const view, const uint width, const uint height, const bool aspect,
+                                      const uint maximumWidth, const uint maximumHeight, const bool scaleWithOutput)
 {
-    return DGL_PUGL_FORWARD(view, puglSetGeometryConstraints, width, height, aspect);
+    return DGL_PUGL_FORWARD(view, puglSetGeometryConstraints, width, height, aspect,
+                            maximumWidth, maximumHeight, scaleWithOutput);
 }
 
 void puglSetResizable(PuglView* const view, const bool resizable)
@@ -667,6 +669,15 @@ void puglX11SetWindowType(const PuglView* const view, const bool isStandalone)
 {
     if (! puglIsWayland(view))
         pugl_x11::puglX11SetWindowType(asX11(view), isStandalone);
+}
+
+PuglStatus puglX11RequestViewStyle(PuglView* const view,
+                                 const PuglViewStyleFlags flags,
+                                 const PuglViewStyleFlags requested)
+{
+    return puglIsWayland(view)
+         ? PUGL_UNSUPPORTED
+         : pugl_x11::puglX11RequestViewStyle(asX11(view), flags, requested);
 }
 
 void puglX11ForwardKeyToParent(const PuglView* const view,

@@ -295,12 +295,22 @@ PuglStatus puglSetEmbeddedStacking(PuglView* const view, const bool top)
 }
 
 // --------------------------------------------------------------------------------------------------------------------
-// Combined puglSetSizeHint using PUGL_MIN_SIZE and PUGL_FIXED_ASPECT
+// Apply the minimum, maximum and fixed aspect together
 
-PuglStatus puglSetGeometryConstraints(PuglView* const view, const uint width, const uint height, const bool aspect)
+PuglStatus puglSetGeometryConstraints(PuglView* const view, const uint width, const uint height, const bool aspect,
+                                      const uint maximumWidth, const uint maximumHeight, const bool scaleWithOutput)
 {
+   #ifdef DGL_PUGL_WAYLAND
+    const bool maximumChanged = view->sizeHints[PUGL_MAX_SIZE].width != maximumWidth
+                             || view->sizeHints[PUGL_MAX_SIZE].height != maximumHeight;
+    view->impl->geometryHintScale = scaleWithOutput ? view->impl->scale : 0.0;
+   #else
+    (void)scaleWithOutput;
+   #endif
     view->sizeHints[PUGL_MIN_SIZE].width = static_cast<PuglSpan>(width);
     view->sizeHints[PUGL_MIN_SIZE].height = static_cast<PuglSpan>(height);
+    view->sizeHints[PUGL_MAX_SIZE].width = static_cast<PuglSpan>(maximumWidth);
+    view->sizeHints[PUGL_MAX_SIZE].height = static_cast<PuglSpan>(maximumHeight);
 
     if (aspect)
     {
@@ -321,7 +331,14 @@ PuglStatus puglSetGeometryConstraints(PuglView* const view, const uint width, co
       var canvasWrapper = document.getElementById(UTF8ToString($0)).parentElement;
       canvasWrapper.style.setProperty("min-width", parseInt($1 / window.devicePixelRatio) + 'px');
       canvasWrapper.style.setProperty("min-height", parseInt($2 / window.devicePixelRatio) + 'px');
-    }, className, width, height);
+      if ($3) {
+        canvasWrapper.style.setProperty("max-width", parseInt($3 / window.devicePixelRatio) + 'px');
+        canvasWrapper.style.setProperty("max-height", parseInt($4 / window.devicePixelRatio) + 'px');
+      } else {
+        canvasWrapper.style.removeProperty("max-width");
+        canvasWrapper.style.removeProperty("max-height");
+      }
+    }, className, width, height, maximumWidth, maximumHeight);
    #elif defined(DAF_OS_WINDOWS)
     // nothing
    #elif defined(DGL_PUGL_X11)
@@ -339,6 +356,9 @@ PuglStatus puglSetGeometryConstraints(PuglView* const view, const uint width, co
         if (const PuglStatus status = puglUpdateSizeHints(view))
             return status;
 
+        // The compositor takes the new bounds on the next surface commit.
+        if (maximumChanged)
+            puglWaylandQueueFullExpose(view);
         wl_display_flush(view->world->impl->display);
     }
    #endif
@@ -357,14 +377,17 @@ void puglSetResizable(PuglView* const view, const bool resizable)
    #elif defined(DAF_OS_MAC)
     if (PuglWindow* const window = view->impl->window)
     {
-        const uint style = (NSClosableWindowMask | NSTitledWindowMask | NSMiniaturizableWindowMask)
-                         | (resizable ? NSResizableWindowMask : 0);
-        [window setStyleMask:style];
+        const NSWindowStyleMask style = [window styleMask];
+        [window setStyleMask:resizable ? style | NSResizableWindowMask : style & ~NSResizableWindowMask];
     }
     // FIXME use [view setAutoresizingMask:NSViewNotSizable] ?
    #elif defined(DAF_OS_WASM)
     puglUpdateSizeHints(view);
    #elif defined(DAF_OS_WINDOWS)
+    // Exiting fullscreen rebuilds the normal frame from the resizable hint above.
+    if (view->impl->fullscreen)
+        return;
+
     if (const HWND hwnd = view->impl->hwnd)
     {
         const uint winFlags = resizable ? GetWindowLong(hwnd, GWL_STYLE) |  (WS_SIZEBOX | WS_MAXIMIZEBOX)

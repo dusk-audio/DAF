@@ -678,6 +678,12 @@ int main()
 
     DGL_NAMESPACE::Application app(true);
     DAF_NAMESPACE::PluginWindow win(app);
+    const auto initialSize = win.getSize();
+    if (expected == kWayland && std::getenv("DAF_TEST_WAYLAND_SCALE") != nullptr)
+    {
+        win.setGeometryConstraints(initialSize.getWidth(), initialSize.getHeight(), false, true, false);
+        win.setMaximumSize(initialSize.getWidth() + 8, initialSize.getHeight() + 8);
+    }
     win.show();
 
     const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -704,6 +710,11 @@ int main()
 
             DAF_ASSERT_SAFE_EQUAL(win.getScaleFactor(), outputScale, "a Wayland window follows its output's scale");
             DAF_ASSERT_SAFE_EQUAL(win.lastScaleFactor, outputScale, "a Wayland window is told of its output's scale");
+            DAF_ASSERT_EQUAL(win.getWidth(), uint(std::lround(initialSize.getWidth() * outputScale)),
+                             "a maximum size does not shrink a window when the output scale arrives");
+            DAF_ASSERT_EQUAL(win.getHeight(), uint(std::lround(initialSize.getHeight() * outputScale)),
+                             "both maximum dimensions follow the output scale");
+            win.setMaximumSize(0, 0);
         }
         else
         {

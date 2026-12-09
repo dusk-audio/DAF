@@ -200,6 +200,10 @@ static bool requestWindowStyle(PuglView* const view,
     if (DGL_VIEW_IS_WAYLAND(view))
         return puglWaylandRequestViewStyle(view, flags, mask) == PUGL_SUCCESS;
    #endif
+   #ifdef DGL_USING_X11
+    if (DGL_VIEW_IS_X11(view))
+        return puglX11RequestViewStyle(view, flags, mask) == PUGL_SUCCESS;
+   #endif
     const PuglViewStyleFlags desired = (puglGetViewStyle(view) & ~mask) | (flags & mask);
     return puglSetViewStyle(view, desired) == PUGL_SUCCESS;
 }
@@ -218,6 +222,14 @@ bool Window::maximize()
         && requestWindowStyle(view, kMaximizedStyle, kMaximizedStyle);
 }
 
+bool Window::setFullscreen(const bool fullscreen)
+{
+    PuglView* const view = pData->view;
+    constexpr PuglViewStyleFlags mask = PUGL_VIEW_STYLE_FULLSCREEN;
+    return view != nullptr && !pData->isEmbed && pData->isVisible
+        && requestWindowStyle(view, fullscreen ? mask : 0u, mask);
+}
+
 bool Window::restore()
 {
     PuglView* const view = pData->view;
@@ -230,6 +242,24 @@ bool Window::isMaximized() const noexcept
 {
     return pData->view != nullptr && !pData->isEmbed
         && (puglGetViewStyle(pData->view) & kMaximizedStyle) == kMaximizedStyle;
+}
+
+bool Window::isFullscreen() const noexcept
+{
+    return pData->view != nullptr && !pData->isEmbed
+        && (puglGetViewStyle(pData->view) & PUGL_VIEW_STYLE_FULLSCREEN) != 0u;
+}
+
+bool Window::isMinimized() const noexcept
+{
+    return pData->view != nullptr && !pData->isEmbed
+        && (puglGetViewStyle(pData->view) & PUGL_VIEW_STYLE_HIDDEN) != 0u;
+}
+
+bool Window::isRestored() const noexcept
+{
+    return pData->view != nullptr && !pData->isEmbed
+        && (puglGetViewStyle(pData->view) & PrivateData::kWindowStateMask) == 0u;
 }
 
 bool Window::isResizable() const noexcept
@@ -309,6 +339,62 @@ bool Window::setWindowGeometryInsets(const uint left, const uint top, const uint
     (void)bottom;
     return false;
    #endif
+}
+
+static bool supportsTopLevelPosition(const PuglView* const view) noexcept
+{
+    (void)view;
+   #if defined(DGL_USING_X11)
+    return DGL_VIEW_IS_X11(view);
+   #elif defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+    return true;
+   #else
+    return false;
+   #endif
+}
+
+bool Window::getPosition(Point<int>& position) const noexcept
+{
+    const PuglView* const view = pData->view;
+    if (view == nullptr || pData->isEmbed || !pData->hasReportedPosition || !supportsTopLevelPosition(view))
+        return false;
+
+    const PuglPoint point = puglGetPositionHint(view, PUGL_CURRENT_POSITION);
+    position.setPos(point.x, point.y);
+    return true;
+}
+
+bool Window::setPosition(const int x, const int y)
+{
+    PuglView* const view = pData->view;
+    if (view == nullptr || pData->isEmbed || !supportsTopLevelPosition(view)
+        || puglSetPositionHint(view, PUGL_CURRENT_POSITION, x, y) != PUGL_SUCCESS)
+        return false;
+
+    if (!pData->isVisible)
+        puglSetPositionHint(view, PUGL_DEFAULT_POSITION, x, y);
+
+    return true;
+}
+
+bool Window::getRestoredBounds(Rectangle<int>& bounds) const noexcept
+{
+    const PuglView* const view = pData->view;
+    if (view == nullptr || pData->restoredBounds.getWidth() == 0 || !supportsTopLevelPosition(view))
+        return false;
+
+    bounds.setRectangle(pData->restoredBounds);
+    return true;
+}
+
+bool Window::getRestoredSize(Size<uint>& size) const noexcept
+{
+    if (pData->view == nullptr || pData->restoredBounds.getWidth() == 0)
+        return false;
+
+    size.setSize(static_cast<uint>(pData->restoredBounds.getWidth()),
+                 static_cast<uint>(pData->restoredBounds.getHeight()));
+    return true;
 }
 
 int Window::getOffsetX() const noexcept
@@ -802,17 +888,9 @@ void Window::setGeometryConstraints(uint minimumWidth,
     if (pData->view == nullptr)
         return;
 
-    const double scaleFactor = pData->scaleFactor;
+    pData->updateGeometryConstraints();
 
-    if (automaticallyScale && scaleFactor != 1.0)
-    {
-        minimumWidth = d_roundToUnsignedInt(minimumWidth * scaleFactor);
-        minimumHeight = d_roundToUnsignedInt(minimumHeight * scaleFactor);
-    }
-
-    puglSetGeometryConstraints(pData->view, minimumWidth, minimumHeight, keepAspectRatio);
-
-    if (scaleFactor != 1.0 && automaticallyScale && resizeNowIfAutoScaling)
+    if (pData->scaleFactor != 1.0 && automaticallyScale && resizeNowIfAutoScaling)
     {
         /* Size the window from the already-scaled minimum rather than from its current size times
            the factor. Plugin UIs create their window at the scaled size before this runs -- see
@@ -821,8 +899,17 @@ void Window::setGeometryConstraints(uint minimumWidth,
            auto-scaling UI opened at scale-squared size. Taking the target from the constraints is
            the same result for a window still at its unscaled design size, and idempotent for one
            that is already scaled. */
-        setSize(minimumWidth, minimumHeight);
+        setSize(pData->scaleGeometrySize(minimumWidth, minimumHeight));
     }
+}
+
+void Window::setMaximumSize(const uint maximumWidth, const uint maximumHeight)
+{
+    DAF_SAFE_ASSERT_RETURN((maximumWidth == 0) == (maximumHeight == 0),);
+
+    pData->maxWidth = maximumWidth;
+    pData->maxHeight = maximumHeight;
+    pData->updateGeometryConstraints();
 }
 
 void Window::setTransientParent(const uintptr_t transientParentWindowHandle)
@@ -905,6 +992,10 @@ void Window::onScaleFactorChanged(double)
 }
 
 void Window::onDecorationModeChanged(DecorationMode)
+{
+}
+
+void Window::onWindowStateChanged()
 {
 }
 

@@ -263,6 +263,7 @@ puglInitWorldInternals(const PuglWorldType type, const PuglWorldFlags flags)
   impl->atoms.WM_CLIENT_MACHINE = XInternAtom(display, "WM_CLIENT_MACHINE", 0);
   impl->atoms.WM_PROTOCOLS      = XInternAtom(display, "WM_PROTOCOLS", 0);
   impl->atoms.WM_DELETE_WINDOW  = XInternAtom(display, "WM_DELETE_WINDOW", 0);
+  impl->atoms.WM_STATE          = XInternAtom(display, "WM_STATE", 0);
   impl->atoms.PUGL_CLIENT_MSG   = XInternAtom(display, "_PUGL_CLIENT_MSG", 0);
   impl->atoms.NET_ACTIVE_WINDOW = XInternAtom(display, "_NET_ACTIVE_WINDOW", 0);
   impl->atoms.NET_CLOSE_WINDOW  = XInternAtom(display, "_NET_CLOSE_WINDOW", 0);
@@ -383,7 +384,9 @@ viewTypeToAtom(PuglWorld* const world, const PuglViewType type)
 }
 
 PuglStatus
-puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
+puglX11RequestViewStyle(PuglView* const view,
+                        const PuglViewStyleFlags flags,
+                        const PuglViewStyleFlags requested)
 {
   PuglWorld* const          world    = view->world;
   PuglInternals* const      impl     = view->impl;
@@ -393,9 +396,8 @@ puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
 
   for (uint32_t mask = 1U; mask <= PUGL_MAX_VIEW_STYLE_FLAG; mask <<= 1U) {
     const Atom stateAtom = styleFlagToAtom(world, (PuglViewStyleFlag)mask);
-    const bool oldValue  = oldFlags & mask;
     const bool newValue  = flags & mask;
-    if (!stateAtom || oldValue == newValue) {
+    if (!stateAtom || !(requested & mask)) {
       continue;
     }
 
@@ -403,6 +405,8 @@ puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
       if (!XIconifyWindow(display, impl->win, impl->screen)) {
         return PUGL_UNKNOWN_ERROR;
       }
+      impl->iconifyPending = !(oldFlags & PUGL_VIEW_STYLE_HIDDEN);
+      impl->remapOnIconify = false;
       continue;
     }
 
@@ -414,8 +418,15 @@ puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
     event.xclient.data.l[4] = 0;
 
     if (stateAtom == atoms->NET_WM_STATE_HIDDEN) {
-      // A compositing WM can keep an iconified window mapped, so also request activation.
       XMapWindow(display, impl->win);
+      if (!(oldFlags & PUGL_VIEW_STYLE_HIDDEN) && !impl->iconifyPending) {
+        continue;
+      }
+
+      // The first map is a no-op if the WM hasn't processed our iconify yet.
+      impl->remapOnIconify = impl->remapOnIconify || impl->iconifyPending;
+
+      // A compositing WM can keep an iconified window mapped, so also request activation.
       event.xclient.message_type = atoms->NET_ACTIVE_WINDOW;
       event.xclient.data.l[0]    = 1; // Source is an application
       event.xclient.data.l[1]    = CurrentTime;
@@ -436,6 +447,12 @@ puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
   }
 
   return PUGL_SUCCESS;
+}
+
+PuglStatus
+puglSetViewStyle(PuglView* const view, const PuglViewStyleFlags flags)
+{
+  return puglX11RequestViewStyle(view, flags, puglGetViewStyle(view) ^ flags);
 }
 
 static PuglStatus
@@ -540,6 +557,12 @@ puglUpdateSizeHints(PuglView* const view)
       sizeHints.max_aspect.x = fixedAspect.width;
       sizeHints.max_aspect.y = fixedAspect.height;
     }
+  }
+
+  const PuglPoint position = view->positionHints[PUGL_DEFAULT_POSITION];
+  if (!view->parent && puglIsValidPosition(position.x, position.y)) {
+    // The client has already set its position. Preserve that choice on first map.
+    sizeHints.flags |= USPosition;
   }
 
   XSetWMNormalHints(display, view->impl->win, &sizeHints);
@@ -869,6 +892,9 @@ puglUnrealize(PuglView* const view)
 
   XFree(impl->vi);
   impl->vi = NULL;
+  impl->iconified = false;
+  impl->iconifyPending = false;
+  impl->remapOnIconify = false;
 
   memset(&view->lastConfigure, 0, sizeof(PuglConfigureEvent));
   memset(&view->impl->pendingExpose, 0, sizeof(PuglEvent));
@@ -882,6 +908,11 @@ puglShow(PuglView* const view, const PuglShowCommand command)
   PuglStatus     st   = impl->win ? PUGL_SUCCESS : puglRealize(view);
 
   if (!st) {
+    const PuglPoint position = view->positionHints[PUGL_DEFAULT_POSITION];
+    if (!view->parent && puglIsValidPosition(position.x, position.y)) {
+      puglUpdateSizeHints(view);
+    }
+
     switch (command) {
     case PUGL_SHOW_PASSIVE:
       XMapWindow(view->world->impl->display, impl->win);
@@ -909,6 +940,8 @@ puglHide(PuglView* const view)
 
   PuglX11ErrorTrap trap;
   puglX11BeginErrorTrap(&trap, view->world->impl->display);
+  view->impl->iconifyPending = false;
+  view->impl->remapOnIconify = false;
   restoreEmbeddedParentFocus(view);
   XUnmapWindow(view->world->impl->display, view->impl->win);
   return puglX11EndErrorTrap(&trap) ? PUGL_FAILURE : PUGL_SUCCESS;
@@ -1223,6 +1256,9 @@ getCurrentViewStyleFlags(PuglView* const view)
   if (view->impl->mapped) {
     state |= PUGL_VIEW_STYLE_MAPPED;
   }
+  if (view->impl->iconified) {
+    state |= PUGL_VIEW_STYLE_HIDDEN;
+  }
 
   return state;
 }
@@ -1253,7 +1289,48 @@ getCurrentConfiguration(PuglView* const view)
   configureEvent.configure.height = (PuglSpan)attrs.height;
   configureEvent.configure.style  = getCurrentViewStyleFlags(view);
 
+  PuglInternals* const impl = view->impl;
+  if (configureEvent.configure.style & PUGL_VIEW_STYLE_HIDDEN) {
+    impl->iconifyPending = false;
+    if (impl->remapOnIconify && !impl->mapped) {
+      // An ICCCM-only WM may ignore the activation request that followed the first map.
+      impl->remapOnIconify = false;
+      XMapWindow(display, impl->win);
+    }
+  } else if (!impl->iconifyPending) {
+    impl->remapOnIconify = false;
+  }
+
   return configureEvent;
+}
+
+static bool
+getIconified(PuglView* const view)
+{
+  // An ICCCM-only window manager can iconify the window without setting the EWMH hidden flag.
+  const Atom    property   = view->world->impl->atoms.WM_STATE;
+  Atom          actualType = None;
+  int           format     = 0;
+  unsigned long count      = 0U;
+  unsigned long bytesAfter = 0U;
+  uint8_t*      value      = NULL;
+
+  const bool iconified = !view->parent &&
+    XGetWindowProperty(view->world->impl->display,
+                       view->impl->win,
+                       property,
+                       0,
+                       1,
+                       False,
+                       property,
+                       &actualType,
+                       &format,
+                       &count,
+                       &bytesAfter,
+                       &value) == Success &&
+    actualType == property && format == 32 && count && ((const long*)value)[0] == IconicState;
+  XFree(value);
+  return iconified;
 }
 
 static PuglEvent
@@ -1263,18 +1340,11 @@ translatePropertyNotify(PuglView* const view, XPropertyEvent message)
   const PuglX11Atoms* const  atoms = &view->world->impl->atoms;
   PuglEvent                  event = {{PUGL_NOTHING, 0U}};
 
-  if (message.atom == atoms->NET_WM_STATE) {
-    // Get all the current states set in the window hints
-    unsigned long numHints = 0;
-    Atom*         hints    = NULL;
-    if (getAtomProperty(view, impl->win, message.atom, &numHints, &hints)) {
-      return event;
-    }
-
-    // Make a configure event based on the current configuration to update
+  if (message.atom == atoms->WM_STATE) {
+    view->impl->iconified = getIconified(view);
     event = getCurrentConfiguration(view);
-
-    XFree(hints);
+  } else if (message.atom == atoms->NET_WM_STATE) {
+    event = getCurrentConfiguration(view);
   } else if (message.atom == atoms->NET_FRAME_EXTENTS) {
     Atom          actualType     = 0;
     int           actualFormat   = 0;

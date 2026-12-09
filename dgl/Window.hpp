@@ -218,6 +218,13 @@ public:
     bool maximize();
 
    /**
+      Request or leave fullscreen for a shown, non-embedded window.
+      Returns whether the request was accepted for processing. Use isFullscreen() to read the
+      state reported by the window manager.
+    */
+    bool setFullscreen(bool fullscreen);
+
+   /**
       Ask the window manager to return a shown, non-embedded window to its normal state.
       Returns whether the request was accepted for processing. On Wayland, a minimised window
       is brought back by the compositor's window switcher or similar controls.
@@ -229,6 +236,21 @@ public:
       Changes to the state can arrive asynchronously.
     */
     bool isMaximized() const noexcept;
+
+   /** Whether the window manager last reported this window as fullscreen. */
+    bool isFullscreen() const noexcept;
+
+   /**
+      Whether the window manager last reported this window as minimised.
+      Wayland does not report minimisation and this returns false there.
+    */
+    bool isMinimized() const noexcept;
+
+   /**
+      Whether this top-level window has no reported maximised, fullscreen or minimised state.
+      On Wayland this reflects fullscreen and maximisation only.
+    */
+    bool isRestored() const noexcept;
 
    /**
       Check if this window is resizable (by the user or window manager).
@@ -297,6 +319,34 @@ public:
       Returns true if the insets were accepted. Call outside the drawing callback.
     */
     bool setWindowGeometryInsets(uint left, uint top, uint right, uint bottom);
+
+   /**
+      Get the top-left position of the top-level window's content in desktop coordinates.
+      Returns false if the position is unavailable, including on Wayland. The output is
+      assigned only on success.
+    */
+    bool getPosition(Point<int>& position) const noexcept;
+
+   /**
+      Request a top-level content position in desktop coordinates on X11, macOS or Windows.
+      Call before show() to request the initial position. Returns whether the request was
+      submitted. The window manager may adjust the position.
+    */
+    bool setPosition(int x, int y);
+
+   /**
+      Get the last reported top-level content bounds in the restored state.
+      The position uses desktop coordinates and the size uses content pixels. Returns false if
+      these bounds are unavailable, including on Wayland. The output is assigned only on success.
+    */
+    bool getRestoredBounds(Rectangle<int>& bounds) const noexcept;
+
+   /**
+      Get the last reported top-level content size in the restored state, in content pixels.
+      The size is available on Wayland once a normal configure has been received.
+      The output is assigned only on success.
+    */
+    bool getRestoredSize(Size<uint>& size) const noexcept;
 
    /**
       Get X offset, typically 0.
@@ -718,6 +768,13 @@ public:
                                 bool resizeNowIfAutoScaling = true);
 
    /**
+      Limit the window's content size during interactive resizing. As with the minimum,
+      auto-scaling windows take unscaled dimensions. The effective maximum cannot be smaller
+      than the minimum. Pass zero for both dimensions to clear the limit.
+    */
+    void setMaximumSize(uint maximumWidth, uint maximumHeight);
+
+   /**
       Set the transient parent of the window.
 
       Set this for transient children like dialogs, to have them properly associated with their parent window.
@@ -843,6 +900,14 @@ protected:
       implementation does nothing.
     */
     virtual void onDecorationModeChanged(DecorationMode mode);
+
+   /**
+      Called when a top-level window's reported fullscreen, maximised or minimised state changes.
+      Runs during application idle after the backend has applied the configure. State and bounds
+      queries then reflect the latest configuration, including changes made by the window manager.
+      The default implementation does nothing.
+    */
+    virtual void onWindowStateChanged();
 
 private:
     PrivateData* const pData;
