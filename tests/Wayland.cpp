@@ -199,7 +199,7 @@ static void testWindowGeometryInsets()
     assert(world);
     auto* const view = static_cast<wl::PuglView*>(DGL_NAMESPACE::puglNewView(world));
     assert(view);
-    wl::puglSetMatchingBackendForCurrentBuild(view);
+    wl::puglSetMatchingBackendForCurrentBuild(view, false);
     assert(wl::puglSetSizeHint(view, PUGL_DEFAULT_SIZE, 400, 300) == PUGL_SUCCESS);
     assert(wl::puglSetEventFunc(view, [](DGL_NAMESPACE::PuglView*, const PuglEvent*) {
         return PUGL_SUCCESS;
@@ -535,7 +535,7 @@ static void testHostFocus()
     {
         view = static_cast<wl::PuglView*>(DGL_NAMESPACE::puglNewView(world));
         assert(view);
-        wl::puglSetMatchingBackendForCurrentBuild(view);
+        wl::puglSetMatchingBackendForCurrentBuild(view, false);
         wl::puglSetParent(view, reinterpret_cast<PuglNativeView>(parent));
         wl::puglSetSizeHint(view, PUGL_DEFAULT_SIZE, 200, 100);
         wl::puglSetHandle(view, &log);
@@ -791,7 +791,7 @@ static void testHostPointer()
     {
         view = static_cast<wl::PuglView*>(DGL_NAMESPACE::puglNewView(world));
         assert(view);
-        wl::puglSetMatchingBackendForCurrentBuild(view);
+        wl::puglSetMatchingBackendForCurrentBuild(view, false);
         wl::puglSetParent(view, reinterpret_cast<PuglNativeView>(parent));
         wl::puglSetSizeHint(view, PUGL_DEFAULT_SIZE, 200, 100);
         wl::puglSetHandle(view, &log);
@@ -895,7 +895,7 @@ static void testForeignSurface()
     wl::PuglWorldInternals* const impl = static_cast<wl::PuglWorld*>(world)->impl;
     wl::PuglView* const view = static_cast<wl::PuglView*>(DGL_NAMESPACE::puglNewView(world));
     assert(view);
-    wl::puglSetMatchingBackendForCurrentBuild(view);
+    wl::puglSetMatchingBackendForCurrentBuild(view, false);
     assert(wl::puglSetSizeHint(view, PUGL_DEFAULT_SIZE, 200, 100) == PUGL_SUCCESS);
     assert(wl::puglSetEventFunc(view, [](DGL_NAMESPACE::PuglView*, const PuglEvent*) {
         return PUGL_SUCCESS;
@@ -920,7 +920,7 @@ static void testForeignSurface()
     assert(otherWorld);
     wl::PuglView* const otherView = static_cast<wl::PuglView*>(DGL_NAMESPACE::puglNewView(otherWorld));
     assert(otherView);
-    wl::puglSetMatchingBackendForCurrentBuild(otherView);
+    wl::puglSetMatchingBackendForCurrentBuild(otherView, false);
     assert(wl::puglSetSizeHint(otherView, PUGL_DEFAULT_SIZE, 200, 100) == PUGL_SUCCESS);
     static unsigned otherFocusEvents = 0;
     assert(wl::puglSetEventFunc(otherView, [](DGL_NAMESPACE::PuglView*, const PuglEvent* event) {
@@ -981,7 +981,7 @@ static void testSubsurfaceLifetime()
         {
             auto* const view = static_cast<wl::PuglView*>(DGL_NAMESPACE::puglNewView(world));
             assert(view);
-            wl::puglSetMatchingBackendForCurrentBuild(view);
+            wl::puglSetMatchingBackendForCurrentBuild(view, false);
             assert(wl::puglSetParent(view, reinterpret_cast<PuglNativeView>(parent)) == PUGL_SUCCESS);
             assert(wl::puglSetPositionHint(view, PUGL_DEFAULT_POSITION, -7, 11) == PUGL_SUCCESS);
             assert(wl::puglSetSizeHint(view, PUGL_DEFAULT_SIZE, 200, 100) == PUGL_SUCCESS);
@@ -1093,7 +1093,7 @@ static void testSubsurfaceStacking()
     const auto newView = [world](wl_surface* const surface) {
         auto* const view = static_cast<wl::PuglView*>(DGL_NAMESPACE::puglNewView(world));
         assert(view);
-        wl::puglSetMatchingBackendForCurrentBuild(view);
+        wl::puglSetMatchingBackendForCurrentBuild(view, false);
         if (surface)
             assert(wl::puglSetParent(view, reinterpret_cast<PuglNativeView>(surface)) == PUGL_SUCCESS);
         assert(wl::puglSetSizeHint(view, PUGL_DEFAULT_SIZE, 100, 50) == PUGL_SUCCESS);
