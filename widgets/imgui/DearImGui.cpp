@@ -19,6 +19,11 @@
 #include "Application.hpp"
 #include "ImGuiNativeCursor.hpp"
 
+#if !defined(DAF_OS_HAIKU) && !defined(DAF_OS_WASM)
+# include <map>
+# include <mutex>
+#endif
+
 #ifndef DGL_NO_SHARED_RESOURCES
 # include "src/Resources.hpp"
 #endif
@@ -122,6 +127,38 @@ static void copyScaledSizes(ImGuiStyle& dst, const ImGuiStyle& src) noexcept
 
 // --------------------------------------------------------------------------------------------------------------------
 
+#if !defined(DAF_OS_HAIKU) && !defined(DAF_OS_WASM)
+class ImGuiWindowCursors
+{
+public:
+    ImGuiWindowCursor& add(Window* const window)
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        ImGuiWindowCursor& cursor = states[window];
+        cursor.addWidget();
+        return cursor;
+    }
+
+    void remove(Window* const window, ImGuiWindowCursor& cursor, const Widget* const widget)
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (cursor.removeWidget(widget))
+            states.erase(window);
+    }
+
+private:
+    // Each window's state is used only on its own event thread.
+    std::mutex mutex;
+    std::map<Window*, ImGuiWindowCursor> states;
+};
+
+static ImGuiWindowCursors& windowCursors()
+{
+    static ImGuiWindowCursors cursors;
+    return cursors;
+}
+#endif
+
 template <class BaseWidget>
 struct ImGuiWidget<BaseWidget>::PrivateData {
     ImGuiWidget<BaseWidget>* const self;
@@ -129,7 +166,10 @@ struct ImGuiWidget<BaseWidget>::PrivateData {
     double scaleFactor;
     float fontSize;
     double lastFrameTime;
-    ImGuiNativeCursor nativeCursor;
+   #if !defined(DAF_OS_HAIKU) && !defined(DAF_OS_WASM)
+    Window* const cursorWindow;
+    ImGuiWindowCursor& windowCursor;
+   #endif
 
     // the font this widget added to the atlas itself, nullptr if none
     ImFont* ownFont;
@@ -149,6 +189,10 @@ struct ImGuiWidget<BaseWidget>::PrivateData {
           scaleFactor(s->getTopLevelWidget()->getScaleFactor()),
           fontSize(fontSize_),
           lastFrameTime(0.0),
+         #if !defined(DAF_OS_HAIKU) && !defined(DAF_OS_WASM)
+          cursorWindow(&s->getTopLevelWidget()->getWindow()),
+          windowCursor(windowCursors().add(cursorWindow)),
+         #endif
           ownFont(nullptr),
           referenceStyle(),
           referenceScaleFactor(1.0),
@@ -198,6 +242,9 @@ struct ImGuiWidget<BaseWidget>::PrivateData {
     // context current.
     ~PrivateData()
     {
+       #if !defined(DAF_OS_HAIKU) && !defined(DAF_OS_WASM)
+        windowCursors().remove(cursorWindow, windowCursor, self);
+       #endif
         ImGui::SetCurrentContext(context);
        #if defined(DGL_USE_GLES2) || defined(DGL_USE_GLES3) || defined(DGL_USE_OPENGL3)
         ImGui_ImplOpenGL3_Shutdown();
@@ -205,6 +252,12 @@ struct ImGuiWidget<BaseWidget>::PrivateData {
         ImGui_ImplOpenGL2_Shutdown();
        #endif
         ImGui::DestroyContext(context);
+    }
+
+    bool containsPointer(const Point<double>& pos) const noexcept
+    {
+        return pos.getX() >= 0.0 && pos.getY() >= 0.0 &&
+               pos.getX() < self->getWidth() && pos.getY() < self->getHeight();
     }
 
     // (re)build the font atlas with only the default font, at fontSize * scaleFactor
@@ -377,8 +430,8 @@ void ImGuiWidget<BaseWidget>::onDisplay()
     ImGui::NewFrame();
     onImGuiDisplay();
    #if !defined(DAF_OS_HAIKU) && !defined(DAF_OS_WASM)
-    imData->nativeCursor.update(ImGui::GetMouseCursor(), io, [this](const MouseCursor cursor) {
-        this->getTopLevelWidget()->getWindow().setCursor(cursor);
+    imData->windowCursor.update(this, ImGui::GetMouseCursor(), io, [this](const MouseCursor cursor) {
+        imData->cursorWindow->setCursor(cursor);
     });
    #endif
     ImGui::Render();
@@ -596,6 +649,10 @@ bool ImGuiWidget<BaseWidget>::onMouse(const Widget::MouseEvent& event)
     default: return false;
     }
 
+   #if !defined(DAF_OS_HAIKU) && !defined(DAF_OS_WASM)
+    if (!imData->windowCursor.mouse(this, event, imData->containsPointer(event.pos)))
+        return false;
+   #endif
     io.AddMouseButtonEvent(button, event.press);
     return io.WantCaptureMouse;
 }
@@ -603,7 +660,11 @@ bool ImGuiWidget<BaseWidget>::onMouse(const Widget::MouseEvent& event)
 template <class BaseWidget>
 bool ImGuiWidget<BaseWidget>::onMotion(const Widget::MotionEvent& event)
 {
-    if (BaseWidget::onMotion(event) && ! event.leftWindow())
+    const bool handled = BaseWidget::onMotion(event) && !event.leftWindow();
+   #if !defined(DAF_OS_HAIKU) && !defined(DAF_OS_WASM)
+    imData->windowCursor.motion(this, event, !handled && imData->containsPointer(event.pos));
+   #endif
+    if (handled)
         return true;
 
     ImGui::SetCurrentContext(imData->context);
@@ -612,9 +673,18 @@ bool ImGuiWidget<BaseWidget>::onMotion(const Widget::MotionEvent& event)
     imData->handleModifiers(io, event.mod);
 
     if (event.leftWindow())
+    {
         io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        // DGL sends this sentinel only after it has no held buttons. Ordinary
+        // motion outside the window during a native grab still carries a position.
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Middle, false);
+    }
     else
+    {
         io.AddMousePosEvent(event.pos.getX(), event.pos.getY());
+    }
     return false;
 }
 
