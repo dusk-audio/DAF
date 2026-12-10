@@ -845,10 +845,18 @@ private:
             return;
         }
 
-        if (timing != nullptr && ((timing->flags & kClockSourceChanged)
-            || ((timing->flags & kSampleRateChanged)
-                && (!(timing->flags & kSampleRateValid) || timing->sampleRate != fInfo.sampleRate))))
-            requestRestart();
+        if (timing != nullptr)
+        {
+            // A new clock source can use a different timestamp origin at the same sample rate.
+            if (timing->flags & kClockSourceChanged)
+            {
+                fHaveSampleTime = false;
+                fHaveHostTime = false;
+            }
+            if ((timing->flags & kSampleRateChanged)
+                && (!(timing->flags & kSampleRateValid) || timing->sampleRate != fInfo.sampleRate))
+                requestRestart();
+        }
 
         if (fNeedsRestart.load())
             silence(index);

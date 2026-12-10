@@ -214,9 +214,13 @@ int nativeAudio(const std::string& name, const Audio::Mode mode, const bool dupl
             if (!stream->start(error))
                 return fail(error);
             const bool delivered = probe.wait();
+            const bool restart = stream->needsRestart();
             stream->stop();
             if (!delivered || !probe.valid)
-                return fail("Native stream failed to deliver correctly timed planar buffers");
+                return fail("Native stream failed to deliver correctly timed planar buffers after " +
+                            std::to_string(probe.callbacks.load()) + " callbacks and " +
+                            std::to_string(stream->xruns()) + " xruns" +
+                            (restart ? " (driver requested restart)" : ""));
         }
         std::cout << name << (duplex ? " duplex " : " output ") << selected->name << " at "
                   << info.sampleRate << " Hz, " << info.bufferSize
