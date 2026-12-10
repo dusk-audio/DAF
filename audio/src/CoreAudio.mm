@@ -102,25 +102,94 @@ SettingResult waitForSetting(AudioObjectID object, const AudioObjectPropertyAddr
     return SettingResult::Pending;
 }
 
+enum class SettingPhase { Idle, WritePending, Applied, RollbackPending };
+
+template<class T>
+struct SettingChange {
+    bool idle() const noexcept { return phase == SettingPhase::Idle; }
+
+    void clear() noexcept
+    {
+        phase = SettingPhase::Idle;
+        uid.reset();
+        superseded = false;
+    }
+
+    bool settle(AudioDeviceID device, const AudioObjectPropertyAddress& property) noexcept
+    {
+        if (idle())
+            return true;
+
+        const std::unique_ptr<const void, decltype(&CFRelease)> activeUID(
+            value<CFStringRef>(device, address(kAudioDevicePropertyDeviceUID)), CFRelease);
+        if (!activeUID)
+            return false;
+        if (!CFEqual(activeUID.get(), uid.get()))
+        {
+            clear();
+            return true;
+        }
+
+        T current{};
+        if (!read(device, property, current))
+            return false;
+        if (phase == SettingPhase::WritePending)
+        {
+            if (current != wanted)
+            {
+                superseded |= current != previous;
+                return false;
+            }
+            phase = SettingPhase::Applied;
+        }
+
+        if (phase == SettingPhase::RollbackPending)
+        {
+            if (current != previous)
+                return false;
+        }
+        else if (!superseded && previous > 0 && current == wanted)
+        {
+            if (!write(device, property, previous))
+                return false;
+            phase = SettingPhase::RollbackPending;
+            if (!read(device, property, current) || current != previous)
+                return false;
+        }
+        clear();
+        return true;
+    }
+
+    std::unique_ptr<const void, decltype(&CFRelease)> uid{nullptr, CFRelease};
+    T previous{};
+    T wanted{};
+    SettingPhase phase = SettingPhase::Idle;
+    bool superseded = false;
+};
+
 struct DeviceSettings {
     explicit DeviceSettings(AudioDeviceID id) : device(id) {}
 
     const AudioDeviceID device;
     std::mutex mutex;
+    SettingChange<Float64> rate;
+    SettingChange<UInt32> size;
 };
 
 std::shared_ptr<DeviceSettings> settingsFor(AudioDeviceID device)
 {
     static std::mutex mutex;
-    static std::vector<std::weak_ptr<DeviceSettings>> settings;
+    static std::vector<std::shared_ptr<DeviceSettings>> settings;
     const std::lock_guard<std::mutex> lock(mutex);
-    settings.erase(std::remove_if(settings.begin(), settings.end(), [](const std::weak_ptr<DeviceSettings>& entry) {
-        return entry.expired();
+    settings.erase(std::remove_if(settings.begin(), settings.end(), [device](const std::shared_ptr<DeviceSettings>& entry) {
+        if (entry->device == device || entry.use_count() != 1)
+            return false;
+        const std::lock_guard<std::mutex> entryLock(entry->mutex);
+        return entry->rate.idle() && entry->size.idle();
     }), settings.end());
     for (const auto& entry : settings)
-        if (const auto existing = entry.lock())
-            if (existing->device == device)
-                return existing;
+        if (entry->device == device)
+            return entry;
     const auto added = std::make_shared<DeviceSettings>(device);
     settings.push_back(added);
     return added;
@@ -129,65 +198,56 @@ std::shared_ptr<DeviceSettings> settingsFor(AudioDeviceID device)
 template<class T>
 class DeviceSetting {
 public:
-    DeviceSetting(AudioDeviceID device, AudioObjectPropertyAddress property, T wanted) noexcept
-        : fDevice(device), fProperty(property), fWanted(wanted) {}
+    DeviceSetting(AudioDeviceID device, AudioObjectPropertyAddress property, T wanted, SettingChange<T>& change) noexcept
+        : fDevice(device), fProperty(property), fWanted(wanted), fChange(change) {}
 
     ~DeviceSetting()
     {
-        if (!fRestore || !fUID)
-            return;
-
-        // Keep cleanup inside the serialized open, even if HAL applies the
-        // original write after the initial wait. HAL cannot cancel a write.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-        do
+        // HAL cannot cancel an accepted write. If cleanup times out, leave
+        // the record for the next serialized open of this device.
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!fChange.superseded)
         {
-            const auto uidProperty = address(kAudioDevicePropertyDeviceUID);
-            const std::unique_ptr<const void, decltype(&CFRelease)> uid(value<CFStringRef>(fDevice, uidProperty), CFRelease);
-            if (!uid || !CFEqual(uid.get(), fUID.get()))
+            const auto phase = fChange.phase;
+            if (fChange.settle(fDevice, fProperty))
                 return;
-
-            T current{};
-            const bool readable = read(fDevice, fProperty, current);
-            if (readable && current == fWanted)
-            {
-                if (write(fDevice, fProperty, fPrevious))
-                    waitForSetting(fDevice, fProperty, fWanted, fPrevious);
-                return;
-            }
-            if (!fPending || (readable && current != fPrevious))
+            if (phase != SettingPhase::RollbackPending && fChange.phase == SettingPhase::RollbackPending)
+                deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            if (fChange.phase == SettingPhase::Applied || std::chrono::steady_clock::now() >= deadline)
                 return;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        } while (std::chrono::steady_clock::now() < deadline);
+        }
     }
 
     bool apply() noexcept
     {
         if (fWanted == 0)
             return true;
-        fUID.reset(value<CFStringRef>(fDevice, address(kAudioDevicePropertyDeviceUID)));
-        if (!read(fDevice, fProperty, fPrevious))
+        std::unique_ptr<const void, decltype(&CFRelease)> uid(
+            value<CFStringRef>(fDevice, address(kAudioDevicePropertyDeviceUID)), CFRelease);
+        T previous{};
+        if (!read(fDevice, fProperty, previous))
             return false;
-        if (fPrevious == fWanted)
+        if (previous == fWanted)
             return true;
-        if (!write(fDevice, fProperty, fWanted))
+        if (!uid || !write(fDevice, fProperty, fWanted))
             return false;
-        const auto result = waitForSetting(fDevice, fProperty, fPrevious, fWanted);
-        fRestore = fPrevious > 0 && result != SettingResult::Superseded;
-        fPending = result == SettingResult::Pending;
+        fChange.uid = std::move(uid);
+        fChange.previous = previous;
+        fChange.wanted = fWanted;
+        const auto result = waitForSetting(fDevice, fProperty, previous, fWanted);
+        fChange.phase = result == SettingResult::Applied ? SettingPhase::Applied : SettingPhase::WritePending;
+        fChange.superseded = result == SettingResult::Superseded;
         return result == SettingResult::Applied;
     }
 
-    void keep() noexcept { fRestore = false; }
+    void keep() noexcept { fChange.clear(); }
 
 private:
     AudioDeviceID fDevice;
     AudioObjectPropertyAddress fProperty;
     T fWanted;
-    std::unique_ptr<const void, decltype(&CFRelease)> fUID{nullptr, CFRelease};
-    T fPrevious{};
-    bool fRestore = false;
-    bool fPending = false;
+    SettingChange<T>& fChange;
 };
 
 std::string stringValue(AudioObjectID object, const AudioObjectPropertyAddress& property)
@@ -620,8 +680,15 @@ public:
         const std::lock_guard<std::mutex> lock(settings->mutex);
         const auto rateProperty = address(kAudioDevicePropertyNominalSampleRate);
         const auto sizeProperty = address(kAudioDevicePropertyBufferFrameSize);
-        DeviceSetting<Float64> rate(fDevice, rateProperty, config.sampleRate);
-        DeviceSetting<UInt32> size(fDevice, sizeProperty, config.bufferSize);
+        const bool rateReady = settings->rate.settle(fDevice, rateProperty);
+        const bool sizeReady = settings->size.settle(fDevice, sizeProperty);
+        if (!rateReady || !sizeReady)
+        {
+            error = "Core Audio device settings are still changing. Retry opening the stream";
+            return false;
+        }
+        DeviceSetting<Float64> rate(fDevice, rateProperty, config.sampleRate, settings->rate);
+        DeviceSetting<UInt32> size(fDevice, sizeProperty, config.bufferSize, settings->size);
         if (!rate.apply())
         {
             error = "Core Audio could not set the requested sample rate";

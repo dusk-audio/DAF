@@ -640,7 +640,7 @@ public:
     bool start(std::string& error) override
     {
         checkClock();
-        if (fRestart.load())
+        if (fState.load() & restartMask)
         {
             if (fDriver->panelOpen())
             {
@@ -651,7 +651,8 @@ public:
             // Resync restarts the engine with the existing driver and buffers.
             // A full reset must be a separate close and open on the control
             // thread, never an unload triggered by the reset notification here.
-            if (fRestart.fetch_and(~resync) & reopen)
+            uint64_t state = fState.fetch_and(~resync) & ~resync;
+            if (state & reopen)
             {
                 error = "ASIO driver requested a reset. Close and reopen the stream";
                 return false;
@@ -659,9 +660,18 @@ public:
             double rate = 0.0;
             BufferRange range;
             IASIO& driver = *fDriver->get();
-            if (!currentRate(driver, rate) || rate != fInfo.sampleRate || !range.read(driver) ||
-                !range.includes(static_cast<long>(fInfo.bufferSize)) ||
-                (!fConfig.bufferSize && static_cast<uint32_t>(range.preferred) != fInfo.bufferSize))
+            const bool rateAvailable = currentRate(driver, rate);
+            const bool sameFormat = rateAvailable && rate == fInfo.sampleRate && range.read(driver) &&
+                                    range.includes(static_cast<long>(fInfo.bufferSize)) &&
+                                    (fConfig.bufferSize || static_cast<uint32_t>(range.preferred) == fInfo.bufferSize);
+            if (!rateAvailable || !tryUpdateSampleRate(state, rate))
+            {
+                const bool resetPending = (fState.fetch_or(resync) & reopen) != 0;
+                error = resetPending ? "ASIO driver requested a reset. Close and reopen the stream"
+                                     : "ASIO clock changed or is unavailable. Retry start on the control thread";
+                return false;
+            }
+            if (!sameFormat)
             {
                 requestRestart(reopen);
                 error = "ASIO format changed. Close and reopen the stream";
@@ -670,9 +680,11 @@ public:
         }
         if (!fStarted)
         {
-            if (fRestart.load() & reopen)
+            const uint64_t state = fState.load();
+            if (state & restartMask)
             {
-                error = "ASIO format changed. Close and reopen the stream";
+                error = state & reopen ? "ASIO format changed. Close and reopen the stream"
+                                       : "ASIO driver requested resynchronization. Retry start on the control thread";
                 return false;
             }
             silence(0);
@@ -685,14 +697,14 @@ public:
             fHostAnchor = before + (steadyNanoseconds() - before) / 2;
             fAccepting.store(true);
             const auto status = fDriver->get()->start();
-            if (status != ASE_OK || fRestart.load())
+            if (status != ASE_OK || (fState.load() & restartMask))
             {
                 fAccepting.store(false);
                 fDriver->get()->stop();
                 waitForCallbacks();
                 if (status != ASE_OK)
                     error = "ASIO driver could not start (" + std::to_string(status) + ")";
-                else if (fRestart.load() & reopen)
+                else if (fState.load() & reopen)
                     error = "ASIO driver requested a reset during start. Close and reopen the stream";
                 else
                     error = "ASIO driver requested resynchronization during start. Retry start on the control thread";
@@ -731,7 +743,7 @@ public:
     bool needsRestart() const noexcept override
     {
         checkClock();
-        return fRestart.load() != 0;
+        return (fState.load() & restartMask) != 0;
     }
     uint64_t xruns() const noexcept override { return fOverruns.load(std::memory_order_relaxed); }
 
@@ -741,7 +753,10 @@ public:
     }
 
 private:
-    enum Restart : unsigned { resync = 1, reopen = 2 };
+    enum StateBit : uint64_t {
+        resync = 1, reopen = 2, restartMask = resync | reopen,
+        clockLost = 4, clockRecovery = 8, clockGenerationStep = 16
+    };
 
     static void waitForCallbacks() noexcept
     {
@@ -759,28 +774,44 @@ private:
         fBuffersAttempted = false;
     }
 
-    void requestRestart(Restart reason) const noexcept
+    void requestRestart(StateBit reason) const noexcept
     {
-        if (!(fRestart.fetch_or(reason) & reason))
+        if (!(fState.fetch_or(reason) & reason))
             deviceRevision.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    bool tryUpdateSampleRate(uint64_t& state, double rate) const noexcept
+    {
+        const bool known = rate > 0.0 && std::isfinite(rate);
+        const bool changed = known && rate != fConfiguredRate.load(std::memory_order_relaxed);
+        // A repeated clock-loss notification must also supersede a rate poll.
+        uint64_t next = (state + clockGenerationStep) & ~clockLost;
+        if (!known)
+            next |= clockLost | clockRecovery;
+        if (changed)
+            next |= reopen;
+        if (!fState.compare_exchange_strong(state, next))
+            return false;
+        if (changed && !(state & reopen))
+            deviceRevision.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
 
     void updateSampleRate(double rate) const noexcept
     {
-        const bool known = rate > 0.0 && std::isfinite(rate);
-        if (known && rate != fConfiguredRate.load(std::memory_order_relaxed))
-            requestRestart(reopen);
-        fClockLost.store(!known);
+        uint64_t state = fState.load();
+        while (!tryUpdateSampleRate(state, rate)) {}
     }
 
     void checkClock() const noexcept
     {
         // Legacy callbacks may have no valid rate in their timing data.
         // Check the native rate from the control thread while it is unknown.
+        uint64_t state = fState.load();
         double rate = 0.0;
-        if (fClockLost.load() && !(fRestart.load() & reopen) && !fDriver->panelOpen() &&
+        if ((state & clockLost) && !(state & reopen) && !fDriver->panelOpen() &&
             currentRate(*fDriver->get(), rate))
-            updateSampleRate(rate);
+            tryUpdateSampleRate(state, rate);
     }
 
     static void onBufferSwitch(long index, ASIOBool) noexcept
@@ -851,7 +882,7 @@ private:
         }
     }
 
-    CallbackTime blockTime(const AsioTimeInfo* timing) noexcept
+    CallbackTime blockTime(const AsioTimeInfo* timing, uint64_t state) noexcept
     {
         AsioTimeInfo legacy{};
         if (timing == nullptr
@@ -862,6 +893,10 @@ private:
         }
 
         uint64_t position = fNextSample;
+        // A source switch can change the counter's origin even when it moves
+        // forward. During clock recovery, a continuing counter measures lost frames.
+        if (timing != nullptr && (timing->flags & kClockSourceChanged) && !(state & clockRecovery))
+            fHaveSampleTime = false;
         if (timing != nullptr && (timing->flags & kSamplePositionValid))
         {
             const uint64_t raw = timestampValue(timing->samplePosition);
@@ -876,6 +911,8 @@ private:
             if (elapsed <= std::numeric_limits<uint64_t>::max() - fSampleBase)
                 position = std::max(position, fSampleBase + elapsed);
         }
+        if ((state & (restartMask | clockLost | clockRecovery)) == clockRecovery)
+            fState.compare_exchange_strong(state, state & ~clockRecovery);
         fNextSample = position + std::min<uint64_t>(fInfo.bufferSize, std::numeric_limits<uint64_t>::max() - position);
 
         const uint64_t now = steadyNanoseconds();
@@ -902,7 +939,7 @@ private:
             return;
         }
 
-        if (timing != nullptr && ((timing->flags & kSampleRateChanged) || fClockLost.load()))
+        if (timing != nullptr && ((timing->flags & kSampleRateChanged) || (fState.load() & clockLost)))
         {
             if (timing->flags & kSampleRateValid)
                 updateSampleRate(timing->sampleRate);
@@ -910,8 +947,8 @@ private:
                 updateSampleRate(0.0);
         }
 
-        const CallbackTime time = blockTime(timing);
-        if (fRestart.load() || fClockLost.load())
+        const CallbackTime time = blockTime(timing, fState.load());
+        if (fState.load() & (restartMask | clockLost))
             silence(index);
         else
         {
@@ -947,8 +984,8 @@ private:
     bool fStarted = false;
     std::atomic<double> fConfiguredRate{0.0};
     std::atomic<bool> fAccepting{false};
-    mutable std::atomic<unsigned> fRestart{0};
-    mutable std::atomic<bool> fClockLost{false};
+    // Low bits hold stream flags. The remaining bits version clock notices.
+    mutable std::atomic<uint64_t> fState{0};
     std::atomic<uint64_t> fOverruns{0};
     std::atomic_flag fProcessing = ATOMIC_FLAG_INIT;
     uint64_t fNextSample = 0;

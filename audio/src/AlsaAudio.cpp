@@ -727,14 +727,36 @@ private:
 
             if (amount >= 0 || amount == -EAGAIN || amount == -EINTR)
                 continue;
+            if (!fRunning.load(std::memory_order_acquire))
+                return false;
             fXruns.fetch_add(1, std::memory_order_relaxed);
-            if ((amount != -EPIPE && amount != -ESTRPIPE) || snd_pcm_prepare(handle) < 0 ||
+
+            const bool suspended = amount == -ESTRPIPE;
+            if (suspended)
+            {
+                int status = -EAGAIN;
+                while (status == -EAGAIN && fRunning.load(std::memory_order_acquire))
+                {
+                    status = snd_pcm_resume(handle);
+                    if (status == -EAGAIN)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                if (!fRunning.load(std::memory_order_acquire))
+                    return false;
+                if (status >= 0)
+                    continue; // Resume preserves the device buffer and this block's offset.
+            }
+
+            if ((amount != -EPIPE && !suspended) || snd_pcm_prepare(handle) < 0 ||
                 (capture && snd_pcm_start(handle) < 0))
             {
-                fNeedsRestart.store(true, std::memory_order_release);
+                if (fRunning.load(std::memory_order_acquire))
+                    fNeedsRestart.store(true, std::memory_order_release);
                 return false;
             }
-            if (capture)
+            // After suspend + prepare the queued playback prefix was discarded.
+            // A capture prepare always invalidates an incomplete read.
+            if (capture || suspended)
                 offset = 0;
         }
         return offset == pcm.period;

@@ -535,8 +535,9 @@ public:
         StreamInfo result;
         result.inputChannels = fInputCount;
         result.outputChannels = fOutputCount;
-        result.sampleRate = fRate.load(std::memory_order_relaxed);
-        result.bufferSize = fFrames.load(std::memory_order_relaxed);
+        const uint64_t format = fFormat.load(std::memory_order_acquire);
+        result.sampleRate = static_cast<uint32_t>(format >> 32);
+        result.bufferSize = static_cast<uint32_t>(format);
         if (result.sampleRate > 0)
         {
             result.inputLatency = fInputCount
@@ -639,8 +640,9 @@ private:
                 return Graph::fail(error, "audio filter is unavailable and must be reopened");
             if (fCycles.load(std::memory_order_acquire) != before)
             {
-                const uint32_t rate = fRate.load(std::memory_order_relaxed);
-                const uint32_t frames = fFrames.load(std::memory_order_relaxed);
+                const uint64_t format = fFormat.load(std::memory_order_acquire);
+                const uint32_t rate = static_cast<uint32_t>(format >> 32);
+                const uint32_t frames = static_cast<uint32_t>(format);
                 if (rate && frames && (!fRequestedRate || rate == fRequestedRate) &&
                     (!fRequestedFrames || frames == fRequestedFrames))
                     return true;
@@ -814,8 +816,7 @@ private:
                                       std::memory_order_relaxed);
             fOutputLatencyFrames.store(frames + static_cast<uint32_t>(std::max<int64_t>(0, -delay)),
                                        std::memory_order_relaxed);
-            fRate.store(rate, std::memory_order_relaxed);
-            fFrames.store(frames, std::memory_order_relaxed);
+            fFormat.store((static_cast<uint64_t>(rate) << 32) | frames, std::memory_order_release);
             fCycles.fetch_add(1, std::memory_order_release);
 
             if ((state & enabled) && !fNeedsRestart.load(std::memory_order_relaxed))
@@ -851,7 +852,8 @@ private:
     uint32_t fInputCount = 0, fOutputCount = 0;
     uint32_t fRequestedRate = 0, fRequestedFrames = 0;
     std::atomic<unsigned> fRunning{0};
-    std::atomic<uint32_t> fRate{0}, fFrames{0}, fInputLatencyFrames{0}, fOutputLatencyFrames{0};
+    std::atomic<uint32_t> fInputLatencyFrames{0}, fOutputLatencyFrames{0};
+    std::atomic<uint64_t> fFormat{0};
     std::atomic<uint64_t> fXruns{0};
     std::atomic<uint64_t> fCycles{0};
     std::atomic<bool> fNeedsRestart{false};

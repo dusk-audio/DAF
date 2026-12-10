@@ -16,16 +16,19 @@ struct DriverState {
     ASIOCallbacks* callbacks = nullptr;
     double rate = 48000.0;
     long preferred = 64;
+    unsigned starts = 0;
     unsigned stops = 0;
     unsigned releases = 0;
     bool resetOnStart = false;
+    bool loseClockOnRateQuery = false;
 
-    void block(unsigned long long position, unsigned long flags, double reportedRate = 48000.0)
+    void block(unsigned long long position, unsigned long flags, double reportedRate = 48000.0,
+               bool havePosition = true)
     {
         ASIOTime timing{};
         timing.timeInfo.samplePosition = position;
         timing.timeInfo.sampleRate = reportedRate;
-        timing.timeInfo.flags = kSamplePositionValid | flags;
+        timing.timeInfo.flags = havePosition ? flags | kSamplePositionValid : flags;
         callbacks->bufferSwitchTimeInfo(&timing, 0, ASIOFalse);
     }
 };
@@ -39,6 +42,7 @@ public:
     void getErrorMessage(char* text) override { *text = '\0'; }
     ASIOError start() override
     {
+        ++fixture->starts;
         if (fixture->resetOnStart)
             fixture->callbacks->asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
         return ASE_OK;
@@ -54,7 +58,17 @@ public:
         *step = 32;
         return ASE_OK;
     }
-    ASIOError getSampleRate(ASIOSampleRate* rate) override { *rate = fixture->rate; return ASE_OK; }
+    ASIOError getSampleRate(ASIOSampleRate* rate) override
+    {
+        *rate = fixture->rate;
+        if (fixture->loseClockOnRateQuery)
+        {
+            fixture->loseClockOnRateQuery = false;
+            fixture->rate = 0.0;
+            fixture->callbacks->sampleRateDidChange(0.0);
+        }
+        return ASE_OK;
+    }
     ASIOError canSampleRate(ASIOSampleRate) override { return ASE_OK; }
     ASIOError setSampleRate(ASIOSampleRate rate) override { fixture->rate = rate; return ASE_OK; }
     ASIOError getSamplePosition(unsigned long long*, unsigned long long*) override { return ASE_InvalidMode; }
@@ -140,6 +154,8 @@ bool clockAndResync()
                 "Clock loss must silence audio without requesting a restart"))
         return false;
     test.native.rate = 48000.0;
+    if (!expect(!test.stream->needsRestart(), "Polling a recovered clock must not force a restart"))
+        return false;
     test.native.block(192, kSampleRateValid | kClockSourceChanged);
     if (!expect(test.callbacks == 2 && test.position == 192 && test.native.buffers[0][0] == 0.25f,
                 "Clock recovery must resume audio and preserve the forward sample counter"))
@@ -165,6 +181,73 @@ bool clockAndResync()
     return expect(!test.stream->start(test.error) && test.stream->needsRestart() &&
                   test.stream->info().bufferSize == 64 && test.native.releases == 0,
                   "A changed default period must require reopening with the new format");
+}
+
+bool staleRatePoll()
+{
+    for (const double polledRate : {48000.0, 44100.0})
+    {
+        TestStream test;
+        if (!expect(test.open() && test.stream->start(test.error), "Could not start the fake ASIO stream"))
+            return false;
+        test.native.block(0, kSampleRateValid);
+        test.native.callbacks->sampleRateDidChange(0.0);
+        test.native.rate = polledRate;
+        test.native.loseClockOnRateQuery = true;
+        if (!expect(!test.stream->needsRestart(), "A poll superseded by a clock-loss notice must not request a reopen"))
+            return false;
+        test.native.block(64, 0);
+        if (!expect(test.callbacks == 1 && test.native.buffers[0][0] == 0.0f,
+                    "A stale poll must not unmute the stream after a newer clock-loss notice"))
+            return false;
+        test.native.rate = 48000.0;
+        if (!expect(!test.stream->needsRestart(), "A fresh query must recover the unchanged clock"))
+            return false;
+        test.native.block(0, 0, 48000.0, false);
+        if (!expect(test.callbacks == 2 && test.position == 128, "A fresh query must resume callbacks at the next frame"))
+            return false;
+        test.native.block(900000, kSampleRateValid | kClockSourceChanged);
+        if (!expect(test.position == 192, "A recovered callback must consume the marker before a later source switch"))
+            return false;
+    }
+    return true;
+}
+
+bool retryResyncWithoutClock()
+{
+    TestStream test;
+    if (!expect(test.open() && test.stream->start(test.error), "Could not start the fake ASIO stream"))
+        return false;
+    test.native.callbacks->asioMessage(kAsioResyncRequest, 0, nullptr, nullptr);
+    test.native.rate = 0.0;
+    if (!expect(!test.stream->start(test.error) && !test.error.empty() && test.stream->needsRestart() &&
+                test.native.starts == 1 && test.native.stops == 1 && test.native.releases == 0,
+                "An unavailable rate must leave resync pending with the existing driver stopped"))
+        return false;
+    test.native.rate = 48000.0;
+    return expect(test.stream->start(test.error) && !test.stream->needsRestart() &&
+                  test.native.starts == 2 && test.native.releases == 0,
+                  "Resync must retry with existing buffers once the original rate returns");
+}
+
+bool sampleCounterOrigin()
+{
+    TestStream test;
+    if (!expect(test.open() && test.stream->start(test.error), "Could not start the fake ASIO stream"))
+        return false;
+    test.native.block(1000, kSampleRateValid);
+    test.native.block(1192, kSampleRateValid);
+    if (!expect(test.position == 192, "A forward gap on the same clock must preserve elapsed frames"))
+        return false;
+    test.native.block(900000, kClockSourceChanged | kSampleRateValid);
+    if (!expect(test.position == 256, "A known clock switch with a forward origin must rebase the stream counter"))
+        return false;
+    test.native.block(900192, kSampleRateValid);
+    if (!expect(test.position == 448, "Later gaps must use the new clock origin"))
+        return false;
+    test.native.block(0, kSampleRateValid | kClockSourceChanged, 48000.0, false);
+    test.native.block(1800000, kSampleRateValid);
+    return expect(test.position == 576, "A source flag without a sample position must rebase at the next valid position");
 }
 
 bool resetAndRate()
@@ -202,7 +285,12 @@ int testAsio()
     const bool timing = expect(asioHostTime(driverTick, anchor + 8 * tickNanoseconds, anchor, anchorTick) == firstFrame &&
                                asioHostTime(driverTick, anchor + 16 * tickNanoseconds, anchor, anchorTick) == firstFrame,
                                "Host time must preserve callback delay across a timer wrap");
-    return timing && clockAndResync() && resetAndRate() ? 0 : 1;
+    const bool recovery = clockAndResync();
+    const bool stalePoll = staleRatePoll();
+    const bool retry = retryResyncWithoutClock();
+    const bool origin = sampleCounterOrigin();
+    const bool reset = resetAndRate();
+    return timing && recovery && stalePoll && retry && origin && reset ? 0 : 1;
 }
 
 } // namespace detail
