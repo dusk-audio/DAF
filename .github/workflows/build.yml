@@ -65,7 +65,7 @@ jobs:
         DEBIAN_FRONTEND: noninteractive
       run: |
         sudo apt-get update -qq
-        sudo apt-get install -yq libasound2-dev libcairo2-dev libdbus-1-dev libgl1-mesa-dev liblo-dev libpulse-dev libsdl2-dev libx11-dev libxcursor-dev libxext-dev libxrandr-dev xvfb
+        sudo apt-get install -yq libasound2-dev libcairo2-dev libdbus-1-dev libgl1-mesa-dev liblo-dev libpipewire-0.3-dev libpulse-dev libsdl2-dev libx11-dev libxcursor-dev libxext-dev libxrandr-dev xvfb
     - name: Set num jobs
       if: ${{ runner.os == 'Linux' }}
       run: echo "JOBS=$(nproc)" >> $GITHUB_ENV
@@ -87,6 +87,11 @@ jobs:
       if: ${{ runner.os == 'Linux' }}
       run: |
         xvfb-run -s "-screen 0 1280x1024x24 -noreset" make -C tests run
+    - name: Test dummy audio device on macOS
+      if: ${{ runner.os == 'macOS' }}
+      run: |
+        make -C audio test-bin
+        ./build/tests/AudioDevice
     - name: ImGui modifier focus regression
       if: ${{ runner.os == 'Linux' }}
       env:
@@ -277,7 +282,7 @@ jobs:
         DEBIAN_FRONTEND: noninteractive
       run: |
         sudo apt-get update -qq
-        sudo apt-get install -yq dbus libasound2-dev libcairo2-dev libdbus-1-dev libegl-dev libgl1-mesa-dev liblo-dev libpulse-dev libsdl2-dev libwayland-dev libx11-dev libxcursor-dev libxext-dev libxkbcommon-dev libxrandr-dev xvfb
+        sudo apt-get install -yq dbus libasound2-dev libcairo2-dev libdbus-1-dev libegl-dev libgl1-mesa-dev liblo-dev libpipewire-0.3-dev libpulse-dev libsdl2-dev libwayland-dev libx11-dev libxcursor-dev libxext-dev libxkbcommon-dev libxrandr-dev xvfb
     - name: Show detected features
       run: |
         make features | tee features.txt

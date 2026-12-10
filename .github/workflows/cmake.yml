@@ -85,6 +85,11 @@ jobs:
           cmake -S tests/displays -B build-displays -DCMAKE_BUILD_TYPE=Release -DDGL_BACKEND=x11
           cmake --build build-displays -j "$(nproc)"
           xvfb-run -a ctest --test-dir build-displays --output-on-failure --no-tests=error
+      - name: Test dummy audio device
+        run: |
+          cmake -S tests/audio-devices -B build-audio-tests -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-audio-tests -j "$(nproc)"
+          ctest --test-dir build-audio-tests --output-on-failure
 
   # ---------------------------------------------------------------------------
   # DGL_BACKEND=both (dgl/src/runtime-backend.md) through CMake: every library
@@ -113,7 +118,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -yqq \
             build-essential cmake pkg-config gperf \
-            libasound2-dev libdbus-1-dev libgl1-mesa-dev libglib2.0-dev \
+            libasound2-dev libdbus-1-dev libgl1-mesa-dev libglib2.0-dev libpipewire-0.3-dev \
             liblo-dev libx11-dev libxcursor-dev libxext-dev libxrandr-dev \
             libegl-dev libwayland-dev libxkbcommon-dev \
             libgl1-mesa-dri xvfb
@@ -125,6 +130,11 @@ jobs:
             || { echo "::error::DGL_BACKEND=both did not select the runtime backend"; exit 1; }
       - name: Build
         run: cmake --build build -j "$(nproc)"
+      - name: Test standalone audio devices
+        run: |
+          cmake -S tests/audio-devices -B build-audio-tests -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-audio-tests -j "$(nproc)"
+          ctest --test-dir build-audio-tests --output-on-failure
       # what reaches Wayland, the vendored wl_*_interface objects among it, stays inside whatever links DGL
       - name: Verify DGL hides what reaches Wayland
         run: |
@@ -220,7 +230,7 @@ jobs:
             fi
             sudo apt-get update -qq && sudo apt-get install -yqq \
               build-essential cmake pkg-config gperf \
-              libasound2-dev libdbus-1-dev libgl1-mesa-dev libglib2.0-dev \
+              libasound2-dev libdbus-1-dev libgl1-mesa-dev libglib2.0-dev libpipewire-0.3-dev \
               liblo-dev libx11-dev libxcursor-dev libxext-dev libxrandr-dev xvfb \
               && { ok=1; break; }
             echo "apt attempt $i failed; retrying in 20s"; sleep 20
@@ -242,6 +252,11 @@ jobs:
               .
       - name: Build
         run: make -j $(nproc)
+      - name: Test standalone audio devices
+        run: |
+          cmake -S tests/audio-devices -B build-audio-tests -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-audio-tests -j "$(nproc)"
+          ctest --test-dir build-audio-tests --output-on-failure
       - name: Test display enumeration
         run: |
           cmake -S tests/displays -B build-displays -DCMAKE_BUILD_TYPE=Release -DDGL_BACKEND=x11
@@ -275,6 +290,11 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release '-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64'
       - name: Build all
         run: cmake --build build -j "$(sysctl -n hw.logicalcpu)"
+      - name: Test standalone audio devices
+        run: |
+          cmake -S tests/audio-devices -B build-audio-tests -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-audio-tests -j "$(sysctl -n hw.logicalcpu)"
+          ctest --test-dir build-audio-tests --output-on-failure
       - name: Test top-level window state
         run: |
           cmake -S tests/window-state -B build-window-state -DCMAKE_BUILD_TYPE=Release
@@ -309,6 +329,14 @@ jobs:
     - name: Build all
       working-directory: build
       run: cmake --build . --config "Release" -j 2
+    - name: Test standalone audio devices
+      # The audio test project uses an in-process ASIO driver when the SDK path is empty.
+      env:
+        DAF_ASIO_SDK: ${{ vars.DAF_ASIO_SDK }}
+      run: |
+       cmake -S tests/audio-devices -B build-audio-tests -G "Visual Studio 17 2022" -A x64 "-DDAF_ASIO_SDK=$env:DAF_ASIO_SDK"
+       cmake --build build-audio-tests --config Release
+       ctest --test-dir build-audio-tests -C Release --output-on-failure
     - name: Test native OLE file payload
       run: |
        cmake -S tests/native-file-drag -B build-file-drag -G"Visual Studio 17 2022" -A"x64"
