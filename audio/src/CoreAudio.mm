@@ -104,15 +104,115 @@ SettingResult waitForSetting(AudioObjectID object, const AudioObjectPropertyAddr
 
 enum class SettingPhase { Idle, WritePending, Applied, RollbackPending };
 
+class SettingListener {
+public:
+    SettingListener() = default;
+    SettingListener(const SettingListener&) = delete;
+    SettingListener& operator=(const SettingListener&) = delete;
+
+    ~SettingListener()
+    {
+        if (fListener != nullptr)
+        {
+            AudioObjectRemovePropertyListenerBlock(fDevice, &fProperty, nullptr, fListener);
+            Block_release(fListener);
+        }
+    }
+
+    void add(AudioDeviceID device, const AudioObjectPropertyAddress& property,
+             AudioObjectPropertyListenerBlock listener) noexcept
+    {
+        const auto block = Block_copy(listener);
+        if (AudioObjectAddPropertyListenerBlock(device, &property, nullptr, block) != noErr)
+        {
+            Block_release(block);
+            return;
+        }
+        fDevice = device;
+        fProperty = property;
+        fListener = block;
+    }
+
+private:
+    AudioDeviceID fDevice = kAudioObjectUnknown;
+    AudioObjectPropertyAddress fProperty{};
+    AudioObjectPropertyListenerBlock fListener = nullptr;
+};
+
+template<class T>
+struct SettingEvidence {
+    static constexpr uint64_t phaseMask = 3;
+    static constexpr uint64_t observedBit = 4;
+    static constexpr uint64_t revisionStep = 8;
+
+    void watch(SettingPhase phase) noexcept
+    {
+        const auto revision = (observation.load(std::memory_order_relaxed) & ~(revisionStep - 1)) + revisionStep;
+        observation.store(revision | static_cast<uint64_t>(phase), std::memory_order_release);
+    }
+
+    bool observed() const noexcept
+    {
+        return (observation.load(std::memory_order_acquire) & observedBit) != 0;
+    }
+
+    std::unique_ptr<const void, decltype(&CFRelease)> uid{nullptr, CFRelease};
+    T previous{};
+    T wanted{};
+    std::atomic<uint64_t> observation{0};
+};
+
 template<class T>
 struct SettingChange {
     bool idle() const noexcept { return phase == SettingPhase::Idle; }
 
     void clear() noexcept
     {
+        if (evidence)
+        {
+            evidence->watch(SettingPhase::Idle);
+            evidence.reset();
+        }
         phase = SettingPhase::Idle;
-        uid.reset();
         superseded = false;
+    }
+
+    void observe(AudioDeviceID device, AudioObjectPropertyAddress property, SettingListener& listener) noexcept
+    {
+        if (!evidence)
+            return;
+        const auto state = evidence;
+        listener.add(device, property, ^(UInt32 count, const AudioObjectPropertyAddress* changed) {
+            auto observation = state->observation.load(std::memory_order_acquire);
+            const auto stage = static_cast<SettingPhase>(observation & SettingEvidence<T>::phaseMask);
+            if (stage == SettingPhase::Idle || (observation & SettingEvidence<T>::observedBit))
+                return;
+            for (UInt32 i = 0; i < count; ++i)
+            {
+                if (changed[i].mSelector != property.mSelector || changed[i].mScope != property.mScope ||
+                    changed[i].mElement != property.mElement)
+                    continue;
+
+                // A property notice carries no request ID or value. A read
+                // of the requested value is evidence even between polls.
+                const std::unique_ptr<const void, decltype(&CFRelease)> activeUID(
+                    value<CFStringRef>(device, address(kAudioDevicePropertyDeviceUID)), CFRelease);
+                if (!activeUID || !CFEqual(activeUID.get(), state->uid.get()))
+                    return;
+                T current{};
+                const bool rollingBack = stage == SettingPhase::RollbackPending;
+                if (read(device, property, current) && current == (rollingBack ? state->previous : state->wanted))
+                    state->observation.compare_exchange_strong(observation, observation | SettingEvidence<T>::observedBit);
+                return;
+            }
+        });
+    }
+
+    bool settleBeforeOpen(AudioDeviceID device, const AudioObjectPropertyAddress& property) noexcept
+    {
+        SettingListener listener;
+        observe(device, property, listener);
+        return settle(device, property);
     }
 
     bool settle(AudioDeviceID device, const AudioObjectPropertyAddress& property) noexcept
@@ -124,7 +224,7 @@ struct SettingChange {
             value<CFStringRef>(device, address(kAudioDevicePropertyDeviceUID)), CFRelease);
         if (!activeUID)
             return false;
-        if (!CFEqual(activeUID.get(), uid.get()))
+        if (!CFEqual(activeUID.get(), evidence->uid.get()))
         {
             clear();
             return true;
@@ -135,9 +235,9 @@ struct SettingChange {
             return false;
         if (phase == SettingPhase::WritePending)
         {
-            if (current != wanted)
+            if (current != evidence->wanted && !evidence->observed())
             {
-                superseded |= current != previous;
+                superseded |= current != evidence->previous;
                 return false;
             }
             phase = SettingPhase::Applied;
@@ -145,24 +245,27 @@ struct SettingChange {
 
         if (phase == SettingPhase::RollbackPending)
         {
-            if (current != previous)
+            if (current != evidence->previous && !evidence->observed())
                 return false;
         }
-        else if (!superseded && previous > 0 && current == wanted)
+        else if (!superseded && evidence->previous > 0 && current == evidence->wanted)
         {
-            if (!write(device, property, previous))
+            evidence->watch(SettingPhase::RollbackPending);
+            if (!write(device, property, evidence->previous))
+            {
+                evidence->watch(SettingPhase::Idle);
                 return false;
+            }
             phase = SettingPhase::RollbackPending;
-            if (!read(device, property, current) || current != previous)
+            if ((!read(device, property, current) || current != evidence->previous) &&
+                !evidence->observed())
                 return false;
         }
         clear();
         return true;
     }
 
-    std::unique_ptr<const void, decltype(&CFRelease)> uid{nullptr, CFRelease};
-    T previous{};
-    T wanted{};
+    std::shared_ptr<SettingEvidence<T>> evidence;
     SettingPhase phase = SettingPhase::Idle;
     bool superseded = false;
 };
@@ -219,7 +322,7 @@ public:
         }
     }
 
-    bool apply() noexcept
+    bool apply()
     {
         if (fWanted == 0)
             return true;
@@ -230,11 +333,31 @@ public:
             return false;
         if (previous == fWanted)
             return true;
-        if (!uid || !write(fDevice, fProperty, fWanted))
+        if (!uid)
             return false;
-        fChange.uid = std::move(uid);
-        fChange.previous = previous;
-        fChange.wanted = fWanted;
+        fChange.evidence = std::make_shared<SettingEvidence<T>>();
+        fChange.evidence->uid = std::move(uid);
+        fChange.observe(fDevice, fProperty, fListener);
+        // Listener registration is a HAL call. Take the rollback baseline
+        // again immediately before submitting the change.
+        if (!read(fDevice, fProperty, previous))
+        {
+            fChange.clear();
+            return false;
+        }
+        if (previous == fWanted)
+        {
+            fChange.clear();
+            return true;
+        }
+        fChange.evidence->previous = previous;
+        fChange.evidence->wanted = fWanted;
+        fChange.evidence->watch(SettingPhase::WritePending);
+        if (!write(fDevice, fProperty, fWanted))
+        {
+            fChange.clear();
+            return false;
+        }
         const auto result = waitForSetting(fDevice, fProperty, previous, fWanted);
         fChange.phase = result == SettingResult::Applied ? SettingPhase::Applied : SettingPhase::WritePending;
         fChange.superseded = result == SettingResult::Superseded;
@@ -248,6 +371,7 @@ private:
     AudioObjectPropertyAddress fProperty;
     T fWanted;
     SettingChange<T>& fChange;
+    SettingListener fListener;
 };
 
 std::string stringValue(AudioObjectID object, const AudioObjectPropertyAddress& property)
@@ -680,8 +804,8 @@ public:
         const std::lock_guard<std::mutex> lock(settings->mutex);
         const auto rateProperty = address(kAudioDevicePropertyNominalSampleRate);
         const auto sizeProperty = address(kAudioDevicePropertyBufferFrameSize);
-        const bool rateReady = settings->rate.settle(fDevice, rateProperty);
-        const bool sizeReady = settings->size.settle(fDevice, sizeProperty);
+        const bool rateReady = settings->rate.settleBeforeOpen(fDevice, rateProperty);
+        const bool sizeReady = settings->size.settleBeforeOpen(fDevice, sizeProperty);
         if (!rateReady || !sizeReady)
         {
             error = "Core Audio device settings are still changing. Retry opening the stream";

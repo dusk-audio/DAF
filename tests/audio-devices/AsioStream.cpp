@@ -7,7 +7,10 @@
 #include <objbase.h>
 #include <iasiodrv.h>
 
+#include <chrono>
+#include <future>
 #include <iostream>
+#include <thread>
 
 namespace {
 
@@ -21,6 +24,8 @@ struct DriverState {
     unsigned releases = 0;
     bool resetOnStart = false;
     bool loseClockOnRateQuery = false;
+    std::promise<void>* positionQueryEntered = nullptr;
+    std::future<void>* resumePositionQuery = nullptr;
 
     void block(unsigned long long position, unsigned long flags, double reportedRate = 48000.0,
                bool havePosition = true)
@@ -71,7 +76,17 @@ public:
     }
     ASIOError canSampleRate(ASIOSampleRate) override { return ASE_OK; }
     ASIOError setSampleRate(ASIOSampleRate rate) override { fixture->rate = rate; return ASE_OK; }
-    ASIOError getSamplePosition(unsigned long long*, unsigned long long*) override { return ASE_InvalidMode; }
+    ASIOError getSamplePosition(unsigned long long* position, unsigned long long* time) override
+    {
+        if (!fixture->positionQueryEntered)
+            return ASE_InvalidMode;
+        fixture->positionQueryEntered->set_value();
+        if (fixture->resumePositionQuery->wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+            return ASE_InvalidMode;
+        *position = 64;
+        *time = static_cast<unsigned long long>(GetTickCount()) * 1000000;
+        return ASE_OK;
+    }
     ASIOError getChannelInfo(ASIOChannelInfo* info) override { info->type = ASIOSTFloat32LSB; return ASE_OK; }
     ASIOError createBuffers(ASIOBufferInfo* buffer, long count, long frames, ASIOCallbacks* callbacks) override
     {
@@ -109,6 +124,7 @@ struct TestStream {
     DriverState native;
     unsigned callbacks = 0;
     uint64_t position = 0;
+    bool loseClockDuringDelivery = false;
     std::string error;
     std::unique_ptr<AsioStream> stream;
 
@@ -131,6 +147,12 @@ struct TestStream {
         ++test.callbacks;
         test.position = time.samplePosition;
         std::fill_n(output[0], frames, 0.25f);
+        if (test.loseClockDuringDelivery)
+        {
+            test.loseClockDuringDelivery = false;
+            test.native.rate = 0.0;
+            test.native.callbacks->sampleRateDidChange(0.0);
+        }
     }
 };
 
@@ -230,6 +252,56 @@ bool retryResyncWithoutClock()
                   "Resync must retry with existing buffers once the original rate returns");
 }
 
+bool recoverDuringTimingQuery()
+{
+    TestStream test;
+    if (!expect(test.open() && test.stream->start(test.error), "Could not start the fake ASIO stream"))
+        return false;
+    test.native.block(0, kSampleRateValid);
+    test.native.rate = 0.0;
+    test.native.callbacks->sampleRateDidChange(0.0);
+
+    std::promise<void> positionQueryEntered, resumePositionQuery;
+    auto entered = positionQueryEntered.get_future();
+    auto resume = resumePositionQuery.get_future();
+    test.native.positionQueryEntered = &positionQueryEntered;
+    test.native.resumePositionQuery = &resume;
+    std::thread callback([&] { test.native.callbacks->bufferSwitch(0, ASIOFalse); });
+    const bool paused = entered.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    bool recovered = false;
+    if (paused)
+    {
+        test.native.rate = 48000.0;
+        recovered = !test.stream->needsRestart();
+    }
+    resumePositionQuery.set_value();
+    callback.join();
+    test.native.positionQueryEntered = nullptr;
+    test.native.resumePositionQuery = nullptr;
+    if (!expect(paused && recovered && test.callbacks == 2 && test.position == 64,
+                "A rate poll during the timing query must recover that callback"))
+        return false;
+
+    test.native.block(900000, kSampleRateValid | kClockSourceChanged);
+    if (test.position != 128)
+        std::cerr << "The later clock switch reported frame " << test.position << '\n';
+    if (!expect(test.callbacks == 3 && test.position == 128,
+                "A callback admitted after polling must consume its recovery before a later source switch"))
+        return false;
+
+    test.native.callbacks->sampleRateDidChange(0.0);
+    if (!expect(!test.stream->needsRestart(), "The first clock recovery must succeed"))
+        return false;
+    test.loseClockDuringDelivery = true;
+    test.native.block(900064, kSampleRateValid);
+    test.native.rate = 48000.0;
+    if (!expect(!test.stream->needsRestart(), "The clock lost during delivery must recover separately"))
+        return false;
+    test.native.block(900256, kSampleRateValid | kClockSourceChanged);
+    return expect(test.callbacks == 5 && test.position == 384,
+                  "Finishing an older callback must preserve a newer clock loss and its elapsed frames");
+}
+
 bool sampleCounterOrigin()
 {
     TestStream test;
@@ -288,9 +360,10 @@ int testAsio()
     const bool recovery = clockAndResync();
     const bool stalePoll = staleRatePoll();
     const bool retry = retryResyncWithoutClock();
+    const bool timingRecovery = recoverDuringTimingQuery();
     const bool origin = sampleCounterOrigin();
     const bool reset = resetAndRate();
-    return timing && recovery && stalePoll && retry && origin && reset ? 0 : 1;
+    return timing && recovery && stalePoll && retry && timingRecovery && origin && reset ? 0 : 1;
 }
 
 } // namespace detail

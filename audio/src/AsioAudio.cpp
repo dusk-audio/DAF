@@ -882,7 +882,7 @@ private:
         }
     }
 
-    CallbackTime blockTime(const AsioTimeInfo* timing, uint64_t state) noexcept
+    CallbackTime blockTime(const AsioTimeInfo* timing, const uint64_t state) noexcept
     {
         AsioTimeInfo legacy{};
         if (timing == nullptr
@@ -911,8 +911,6 @@ private:
             if (elapsed <= std::numeric_limits<uint64_t>::max() - fSampleBase)
                 position = std::max(position, fSampleBase + elapsed);
         }
-        if ((state & (restartMask | clockLost | clockRecovery)) == clockRecovery)
-            fState.compare_exchange_strong(state, state & ~clockRecovery);
         fNextSample = position + std::min<uint64_t>(fInfo.bufferSize, std::numeric_limits<uint64_t>::max() - position);
 
         const uint64_t now = steadyNanoseconds();
@@ -948,7 +946,8 @@ private:
         }
 
         const CallbackTime time = blockTime(timing, fState.load());
-        if (fState.load() & (restartMask | clockLost))
+        uint64_t deliveryState = fState.load();
+        if (deliveryState & (restartMask | clockLost))
             silence(index);
         else
         {
@@ -957,6 +956,10 @@ private:
                 readSamples(fBuffers[in].buffers[index], fInputs.data() + static_cast<size_t>(in) * frames, frames, fFormats[in]);
             fCallback.process(fCallback.userData, fInputPointers.empty() ? nullptr : fInputPointers.data(),
                                fOutputPointers.empty() ? nullptr : fOutputPointers.data(), frames, time);
+            // Consume only the recovery that admitted this callback. A new
+            // clock notice during delivery needs its own recovery.
+            if (deliveryState & clockRecovery)
+                fState.compare_exchange_strong(deliveryState, deliveryState & ~clockRecovery);
             for (uint32_t out = 0; out < fInfo.outputChannels; ++out)
             {
                 const auto channel = static_cast<size_t>(out) + fInfo.inputChannels;

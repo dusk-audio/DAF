@@ -707,7 +707,7 @@ public:
     bool needsRestart() const noexcept override { return fNeedsRestart.load(std::memory_order_acquire); }
 
 private:
-    bool transfer(Pcm& pcm, const bool capture) noexcept
+    bool transfer(Pcm& pcm, const bool capture, uint64_t& blockTime) noexcept
     {
         snd_pcm_t* const handle = pcm.handle.get();
         const auto bytesPerFrame = pcm.hardwareChannels * pcm.sampleBytes;
@@ -721,6 +721,8 @@ private:
                 amount = snd_pcm_wait(handle, 20);
             else if (amount > 0)
             {
+                if (capture && !offset)
+                    blockTime = captureStartTime(static_cast<unsigned>(amount));
                 offset += static_cast<unsigned>(amount);
                 continue;
             }
@@ -743,7 +745,7 @@ private:
                 }
                 if (!fRunning.load(std::memory_order_acquire))
                     return false;
-                if (status >= 0)
+                if (status >= 0 && snd_pcm_state(handle) != SND_PCM_STATE_SUSPENDED)
                     continue; // Resume preserves the device buffer and this block's offset.
             }
 
@@ -758,6 +760,8 @@ private:
             // A capture prepare always invalidates an incomplete read.
             if (capture || suspended)
                 offset = 0;
+            if (capture)
+                blockTime = 0;
         }
         return offset == pcm.period;
     }
@@ -776,7 +780,7 @@ private:
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
     }
 
-    uint64_t captureStartTime() noexcept
+    uint64_t captureStartTime(const unsigned framesRead) noexcept
     {
         snd_htimestamp_t timestamp{};
         snd_pcm_uframes_t pending = 0;
@@ -793,7 +797,7 @@ private:
             pending = 0;
         }
         // Timestamp and unread count describe the same capture head position.
-        const uint64_t age = (static_cast<uint64_t>(pending) + fCapture.period) * 1000000000U /
+        const uint64_t age = (static_cast<uint64_t>(pending) + framesRead) * 1000000000U /
                              static_cast<unsigned>(fInfo.sampleRate);
         return now > age ? now - age : 0;
     }
@@ -814,9 +818,8 @@ private:
             uint64_t blockTime = 0;
             if (fCapture.handle)
             {
-                if (!transfer(fCapture, true))
+                if (!transfer(fCapture, true, blockTime))
                     break;
-                blockTime = captureStartTime();
                 for (unsigned sample = 0; sample < frames; ++sample)
                 {
                     const uint8_t* const row = fCapture.interleaved.data() +
@@ -847,7 +850,7 @@ private:
                     for (unsigned channel = 0; channel < fInfo.outputChannels; ++channel)
                         fPlayback.putSample(row + channel * fPlayback.sampleBytes, fOutput[channel][sample]);
                 }
-                if (!transfer(fPlayback, false))
+                if (!transfer(fPlayback, false, blockTime))
                     break;
                 updateDelay(fPlayback, fPlaybackDelay);
             }

@@ -33,6 +33,24 @@ constexpr uint32_t quantumLimit = 8192;
 constexpr uint32_t channelLimit = 256;
 constexpr int64_t timeoutNs = 2 * 1000 * 1000 * 1000LL;
 constexpr uint32_t invalidId = SPA_ID_INVALID;
+static_assert(quantumLimit * 2 <= UINT16_MAX, "PipeWire cycle frame counts must fit in the format snapshot");
+
+struct CycleFormat {
+    explicit CycleFormat(uint64_t packed) noexcept
+        : rate(static_cast<uint32_t>(packed >> 32)),
+          frames(static_cast<uint16_t>(packed >> 16)),
+          delay(static_cast<int32_t>(static_cast<uint16_t>(packed)) - static_cast<int32_t>(quantumLimit)) {}
+
+    static uint64_t pack(uint32_t rate, uint32_t frames, int32_t delay) noexcept
+    {
+        return (static_cast<uint64_t>(rate) << 32) | (static_cast<uint64_t>(frames) << 16) |
+               static_cast<uint32_t>(delay + static_cast<int32_t>(quantumLimit));
+    }
+
+    uint32_t rate;
+    uint32_t frames;
+    int32_t delay;
+};
 
 const char* property(const spa_dict* const props, const char* const key)
 {
@@ -535,15 +553,16 @@ public:
         StreamInfo result;
         result.inputChannels = fInputCount;
         result.outputChannels = fOutputCount;
-        const uint64_t format = fFormat.load(std::memory_order_acquire);
-        result.sampleRate = static_cast<uint32_t>(format >> 32);
-        result.bufferSize = static_cast<uint32_t>(format);
-        if (result.sampleRate > 0)
+        const CycleFormat format(fFormat.load(std::memory_order_acquire));
+        result.sampleRate = format.rate;
+        result.bufferSize = format.frames;
+        if (format.rate != 0)
         {
+            // The two latency counts share the same signed graph delay.
             result.inputLatency = fInputCount
-                ? fInputLatencyFrames.load(std::memory_order_relaxed) / result.sampleRate : 0.0;
+                ? (format.frames + std::max(0, format.delay)) / result.sampleRate : 0.0;
             result.outputLatency = fOutputCount
-                ? fOutputLatencyFrames.load(std::memory_order_relaxed) / result.sampleRate : 0.0;
+                ? (format.frames + std::max(0, -format.delay)) / result.sampleRate : 0.0;
         }
         return result;
     }
@@ -570,15 +589,14 @@ private:
         return needsRestart() || fState == PW_FILTER_STATE_ERROR || fState == PW_FILTER_STATE_UNCONNECTED;
     }
 
-    bool setForcedFormat(const bool active)
+    bool setActiveProperties(const bool active)
     {
-        if (!fRequestedRate && !fRequestedFrames)
-            return true;
         const std::string rate = std::to_string(active ? fRequestedRate : 0);
         const std::string frames = std::to_string(active ? fRequestedFrames : 0);
-        const spa_dict_item items[] = {{PW_KEY_NODE_FORCE_RATE, rate.c_str()},
+        const spa_dict_item items[] = {{PW_KEY_NODE_WANT_DRIVER, active ? "true" : "false"},
+                                       {PW_KEY_NODE_FORCE_RATE, rate.c_str()},
                                        {PW_KEY_NODE_FORCE_QUANTUM, frames.c_str()}};
-        const spa_dict properties = SPA_DICT_INIT_ARRAY(items);
+        const spa_dict properties = SPA_DICT_INIT(items, fRequestedRate || fRequestedFrames ? 3U : 1U);
         return pw_filter_update_properties(fFilter, nullptr, &properties) >= 0;
     }
 
@@ -598,7 +616,7 @@ private:
         if (!checkRoutes(error))
             return false;
         fActiveGraph = true;
-        if (!setForcedFormat(true) || pw_filter_set_active(fFilter, true) < 0)
+        if (!setActiveProperties(true) || pw_filter_set_active(fFilter, true) < 0)
             return Graph::fail(error, "cannot activate the filter");
         for (const auto& route : fRoutes)
             if (!link(route.first, route.second))
@@ -617,7 +635,7 @@ private:
         if (!fActiveGraph)
             return;
         fActiveGraph = false;
-        const bool unforced = setForcedFormat(false);
+        const bool propertiesCleared = setActiveProperties(false);
         // PipeWire 0.3.48's set_active() is a no-op. Removing the links
         // stops scheduling on that release and leaves the filter reusable.
         pw_filter_set_active(fFilter, false);
@@ -627,7 +645,7 @@ private:
         std::string error;
         if (!fGraph.sync(error) ||
             !fGraph.wait([&] { return fState != PW_FILTER_STATE_STREAMING; },
-                         "filter did not stop", error) || !unforced)
+                         "filter did not stop", error) || !propertiesCleared)
             fNeedsRestart.store(true, std::memory_order_release);
     }
 
@@ -640,11 +658,9 @@ private:
                 return Graph::fail(error, "audio filter is unavailable and must be reopened");
             if (fCycles.load(std::memory_order_acquire) != before)
             {
-                const uint64_t format = fFormat.load(std::memory_order_acquire);
-                const uint32_t rate = static_cast<uint32_t>(format >> 32);
-                const uint32_t frames = static_cast<uint32_t>(format);
-                if (rate && frames && (!fRequestedRate || rate == fRequestedRate) &&
-                    (!fRequestedFrames || frames == fRequestedFrames))
+                const CycleFormat format(fFormat.load(std::memory_order_acquire));
+                if (format.rate && format.frames && (!fRequestedRate || format.rate == fRequestedRate) &&
+                    (!fRequestedFrames || format.frames == fRequestedFrames))
                     return true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -812,11 +828,7 @@ private:
             const uint32_t rate = clock.rate.num ? clock.rate.denom / clock.rate.num : 0;
             const auto delay = std::max<int64_t>(-static_cast<int64_t>(quantumLimit),
                                                 std::min<int64_t>(clock.delay, quantumLimit));
-            fInputLatencyFrames.store(frames + static_cast<uint32_t>(std::max<int64_t>(0, delay)),
-                                      std::memory_order_relaxed);
-            fOutputLatencyFrames.store(frames + static_cast<uint32_t>(std::max<int64_t>(0, -delay)),
-                                       std::memory_order_relaxed);
-            fFormat.store((static_cast<uint64_t>(rate) << 32) | frames, std::memory_order_release);
+            fFormat.store(CycleFormat::pack(rate, frames, static_cast<int32_t>(delay)), std::memory_order_release);
             fCycles.fetch_add(1, std::memory_order_release);
 
             if ((state & enabled) && !fNeedsRestart.load(std::memory_order_relaxed))
@@ -852,7 +864,6 @@ private:
     uint32_t fInputCount = 0, fOutputCount = 0;
     uint32_t fRequestedRate = 0, fRequestedFrames = 0;
     std::atomic<unsigned> fRunning{0};
-    std::atomic<uint32_t> fInputLatencyFrames{0}, fOutputLatencyFrames{0};
     std::atomic<uint64_t> fFormat{0};
     std::atomic<uint64_t> fXruns{0};
     std::atomic<uint64_t> fCycles{0};
