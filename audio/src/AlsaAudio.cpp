@@ -450,6 +450,53 @@ void appendPeriodChoices(std::vector<unsigned>& periods, const Pcm& device,
         appendChoice(periods, static_cast<unsigned>(choice));
 }
 
+template<class Value, class Accept>
+bool findCommonSetting(const Pcm& input, const snd_pcm_hw_params_t* inBase,
+                       const Pcm& output, const snd_pcm_hw_params_t* outBase,
+                       const unsigned preferred, const unsigned maximum,
+                       int (*setMin)(snd_pcm_t*, snd_pcm_hw_params_t*, Value*, int*),
+                       int (*setFirst)(snd_pcm_t*, snd_pcm_hw_params_t*, Value*, int*),
+                       Accept accept)
+{
+    snd_pcm_hw_params_t* trial;
+    snd_pcm_hw_params_alloca(&trial);
+    const auto next = [&](const Pcm& device, const snd_pcm_hw_params_t* base,
+                          const unsigned lower, const unsigned upper) -> unsigned {
+        snd_pcm_hw_params_copy(trial, base);
+        Value candidate = lower;
+        int direction = 0;
+        if (setMin(device.handle.get(), trial, &candidate, &direction) < 0 ||
+            setFirst(device.handle.get(), trial, &candidate, &direction) < 0 ||
+            candidate < lower || candidate > upper || (candidate == upper && direction > 0))
+            return 0;
+        return static_cast<unsigned>(candidate) + (direction > 0 ? 1U : 0U);
+    };
+
+    // A different minimum rules out every setting below the larger minimum.
+    // Advance directly to that value, even if either PCM skips many integers.
+    const auto search = [&](unsigned lower, const unsigned upper) {
+        while (lower <= upper)
+        {
+            const unsigned in = next(input, inBase, lower, upper);
+            const unsigned out = next(output, outBase, lower, upper);
+            if (!in || !out)
+                return false;
+            if (in != out)
+            {
+                lower = std::max(in, out);
+                continue;
+            }
+            if (accept(in))
+                return true;
+            if (in == upper)
+                return false;
+            lower = in + 1;
+        }
+        return false;
+    };
+    return search(preferred, maximum) || search(1, preferred - 1);
+}
+
 class AlsaStream final : public Stream {
 public:
     explicit AlsaStream(Callback callback) : fCallback(callback) {}
@@ -476,6 +523,15 @@ public:
             !fCapture.prepareConfig(input, true, config.inputChannels, inBase, error))
             return false;
 
+        const auto tryFormat = [&](const unsigned candidateRate, const unsigned candidateFrames) {
+            if (!fPlayback.choose(outBase, outParams, candidateRate, candidateFrames) ||
+                !fCapture.choose(inBase, inParams, candidateRate, candidateFrames))
+                return false;
+            rate = candidateRate;
+            frames = candidateFrames;
+            return true;
+        };
+
         std::vector<unsigned> rates{rate};
         if (!config.sampleRate)
         {
@@ -496,17 +552,75 @@ public:
                     appendChoice(periods, candidate);
             }
             for (const unsigned candidateFrames : periods)
-                if (fPlayback.choose(outBase, outParams, candidateRate, candidateFrames) &&
-                    fCapture.choose(inBase, inParams, candidateRate, candidateFrames))
+                if (tryFormat(candidateRate, candidateFrames))
                 {
-                    rate = candidateRate;
-                    frames = candidateFrames;
                     selected = true;
                     break;
                 }
             if (selected)
                 break;
         }
+
+        if (!selected && fCapture.handle && fPlayback.handle)
+        {
+            if (!config.bufferSize)
+            {
+                snd_pcm_hw_params_t *inFixed, *outFixed;
+                snd_pcm_hw_params_alloca(&inFixed);
+                snd_pcm_hw_params_alloca(&outFixed);
+                const auto constrainRate = [](const Pcm& device, const snd_pcm_hw_params_t* base,
+                                              snd_pcm_hw_params_t* fixed, const unsigned candidateRate) {
+                    snd_pcm_hw_params_copy(fixed, base);
+                    return snd_pcm_hw_params_set_rate(device.handle.get(), fixed, candidateRate, 0) >= 0 &&
+                           snd_pcm_hw_params_set_period_size_integer(device.handle.get(), fixed) >= 0;
+                };
+                for (const unsigned candidateRate : rates)
+                {
+                    if (!constrainRate(fCapture, inBase, inFixed, candidateRate) ||
+                        !constrainRate(fPlayback, outBase, outFixed, candidateRate))
+                        continue;
+                    const auto tryPeriod = [&](const unsigned period) { return tryFormat(candidateRate, period); };
+                    if ((selected = findCommonSetting(fCapture, inFixed, fPlayback, outFixed, 256, maxFrames,
+                                                      snd_pcm_hw_params_set_period_size_min,
+                                                      snd_pcm_hw_params_set_period_size_first, tryPeriod)))
+                        break;
+                }
+            }
+            if (!selected && !config.sampleRate)
+            {
+                snd_pcm_hw_params_t *inAtPeriod, *outAtPeriod;
+                snd_pcm_hw_params_alloca(&inAtPeriod);
+                snd_pcm_hw_params_alloca(&outAtPeriod);
+                const auto searchRates = [&](const unsigned period) {
+                    snd_pcm_hw_params_copy(inAtPeriod, inBase);
+                    snd_pcm_hw_params_copy(outAtPeriod, outBase);
+                    if (snd_pcm_hw_params_set_period_size(fCapture.handle.get(), inAtPeriod, period, 0) < 0 ||
+                        snd_pcm_hw_params_set_period_size(fPlayback.handle.get(), outAtPeriod, period, 0) < 0)
+                        return false;
+                    const auto tryRate = [&](const unsigned candidateRate) { return tryFormat(candidateRate, period); };
+                    return findCommonSetting(fCapture, inAtPeriod, fPlayback, outAtPeriod,
+                                             48000, std::numeric_limits<unsigned>::max(),
+                                             snd_pcm_hw_params_set_rate_min, snd_pcm_hw_params_set_rate_first, tryRate);
+                };
+                if (config.bufferSize)
+                    selected = searchRates(frames);
+                else
+                {
+                    // Avoid searching the rate range of a period one PCM cannot use.
+                    snd_pcm_hw_params_t *inPeriods, *outPeriods;
+                    snd_pcm_hw_params_alloca(&inPeriods);
+                    snd_pcm_hw_params_alloca(&outPeriods);
+                    snd_pcm_hw_params_copy(inPeriods, inBase);
+                    snd_pcm_hw_params_copy(outPeriods, outBase);
+                    selected = snd_pcm_hw_params_set_period_size_integer(fCapture.handle.get(), inPeriods) >= 0 &&
+                               snd_pcm_hw_params_set_period_size_integer(fPlayback.handle.get(), outPeriods) >= 0 &&
+                               findCommonSetting(fCapture, inPeriods, fPlayback, outPeriods, 256, maxFrames,
+                                                 snd_pcm_hw_params_set_period_size_min,
+                                                 snd_pcm_hw_params_set_period_size_first, searchRates);
+                }
+            }
+        }
+
         if (!selected)
         {
             error = "ALSA PCMs do not share a supported rate and buffer size for the requested configuration";

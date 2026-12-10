@@ -53,6 +53,7 @@ struct Port {
     uint32_t order;
     bool output;
     std::string name;
+    uint64_t registration;
 };
 
 struct Node {
@@ -168,6 +169,14 @@ public:
             return a.order == b.order ? a.id < b.id : a.order < b.order;
         });
         return result;
+    }
+
+    bool hasPort(const Port& saved) const
+    {
+        // PipeWire can reuse a global ID after removing its port.
+        return std::any_of(fPorts.begin(), fPorts.end(), [&](const Port& port) {
+            return port.registration == saved.registration;
+        });
     }
 
     uint32_t findNode(const std::string& requested, const bool input) const
@@ -344,7 +353,7 @@ private:
             {
                 const char* const name = property(props, PW_KEY_PORT_NAME);
                 const uint32_t order = number(property(props, PW_KEY_PORT_ID), id);
-                graph.fPorts.push_back({node, id, order, output, *name ? name : channel});
+                graph.fPorts.push_back({node, id, order, output, *name ? name : channel, ++graph.fPortRegistration});
             }
         }
         else if (std::strcmp(type, PW_TYPE_INTERFACE_Metadata) == 0)
@@ -397,6 +406,7 @@ private:
     Metadata fDefaults, fSettings;
     std::string fDefaultSource, fDefaultSink;
     std::vector<Port> fPorts;
+    uint64_t fPortRegistration = 0;
     std::vector<Node> fNodes;
     std::vector<double> fRates;
     uint32_t fRate = 48000;
@@ -487,6 +497,8 @@ public:
                 return Graph::fail(error, "audio filter is unavailable and must be reopened");
             if (fRunning.load(std::memory_order_acquire) & enabled)
             {
+                if (!checkRoutes(error))
+                    return false;
                 error.clear();
                 return true;
             }
@@ -569,8 +581,21 @@ private:
         return pw_filter_update_properties(fFilter, nullptr, &properties) >= 0;
     }
 
+    bool checkRoutes(std::string& error)
+    {
+        for (const auto& route : fRoutes)
+            if (!fGraph.hasPort(route.first) || !fGraph.hasPort(route.second))
+            {
+                fNeedsRestart.store(true, std::memory_order_release);
+                return Graph::fail(error, "selected audio ports changed and the stream must be reopened");
+            }
+        return true;
+    }
+
     bool activate(std::string& error)
     {
+        if (!checkRoutes(error))
+            return false;
         fActiveGraph = true;
         if (!setForcedFormat(true) || pw_filter_set_active(fFilter, true) < 0)
             return Graph::fail(error, "cannot activate the filter");
@@ -580,6 +605,8 @@ private:
         if (!fGraph.sync(error) ||
             !fGraph.wait([&] { return fState == PW_FILTER_STATE_STREAMING || terminal(); },
                          "filter did not start", error))
+            return false;
+        if (!checkRoutes(error))
             return false;
         return !terminal() || Graph::fail(error, "filter failed to start");
     }
@@ -628,8 +655,7 @@ private:
         pw_properties* const props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio",
                                                         PW_KEY_MEDIA_ROLE, "Production",
                                                         PW_KEY_NODE_NAME, "DAF Audio",
-                                                        PW_KEY_NODE_AUTOCONNECT, "false",
-                                                        PW_KEY_NODE_WANT_DRIVER, "true", nullptr);
+                                                        PW_KEY_NODE_AUTOCONNECT, "false", nullptr);
         if (!props)
             return Graph::fail(error, "cannot allocate filter properties");
         fFilter = pw_filter_new(fGraph.core, "DAF Audio", props);
