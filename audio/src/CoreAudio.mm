@@ -103,6 +103,7 @@ SettingResult waitForSetting(AudioObjectID object, const AudioObjectPropertyAddr
 }
 
 enum class SettingPhase { Idle, WritePending, Applied, RollbackPending };
+enum class SettingObservation { Inactive, Watching, Observed };
 
 class SettingListener {
 public:
@@ -141,25 +142,15 @@ private:
 
 template<class T>
 struct SettingEvidence {
-    static constexpr uint64_t phaseMask = 3;
-    static constexpr uint64_t observedBit = 4;
-    static constexpr uint64_t revisionStep = 8;
-
-    void watch(SettingPhase phase) noexcept
-    {
-        const auto revision = (observation.load(std::memory_order_relaxed) & ~(revisionStep - 1)) + revisionStep;
-        observation.store(revision | static_cast<uint64_t>(phase), std::memory_order_release);
-    }
-
     bool observed() const noexcept
     {
-        return (observation.load(std::memory_order_acquire) & observedBit) != 0;
+        return observation.load(std::memory_order_acquire) == SettingObservation::Observed;
     }
 
     std::unique_ptr<const void, decltype(&CFRelease)> uid{nullptr, CFRelease};
     T previous{};
     T wanted{};
-    std::atomic<uint64_t> observation{0};
+    std::atomic<SettingObservation> observation{SettingObservation::Inactive};
 };
 
 template<class T>
@@ -170,7 +161,7 @@ struct SettingChange {
     {
         if (evidence)
         {
-            evidence->watch(SettingPhase::Idle);
+            evidence->observation.store(SettingObservation::Inactive, std::memory_order_release);
             evidence.reset();
         }
         phase = SettingPhase::Idle;
@@ -183,9 +174,8 @@ struct SettingChange {
             return;
         const auto state = evidence;
         listener.add(device, property, ^(UInt32 count, const AudioObjectPropertyAddress* changed) {
-            auto observation = state->observation.load(std::memory_order_acquire);
-            const auto stage = static_cast<SettingPhase>(observation & SettingEvidence<T>::phaseMask);
-            if (stage == SettingPhase::Idle || (observation & SettingEvidence<T>::observedBit))
+            auto observation = SettingObservation::Watching;
+            if (state->observation.load(std::memory_order_acquire) != observation)
                 return;
             for (UInt32 i = 0; i < count; ++i)
             {
@@ -200,9 +190,8 @@ struct SettingChange {
                 if (!activeUID || !CFEqual(activeUID.get(), state->uid.get()))
                     return;
                 T current{};
-                const bool rollingBack = stage == SettingPhase::RollbackPending;
-                if (read(device, property, current) && current == (rollingBack ? state->previous : state->wanted))
-                    state->observation.compare_exchange_strong(observation, observation | SettingEvidence<T>::observedBit);
+                if (read(device, property, current) && current == state->wanted)
+                    state->observation.compare_exchange_strong(observation, SettingObservation::Observed);
                 return;
             }
         });
@@ -211,7 +200,8 @@ struct SettingChange {
     bool settleBeforeOpen(AudioDeviceID device, const AudioObjectPropertyAddress& property) noexcept
     {
         SettingListener listener;
-        observe(device, property, listener);
+        if (phase == SettingPhase::WritePending)
+            observe(device, property, listener);
         return settle(device, property);
     }
 
@@ -235,30 +225,30 @@ struct SettingChange {
             return false;
         if (phase == SettingPhase::WritePending)
         {
-            if (current != evidence->wanted && !evidence->observed())
+            if (current != evidence->wanted)
             {
                 superseded |= current != evidence->previous;
-                return false;
+                // The listener may have observed the write after this read.
+                // Decide whether to restore it using a fresh value.
+                if (!evidence->observed() || !read(device, property, current))
+                    return false;
             }
             phase = SettingPhase::Applied;
+            evidence->observation.store(SettingObservation::Inactive, std::memory_order_release);
         }
 
         if (phase == SettingPhase::RollbackPending)
         {
-            if (current != evidence->previous && !evidence->observed())
+            if (current != evidence->previous)
                 return false;
         }
         else if (!superseded && evidence->previous > 0 && current == evidence->wanted)
         {
-            evidence->watch(SettingPhase::RollbackPending);
             if (!write(device, property, evidence->previous))
-            {
-                evidence->watch(SettingPhase::Idle);
                 return false;
-            }
             phase = SettingPhase::RollbackPending;
-            if ((!read(device, property, current) || current != evidence->previous) &&
-                !evidence->observed())
+            // Only a HAL read after the accepted rollback can confirm it.
+            if (!read(device, property, current) || current != evidence->previous)
                 return false;
         }
         clear();
@@ -352,7 +342,7 @@ public:
         }
         fChange.evidence->previous = previous;
         fChange.evidence->wanted = fWanted;
-        fChange.evidence->watch(SettingPhase::WritePending);
+        fChange.evidence->observation.store(SettingObservation::Watching, std::memory_order_release);
         if (!write(fDevice, fProperty, fWanted))
         {
             fChange.clear();
@@ -360,6 +350,8 @@ public:
         }
         const auto result = waitForSetting(fDevice, fProperty, previous, fWanted);
         fChange.phase = result == SettingResult::Applied ? SettingPhase::Applied : SettingPhase::WritePending;
+        if (fChange.phase == SettingPhase::Applied)
+            fChange.evidence->observation.store(SettingObservation::Inactive, std::memory_order_release);
         fChange.superseded = result == SettingResult::Superseded;
         return result == SettingResult::Applied;
     }
