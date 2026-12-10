@@ -180,6 +180,8 @@ int nativeAudio(const std::string& name, const Audio::Mode mode, const bool dupl
         }
         if (selected->outputChannels.empty())
             return fail("Could not determine the default render endpoint's channels for " + name);
+        if (selected->bufferSizeHintsAreEstimates && !selected->bufferSizes.empty())
+            return fail("The default render endpoint advertised its estimated buffer sizes as exact");
 
         Probe probe;
         Audio::StreamConfig config;

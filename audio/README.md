@@ -40,18 +40,22 @@ ID. The CMake target is `daf-audio-devices` when `DAF_EXAMPLES` is enabled.
   The first input open may return while macOS asks for permission. Retry after the permission decision.
   Separate input and output devices use a private aggregate device with the output clock.
 - WASAPI supports shared and exclusive event-driven audio. The available formats and buffer periods
-  depend on the endpoint and mode.
+  depend on the endpoint and mode. Exclusive buffer hints are estimates, with actual alignment
+  available in `Stream::info()` after opening the endpoint.
 - To build the optional ASIO backend, provide a local Steinberg SDK with
   `-DDAF_ASIO_SDK=/path/to/asiosdk` in CMake or `DAF_ASIO_SDK=/path/to/asiosdk` in Make. The SDK
   stays in its local directory. `showControlPanel()` opens the selected driver's panel on the
   control thread. Pass its native parent window when one is available. ASIO uses one driver per
-  stream. An empty ID selects the first driver in the native Windows registry view.
+  stream. An empty ID selects the first driver in the native Windows registry view. Restart after
+  a resync request. Close and reopen after a full driver reset or a format change.
 
 ## Validation
 
 The standalone test project runs the dummy backend on every platform. On macOS and Windows it
 also opens the default render endpoint, when available, and starts, stops and restarts with silence.
 Supplying an ASIO SDK to the Windows test build adds the same smoke test for its default driver.
+Without an SDK, the Windows test build compiles the ASIO backend against a test-only driver and
+exercises its callback and restart handling.
 
 ```sh
 cmake -S tests/audio-devices -B build/audio-tests

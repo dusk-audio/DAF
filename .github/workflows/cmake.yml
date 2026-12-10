@@ -330,6 +330,7 @@ jobs:
       working-directory: build
       run: cmake --build . --config "Release" -j 2
     - name: Test standalone audio devices
+      # The audio test project uses an in-process ASIO driver when the SDK path is empty.
       env:
         DAF_ASIO_SDK: ${{ vars.DAF_ASIO_SDK }}
       run: |

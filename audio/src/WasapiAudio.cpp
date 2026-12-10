@@ -204,6 +204,13 @@ void describeDevice(IAudioClient& client, const EDataFlow flow, const Format& mi
     info.preferredBufferSize = periods.preferred;
     info.minBufferSize = periods.minimum;
     info.maxBufferSize = periods.maximum;
+    if (mode == AUDCLNT_SHAREMODE_EXCLUSIVE)
+    {
+        // GetDevicePeriod reports scheduling intervals. An exclusive buffer's
+        // actual frame count is available only after initialization and alignment.
+        info.bufferSizeHintsAreEstimates = true;
+        return;
+    }
     if (periods.fundamental && (periods.maximum - periods.minimum) / periods.fundamental <= 1024)
     {
         for (uint64_t frames = periods.minimum; frames <= periods.maximum; frames += periods.fundamental)
@@ -586,16 +593,13 @@ struct NativeStream {
         return render ? output.audio->Start() : S_OK;
     }
 
-    void stop() noexcept
+    bool stop() noexcept
     {
-        if (output.audio)
-            output.audio->Stop();
-        if (input.audio)
-            input.audio->Stop();
-        if (output.audio)
-            output.audio->Reset();
-        if (input.audio)
-            input.audio->Reset();
+        const bool renderStopInvalidated = output.audio && output.audio->Stop() == AUDCLNT_E_DEVICE_INVALIDATED;
+        const bool captureStopInvalidated = input.audio && input.audio->Stop() == AUDCLNT_E_DEVICE_INVALIDATED;
+        const bool renderResetInvalidated = output.audio && output.audio->Reset() == AUDCLNT_E_DEVICE_INVALIDATED;
+        const bool captureResetInvalidated = input.audio && input.audio->Reset() == AUDCLNT_E_DEVICE_INVALIDATED;
+        return renderStopInvalidated || captureStopInvalidated || renderResetInvalidated || captureResetInvalidated;
     }
 
     HRESULT readCapture(std::atomic<uint64_t>& xruns) noexcept
@@ -663,7 +667,10 @@ struct NativeStream {
         const uint32_t frames = info.bufferSize;
         UINT64 devicePosition = 0, deviceQpc = 0;
         uint64_t firstSampleTime = clockTimeNs() + framesToNs(padding, rate);
-        if (clockFrequency && clock->GetPosition(&devicePosition, &deviceQpc) == S_OK && deviceQpc)
+        const HRESULT clockStatus = clockFrequency ? clock->GetPosition(&devicePosition, &deviceQpc) : S_FALSE;
+        if (clockStatus == AUDCLNT_E_DEVICE_INVALIDATED)
+            return clockStatus;
+        if (clockStatus == S_OK && deviceQpc)
         {
             const auto played = static_cast<uint64_t>(static_cast<long double>(devicePosition) * rate / clockFrequency);
             if (played > renderedFrames)
@@ -699,6 +706,22 @@ struct NativeStream {
             firstSampleTime += framesToNs(frames, rate);
         }
         return S_OK;
+    }
+
+    HRESULT processReadyBuffers(const bool captureReady, const bool renderReady, const Callback callback,
+                                std::atomic<uint64_t>& xruns) noexcept
+    {
+        if (captureReady)
+        {
+            const HRESULT status = readCapture(xruns);
+            if (status == AUDCLNT_E_BUFFER_ERROR)
+                ++xruns;
+            else if (FAILED(status))
+                return status;
+            else if (!render)
+                processCapture(callback, xruns);
+        }
+        return renderReady ? processRender(callback, xruns) : S_OK;
     }
 };
 
@@ -751,6 +774,7 @@ public:
     void stop() noexcept override { command(Command::Stop); }
     StreamInfo info() const noexcept override { return info_; }
     uint64_t xruns() const noexcept override { return xruns_.load(std::memory_order_relaxed); }
+    bool needsRestart() const noexcept override { return invalidated_.load(std::memory_order_acquire); }
 
 private:
     enum class Command { Start, Stop, Close };
@@ -767,6 +791,22 @@ private:
     {
         status_.store(status, std::memory_order_release);
         SetEvent(reply_.handle);
+    }
+    void stopNative(NativeStream& native, const HRESULT failure = S_OK) noexcept
+    {
+        if (failure == AUDCLNT_E_DEVICE_INVALIDATED)
+            invalidated_.store(true, std::memory_order_release);
+        if (native.stop())
+            invalidated_.store(true, std::memory_order_release);
+    }
+    HRESULT startNative(NativeStream& native) noexcept
+    {
+        if (needsRestart())
+            return AUDCLNT_E_DEVICE_INVALIDATED;
+        const HRESULT status = native.start();
+        if (FAILED(status))
+            stopNative(native, status);
+        return status;
     }
     void run() noexcept
     {
@@ -814,14 +854,12 @@ private:
                 status = S_OK;
                 if (next == Command::Start && !running)
                 {
-                    status = native.start();
+                    status = startNative(native);
                     running = SUCCEEDED(status);
-                    if (!running)
-                        native.stop();
                 }
                 else if (next != Command::Start && running)
                 {
-                    native.stop();
+                    stopNative(native);
                     running = false;
                 }
                 reply(status);
@@ -830,25 +868,23 @@ private:
             }
             else if (running)
             {
-                if (captureIndex && (ready == WAIT_OBJECT_0 + captureIndex ||
-                    (ready == WAIT_OBJECT_0 + renderIndex && WaitForSingleObject(native.input.ready.handle, 0) == WAIT_OBJECT_0)))
+                if (ready < WAIT_OBJECT_0 + count)
                 {
-                    status = native.readCapture(xruns_);
-                    if (SUCCEEDED(status) && !native.render)
-                        native.processCapture(callback_, xruns_);
+                    const bool renderReady = renderIndex && ready == WAIT_OBJECT_0 + renderIndex;
+                    const bool captureReady = captureIndex && (ready == WAIT_OBJECT_0 + captureIndex ||
+                        (renderReady && WaitForSingleObject(native.input.ready.handle, 0) == WAIT_OBJECT_0));
+                    status = native.processReadyBuffers(captureReady, renderReady, callback_, xruns_);
                 }
                 else
                 {
-                    status = ready < WAIT_OBJECT_0 + count ? S_OK : E_FAIL;
+                    status = E_FAIL;
                 }
-                if (SUCCEEDED(status) && renderIndex && ready == WAIT_OBJECT_0 + renderIndex)
-                    status = native.processRender(callback_, xruns_);
                 if (FAILED(status))
                 {
                     ++xruns_;
                     if (status != AUDCLNT_E_BUFFER_ERROR)
                     {
-                        native.stop();
+                        stopNative(native, status);
                         running = false;
                     }
                 }
@@ -865,6 +901,7 @@ private:
     std::atomic<HRESULT> status_{E_FAIL};
     std::atomic<Command> command_{Command::Stop};
     std::atomic<uint64_t> xruns_{0};
+    std::atomic<bool> invalidated_{false};
     std::mutex control_;
     std::thread thread_;
     StreamInfo info_;

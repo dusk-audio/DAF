@@ -22,6 +22,10 @@ namespace {
 
 constexpr unsigned maxChannels = 256;
 constexpr unsigned maxFrames = 65536;
+constexpr unsigned standardRates[] = {
+    48000, 44100, 96000, 88200, 192000, 176400, 32000, 22050, 16000, 8000, 352800, 384000
+};
+constexpr unsigned standardPeriods[] = {256, 128, 512, 64, 1024, 32, 2048, 4096, 8192};
 
 using PcmHandle = std::unique_ptr<snd_pcm_t, decltype(&snd_pcm_close)>;
 using CardHandle = std::unique_ptr<snd_ctl_t, decltype(&snd_ctl_close)>;
@@ -77,19 +81,20 @@ Capabilities probe(const std::string& id, const bool capture)
     if (maps)
         snd_pcm_free_chmaps(maps);
 
-    for (const unsigned rate : {8000U, 16000U, 22050U, 32000U, 44100U, 48000U, 88200U,
-                                96000U, 176400U, 192000U, 352800U, 384000U})
+    for (const unsigned rate : standardRates)
         if (snd_pcm_hw_params_test_rate(pcm.get(), params, rate, 0) >= 0)
             result.rates.push_back(rate);
+    std::sort(result.rates.begin(), result.rates.end());
 
     snd_pcm_uframes_t minimum = 0, maximum = 0;
     snd_pcm_hw_params_get_period_size_min(params, &minimum, nullptr);
     snd_pcm_hw_params_get_period_size_max(params, &maximum, nullptr);
     result.minimum = static_cast<uint32_t>(std::min<snd_pcm_uframes_t>(minimum, maxFrames));
     result.maximum = static_cast<uint32_t>(std::min<snd_pcm_uframes_t>(maximum, maxFrames));
-    for (const unsigned frames : {32U, 64U, 128U, 256U, 512U, 1024U, 2048U, 4096U, 8192U})
+    for (const unsigned frames : standardPeriods)
         if (snd_pcm_hw_params_test_period_size(pcm.get(), params, frames, 0) >= 0)
             result.sizes.push_back(frames);
+    std::sort(result.sizes.begin(), result.sizes.end());
     return result;
 }
 
@@ -206,8 +211,9 @@ std::vector<DeviceInfo> scanAlsa(const Mode mode, std::string& error)
     bool haveInput = false, haveOutput = false;
     for (DeviceInfo& info : devices)
     {
-        info.defaultInput = !haveInput && !info.inputChannels.empty();
-        info.defaultOutput = !haveOutput && !info.outputChannels.empty();
+        const bool eligible = mode == Mode::Exclusive || info.id == "default";
+        info.defaultInput = eligible && !haveInput && !info.inputChannels.empty();
+        info.defaultOutput = eligible && !haveOutput && !info.outputChannels.empty();
         haveInput |= info.defaultInput;
         haveOutput |= info.defaultOutput;
     }
@@ -249,31 +255,32 @@ struct Pcm {
     unsigned sampleBytes = 0;
     unsigned period = 0;
     unsigned capacity = 0;
+    bool captureTimestamp = false;
     std::vector<uint8_t> interleaved;
     std::vector<float> planar;
 
-    bool configure(const std::string& id, bool capture, unsigned requestedChannels, unsigned& rate,
-                   bool exactRate, unsigned& frames, bool exactFrames, std::string& error)
+    static bool fail(const char* operation, const std::string& id, const int status, std::string& error)
+    {
+        error = std::string("ALSA ") + operation + " for " + id + ": " + snd_strerror(status);
+        return false;
+    }
+
+    bool prepareConfig(const std::string& id, bool capture, unsigned requestedChannels,
+                       snd_pcm_hw_params_t* params, std::string& error)
     {
         if (requestedChannels == 0)
             return true;
 
         int status = 0;
         handle = openPcm(id, capture, status);
-        const auto failed = [&](const char* operation) {
-            error = std::string("ALSA ") + operation + " for " + id + ": " + snd_strerror(status);
-            return false;
-        };
         if (!handle)
-            return failed("open");
+            return fail("open", id, status, error);
 
         snd_pcm_t* const pcm = handle.get();
-        snd_pcm_hw_params_t* params;
-        snd_pcm_hw_params_alloca(&params);
         if ((status = snd_pcm_hw_params_any(pcm, params)) < 0 ||
             (status = snd_pcm_hw_params_set_access(pcm, params, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0 ||
             (status = snd_pcm_hw_params_set_channels_min(pcm, params, &requestedChannels)) < 0)
-            return failed("configure access and channels");
+            return fail("configure access and channels", id, status, error);
 
         constexpr snd_pcm_format_t formats[] = {
             SND_PCM_FORMAT_S32, SND_PCM_FORMAT_S16, SND_PCM_FORMAT_S24, SND_PCM_FORMAT_S24_3LE, SND_PCM_FORMAT_FLOAT
@@ -285,38 +292,44 @@ struct Pcm {
                 break;
             }
         if (format == SND_PCM_FORMAT_UNKNOWN)
-            return failed("select format");
+            return fail("select format", id, status, error);
 
         hardwareChannels = requestedChannels;
         if ((status = snd_pcm_hw_params_set_channels_near(pcm, params, &hardwareChannels)) < 0 ||
             hardwareChannels > maxChannels)
-        {
-            if (status >= 0)
-                status = -EINVAL;
-            return failed("select channel count");
-        }
+            return fail("select channel count", id, status < 0 ? status : -EINVAL, error);
+        return true;
+    }
 
-        const unsigned targetRate = rate;
-        snd_pcm_uframes_t targetFrames = frames;
-        snd_pcm_uframes_t actualFrames = targetFrames;
+    bool choose(const snd_pcm_hw_params_t* base, snd_pcm_hw_params_t* params,
+                const unsigned rate, const unsigned frames) const
+    {
+        if (!handle)
+            return true;
+        snd_pcm_hw_params_copy(params, base);
         unsigned periods = 3;
-        if ((status = snd_pcm_hw_params_set_rate_near(pcm, params, &rate, nullptr)) < 0 ||
-            (status = snd_pcm_hw_params_set_period_size_near(pcm, params, &actualFrames, nullptr)) < 0 ||
-            (status = snd_pcm_hw_params_set_periods_near(pcm, params, &periods, nullptr)) < 0 ||
-            (status = snd_pcm_hw_params(pcm, params)) < 0)
-            return failed("configure PCM");
+        return snd_pcm_hw_params_set_rate(handle.get(), params, rate, 0) >= 0 &&
+               snd_pcm_hw_params_set_period_size(handle.get(), params, frames, 0) >= 0 &&
+               snd_pcm_hw_params_set_periods_near(handle.get(), params, &periods, nullptr) >= 0;
+    }
 
-        snd_pcm_uframes_t buffer = 0;
+    bool commit(const std::string& id, bool capture, snd_pcm_hw_params_t* params,
+                const unsigned rate, const unsigned frames, std::string& error)
+    {
+        if (!handle)
+            return true;
+        snd_pcm_t* const pcm = handle.get();
+        int status = snd_pcm_hw_params(pcm, params);
+        if (status < 0)
+            return fail("configure PCM", id, status, error);
+        snd_pcm_uframes_t buffer = 0, actualFrames = 0;
+        unsigned actualRate = 0;
         if ((status = snd_pcm_get_params(pcm, &buffer, &actualFrames)) < 0 ||
-            (exactRate && targetRate != rate) || (exactFrames && targetFrames != actualFrames) ||
-            actualFrames == 0 || actualFrames > maxFrames || buffer > std::numeric_limits<unsigned>::max())
-        {
-            if (status >= 0)
-                status = -EINVAL;
-            return failed("negotiate sample rate and buffer size");
-        }
+            (status = snd_pcm_hw_params_get_rate(params, &actualRate, nullptr)) < 0 ||
+            actualRate != rate || actualFrames != frames || buffer > std::numeric_limits<unsigned>::max())
+            return fail("negotiate sample rate and buffer size", id, status < 0 ? status : -EINVAL, error);
 
-        period = frames = static_cast<unsigned>(actualFrames);
+        period = frames;
         capacity = static_cast<unsigned>(buffer);
         sampleBytes = static_cast<unsigned>(snd_pcm_format_physical_width(format)) / 8;
         snd_pcm_sw_params_t* software;
@@ -324,9 +337,19 @@ struct Pcm {
         if ((status = snd_pcm_sw_params_current(pcm, software)) < 0 ||
             (status = snd_pcm_sw_params_set_avail_min(pcm, software, period)) < 0 ||
             (status = snd_pcm_sw_params_set_start_threshold(pcm, software, capture ? 1 : period)) < 0 ||
-            (status = snd_pcm_sw_params_set_stop_threshold(pcm, software, buffer)) < 0 ||
-            (status = snd_pcm_sw_params(pcm, software)) < 0)
-            return failed("configure scheduling");
+            (status = snd_pcm_sw_params_set_stop_threshold(pcm, software, buffer)) < 0)
+            return fail("configure scheduling", id, status, error);
+
+        if (capture && snd_pcm_sw_params_set_tstamp_type(pcm, software, SND_PCM_TSTAMP_TYPE_MONOTONIC) >= 0 &&
+            snd_pcm_sw_params_set_tstamp_mode(pcm, software, SND_PCM_TSTAMP_ENABLE) >= 0 &&
+            snd_pcm_sw_params(pcm, software) >= 0)
+            captureTimestamp = true;
+        else
+        {
+            snd_pcm_sw_params_set_tstamp_mode(pcm, software, SND_PCM_TSTAMP_NONE);
+            if ((status = snd_pcm_sw_params(pcm, software)) < 0)
+                return fail("configure scheduling", id, status, error);
+        }
 
         interleaved.resize(static_cast<std::size_t>(period) * hardwareChannels * sampleBytes);
         return true;
@@ -390,6 +413,43 @@ struct Pcm {
     }
 };
 
+void appendChoice(std::vector<unsigned>& values, const unsigned choice)
+{
+    if (choice && std::find(values.begin(), values.end(), choice) == values.end())
+        values.push_back(choice);
+}
+
+void appendRateChoices(std::vector<unsigned>& rates, const Pcm& device,
+                       const snd_pcm_hw_params_t* base, const unsigned frames)
+{
+    if (!device.handle)
+        return;
+    snd_pcm_hw_params_t* trial;
+    snd_pcm_hw_params_alloca(&trial);
+    snd_pcm_hw_params_copy(trial, base);
+    if (frames && snd_pcm_hw_params_set_period_size(device.handle.get(), trial, frames, 0) < 0)
+        return;
+    unsigned choice = 48000;
+    if (snd_pcm_hw_params_set_rate_near(device.handle.get(), trial, &choice, nullptr) >= 0)
+        appendChoice(rates, choice);
+}
+
+void appendPeriodChoices(std::vector<unsigned>& periods, const Pcm& device,
+                         const snd_pcm_hw_params_t* base, const unsigned rate)
+{
+    if (!device.handle)
+        return;
+    snd_pcm_hw_params_t* trial;
+    snd_pcm_hw_params_alloca(&trial);
+    snd_pcm_hw_params_copy(trial, base);
+    if (snd_pcm_hw_params_set_rate(device.handle.get(), trial, rate, 0) < 0)
+        return;
+    snd_pcm_uframes_t choice = 256;
+    if (snd_pcm_hw_params_set_period_size_near(device.handle.get(), trial, &choice, nullptr) >= 0 &&
+        choice <= maxFrames)
+        appendChoice(periods, static_cast<unsigned>(choice));
+}
+
 class AlsaStream final : public Stream {
 public:
     explicit AlsaStream(Callback callback) : fCallback(callback) {}
@@ -407,10 +467,53 @@ public:
         }
         unsigned rate = config.sampleRate == 0 ? 48000U : static_cast<unsigned>(config.sampleRate);
         unsigned frames = config.bufferSize == 0 ? 256U : config.bufferSize;
-        if (!fPlayback.configure(output, false, config.outputChannels, rate, config.sampleRate != 0,
-                                 frames, config.bufferSize != 0, error) ||
-            !fCapture.configure(input, true, config.inputChannels, rate, config.sampleRate != 0 || fPlayback.handle,
-                                frames, config.bufferSize != 0 || fPlayback.handle, error))
+        snd_pcm_hw_params_t *inBase, *outBase, *inParams, *outParams;
+        snd_pcm_hw_params_alloca(&inBase);
+        snd_pcm_hw_params_alloca(&outBase);
+        snd_pcm_hw_params_alloca(&inParams);
+        snd_pcm_hw_params_alloca(&outParams);
+        if (!fPlayback.prepareConfig(output, false, config.outputChannels, outBase, error) ||
+            !fCapture.prepareConfig(input, true, config.inputChannels, inBase, error))
+            return false;
+
+        std::vector<unsigned> rates{rate};
+        if (!config.sampleRate)
+        {
+            appendRateChoices(rates, fPlayback, outBase, config.bufferSize);
+            appendRateChoices(rates, fCapture, inBase, config.bufferSize);
+            for (const auto candidate : standardRates)
+                appendChoice(rates, candidate);
+        }
+        bool selected = false;
+        for (const unsigned candidateRate : rates)
+        {
+            std::vector<unsigned> periods{frames};
+            if (!config.bufferSize)
+            {
+                appendPeriodChoices(periods, fPlayback, outBase, candidateRate);
+                appendPeriodChoices(periods, fCapture, inBase, candidateRate);
+                for (const auto candidate : standardPeriods)
+                    appendChoice(periods, candidate);
+            }
+            for (const unsigned candidateFrames : periods)
+                if (fPlayback.choose(outBase, outParams, candidateRate, candidateFrames) &&
+                    fCapture.choose(inBase, inParams, candidateRate, candidateFrames))
+                {
+                    rate = candidateRate;
+                    frames = candidateFrames;
+                    selected = true;
+                    break;
+                }
+            if (selected)
+                break;
+        }
+        if (!selected)
+        {
+            error = "ALSA PCMs do not share a supported rate and buffer size for the requested configuration";
+            return false;
+        }
+        if (!fPlayback.commit(output, false, outParams, rate, frames, error) ||
+            !fCapture.commit(input, true, inParams, rate, frames, error))
             return false;
 
         fInfo.inputChannels = config.inputChannels;
@@ -433,6 +536,11 @@ public:
 
     bool start(std::string& error) override
     {
+        if (needsRestart())
+        {
+            error = "ALSA stream stopped after a device failure and must be reopened";
+            return false;
+        }
         if (fRunning.load(std::memory_order_acquire))
         {
             error.clear();
@@ -482,6 +590,7 @@ public:
     }
 
     uint64_t xruns() const noexcept override { return fXruns.load(std::memory_order_relaxed); }
+    bool needsRestart() const noexcept override { return fNeedsRestart.load(std::memory_order_acquire); }
 
 private:
     bool transfer(Pcm& pcm, const bool capture) noexcept
@@ -507,8 +616,12 @@ private:
             fXruns.fetch_add(1, std::memory_order_relaxed);
             if ((amount != -EPIPE && amount != -ESTRPIPE) || snd_pcm_prepare(handle) < 0 ||
                 (capture && snd_pcm_start(handle) < 0))
+            {
+                fNeedsRestart.store(true, std::memory_order_release);
                 return false;
-            offset = 0;
+            }
+            if (capture)
+                offset = 0;
         }
         return offset == pcm.period;
     }
@@ -521,6 +634,34 @@ private:
                         std::memory_order_relaxed);
     }
 
+    static uint64_t monotonicNow() noexcept
+    {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+    }
+
+    uint64_t captureStartTime() noexcept
+    {
+        snd_htimestamp_t timestamp{};
+        snd_pcm_uframes_t pending = 0;
+        uint64_t now;
+        if (fCapture.captureTimestamp && snd_pcm_htimestamp(fCapture.handle.get(), &pending, &timestamp) >= 0 &&
+            (timestamp.tv_sec > 0 || timestamp.tv_nsec > 0))
+        {
+            now = static_cast<uint64_t>(timestamp.tv_sec) * 1000000000U + static_cast<uint64_t>(timestamp.tv_nsec);
+            pending = std::min<snd_pcm_uframes_t>(pending, fCapture.capacity);
+        }
+        else
+        {
+            now = monotonicNow();
+            pending = 0;
+        }
+        // Timestamp and unread count describe the same capture head position.
+        const uint64_t age = (static_cast<uint64_t>(pending) + fCapture.period) * 1000000000U /
+                             static_cast<unsigned>(fInfo.sampleRate);
+        return now > age ? now - age : 0;
+    }
+
     void run() noexcept
     {
         sched_param priority{};
@@ -528,15 +669,18 @@ private:
         pthread_setschedparam(pthread_self(), SCHED_FIFO, &priority);
 
         uint64_t position = 0;
+        uint64_t previousTime = 0;
         const unsigned frames = fInfo.bufferSize;
         fCaptureDelay.store(fCapture.period, std::memory_order_relaxed);
         fPlaybackDelay.store(fPlayback.period, std::memory_order_relaxed);
         while (fRunning.load(std::memory_order_acquire))
         {
+            uint64_t blockTime = 0;
             if (fCapture.handle)
             {
                 if (!transfer(fCapture, true))
                     break;
+                blockTime = captureStartTime();
                 for (unsigned sample = 0; sample < frames; ++sample)
                 {
                     const uint8_t* const row = fCapture.interleaved.data() +
@@ -551,9 +695,8 @@ private:
                 break;
 
             std::fill(fPlayback.planar.begin(), fPlayback.planar.end(), 0.0f);
-            const auto now = std::chrono::steady_clock::now().time_since_epoch();
-            const CallbackTime time{static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count()),
-                                    position};
+            previousTime = std::max(previousTime, fCapture.handle ? blockTime : monotonicNow());
+            const CallbackTime time{previousTime, position};
             fCallback.process(fCallback.userData, fInput.empty() ? nullptr : fInput.data(),
                               fOutput.empty() ? nullptr : fOutput.data(), frames, time);
             position += frames;
@@ -584,6 +727,7 @@ private:
     std::atomic<unsigned> fCaptureDelay{0}, fPlaybackDelay{0};
     std::atomic<uint64_t> fXruns{0};
     std::atomic<bool> fRunning{false};
+    std::atomic<bool> fNeedsRestart{false};
     std::thread fWorker;
 };
 
@@ -618,7 +762,14 @@ protected:
     {
         std::string input = config.inputDevice;
         std::string output = config.outputDevice;
-        if ((config.inputChannels != 0 && input.empty()) || (config.outputChannels != 0 && output.empty()))
+        if (config.mode == Mode::Shared)
+        {
+            if (input.empty())
+                input = "default";
+            if (output.empty())
+                output = "default";
+        }
+        else if ((config.inputChannels != 0 && input.empty()) || (config.outputChannels != 0 && output.empty()))
         {
             for (const DeviceInfo& info : scanAlsa(config.mode, error))
             {

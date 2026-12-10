@@ -243,6 +243,7 @@ public:
 
     pw_thread_loop* loop = nullptr;
     pw_core* core = nullptr;
+    std::atomic<bool> failed{false};
 
 private:
     struct Metadata {
@@ -383,6 +384,7 @@ private:
     {
         Graph& graph = *static_cast<Graph*>(data);
         graph.fError = message ? message : "graph error";
+        graph.failed.store(true, std::memory_order_release);
         pw_thread_loop_signal(graph.loop, false);
     }
 
@@ -415,8 +417,6 @@ public:
         if (fFilter)
         {
             const LoopLock lock(fGraph.loop);
-            for (pw_proxy* const link : fLinks)
-                pw_proxy_destroy(link);
             spa_hook_remove(&fFilterHook);
             pw_filter_destroy(fFilter);
         }
@@ -435,6 +435,8 @@ public:
 
         fInputCount = config.inputChannels;
         fOutputCount = config.outputChannels;
+        fRequestedRate = static_cast<uint32_t>(config.sampleRate);
+        fRequestedFrames = config.bufferSize;
         fInput.resize(fInputCount);
         fOutput.resize(fOutputCount);
         fInputBuffers.resize(fInputCount);
@@ -452,7 +454,7 @@ public:
             const auto playback = fGraph.ports(sink, false);
             if (capture.size() < fInputCount || playback.size() < fOutputCount)
                 return Graph::fail(error, "selected device lacks the requested channels");
-            if (!createFilter(config, error) || !fGraph.sync(error))
+            if (!createFilter(error) || !fGraph.sync(error))
                 return false;
 
             const uint32_t node = pw_filter_get_node_id(fFilter);
@@ -461,48 +463,44 @@ public:
             if (filterIn.size() != fInputCount || filterOut.size() != fOutputCount)
                 return Graph::fail(error, "filter ports were not registered");
             for (std::size_t i = 0; i < filterOut.size(); ++i)
-                if (!link(filterOut[i], playback[i]))
-                    return Graph::fail(error, "cannot link playback port");
+                fRoutes.emplace_back(filterOut[i], playback[i]);
             for (std::size_t i = 0; i < filterIn.size(); ++i)
-                if (!link(capture[i], filterIn[i]))
-                    return Graph::fail(error, "cannot link capture port");
-            if (!fGraph.sync(error) || !fGraph.wait([&] { return fState == PW_FILTER_STATE_STREAMING ||
-                                                               fState == PW_FILTER_STATE_ERROR; },
-                                                     "filter did not start", error))
+                fRoutes.emplace_back(capture[i], filterIn[i]);
+            if (!activate(error))
                 return false;
-            if (fState == PW_FILTER_STATE_ERROR)
-                return Graph::fail(error, "filter failed to start");
         }
-
-        // Setting a requested graph rate or period can take several cycles.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        do
-        {
-            const uint32_t rate = fRate.load(std::memory_order_relaxed);
-            const uint32_t frames = fFrames.load(std::memory_order_relaxed);
-            if (rate && frames && (!config.sampleRate || rate == config.sampleRate) &&
-                (!config.bufferSize || frames == config.bufferSize))
-            {
-                stop();
-                error.clear();
-                return true;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        } while (std::chrono::steady_clock::now() < deadline);
-        return Graph::fail(error, "graph did not adopt the requested rate and buffer size");
+        if (!waitForFormat(0, error))
+            return false;
+        stop();
+        if (needsRestart())
+            return Graph::fail(error, "cannot deactivate the filter after negotiation");
+        error.clear();
+        return true;
     }
 
     bool start(std::string& error) override
     {
-        const LoopLock lock(fGraph.loop);
-        if (fRunning.load(std::memory_order_acquire) & enabled)
+        const uint64_t before = fCycles.load(std::memory_order_acquire);
         {
-            error.clear();
-            return true;
+            const LoopLock lock(fGraph.loop);
+            if (terminal())
+                return Graph::fail(error, "audio filter is unavailable and must be reopened");
+            if (fRunning.load(std::memory_order_acquire) & enabled)
+            {
+                error.clear();
+                return true;
+            }
+            if (!activate(error))
+            {
+                deactivate();
+                return false;
+            }
         }
-        if (fState == PW_FILTER_STATE_ERROR || fState == PW_FILTER_STATE_UNCONNECTED ||
-            pw_filter_set_active(fFilter, true) < 0)
-            return Graph::fail(error, "cannot activate the filter");
+        if (!waitForFormat(before, error))
+        {
+            stop();
+            return false;
+        }
         fPosition = 0;
         fRunning.fetch_or(enabled, std::memory_order_release);
         error.clear();
@@ -515,7 +513,7 @@ public:
         if (fFilter)
         {
             const LoopLock lock(fGraph.loop);
-            pw_filter_set_active(fFilter, false);
+            deactivate();
         }
         waitForCycle();
     }
@@ -538,6 +536,10 @@ public:
     }
 
     uint64_t xruns() const noexcept override { return fXruns.load(std::memory_order_relaxed); }
+    bool needsRestart() const noexcept override
+    {
+        return fNeedsRestart.load(std::memory_order_acquire) || fGraph.failed.load(std::memory_order_acquire);
+    }
 
 private:
     static constexpr unsigned enabled = 1;
@@ -550,7 +552,78 @@ private:
             std::this_thread::yield();
     }
 
-    bool createFilter(const StreamConfig& config, std::string& error)
+    bool terminal() const noexcept
+    {
+        return needsRestart() || fState == PW_FILTER_STATE_ERROR || fState == PW_FILTER_STATE_UNCONNECTED;
+    }
+
+    bool setForcedFormat(const bool active)
+    {
+        if (!fRequestedRate && !fRequestedFrames)
+            return true;
+        const std::string rate = std::to_string(active ? fRequestedRate : 0);
+        const std::string frames = std::to_string(active ? fRequestedFrames : 0);
+        const spa_dict_item items[] = {{PW_KEY_NODE_FORCE_RATE, rate.c_str()},
+                                       {PW_KEY_NODE_FORCE_QUANTUM, frames.c_str()}};
+        const spa_dict properties = SPA_DICT_INIT_ARRAY(items);
+        return pw_filter_update_properties(fFilter, nullptr, &properties) >= 0;
+    }
+
+    bool activate(std::string& error)
+    {
+        fActiveGraph = true;
+        if (!setForcedFormat(true) || pw_filter_set_active(fFilter, true) < 0)
+            return Graph::fail(error, "cannot activate the filter");
+        for (const auto& route : fRoutes)
+            if (!link(route.first, route.second))
+                return Graph::fail(error, "cannot link the requested audio port");
+        if (!fGraph.sync(error) ||
+            !fGraph.wait([&] { return fState == PW_FILTER_STATE_STREAMING || terminal(); },
+                         "filter did not start", error))
+            return false;
+        return !terminal() || Graph::fail(error, "filter failed to start");
+    }
+
+    void deactivate()
+    {
+        if (!fActiveGraph)
+            return;
+        fActiveGraph = false;
+        const bool unforced = setForcedFormat(false);
+        // PipeWire 0.3.48's set_active() is a no-op. Removing the links
+        // stops scheduling on that release and leaves the filter reusable.
+        pw_filter_set_active(fFilter, false);
+        for (pw_proxy* const proxy : fLinks)
+            pw_proxy_destroy(proxy);
+        fLinks.clear();
+        std::string error;
+        if (!fGraph.sync(error) ||
+            !fGraph.wait([&] { return fState != PW_FILTER_STATE_STREAMING; },
+                         "filter did not stop", error) || !unforced)
+            fNeedsRestart.store(true, std::memory_order_release);
+    }
+
+    bool waitForFormat(const uint64_t before, std::string& error)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        do
+        {
+            if (needsRestart())
+                return Graph::fail(error, "audio filter is unavailable and must be reopened");
+            if (fCycles.load(std::memory_order_acquire) != before)
+            {
+                const uint32_t rate = fRate.load(std::memory_order_relaxed);
+                const uint32_t frames = fFrames.load(std::memory_order_relaxed);
+                if (rate && frames && (!fRequestedRate || rate == fRequestedRate) &&
+                    (!fRequestedFrames || frames == fRequestedFrames))
+                    return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return Graph::fail(error, "graph did not adopt the requested rate and buffer size");
+    }
+
+    bool createFilter(std::string& error)
     {
         pw_properties* const props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio",
                                                         PW_KEY_MEDIA_ROLE, "Production",
@@ -559,10 +632,6 @@ private:
                                                         PW_KEY_NODE_WANT_DRIVER, "true", nullptr);
         if (!props)
             return Graph::fail(error, "cannot allocate filter properties");
-        if (config.sampleRate)
-            pw_properties_setf(props, PW_KEY_NODE_FORCE_RATE, "%u", static_cast<unsigned>(config.sampleRate));
-        if (config.bufferSize)
-            pw_properties_setf(props, PW_KEY_NODE_FORCE_QUANTUM, "%u", config.bufferSize);
         fFilter = pw_filter_new(fGraph.core, "DAF Audio", props);
         if (!fFilter)
             return Graph::fail(error, "cannot create the audio filter");
@@ -626,6 +695,9 @@ private:
     {
         auto& stream = *static_cast<PipeWireStream*>(data);
         stream.fState = state;
+        if (state == PW_FILTER_STATE_ERROR ||
+            (state == PW_FILTER_STATE_UNCONNECTED && !stream.fRoutes.empty()))
+            stream.fNeedsRestart.store(true, std::memory_order_release);
         pw_thread_loop_signal(stream.fGraph.loop, false);
     }
 
@@ -671,7 +743,7 @@ private:
 
     void cycle(const spa_io_clock& clock) noexcept
     {
-        if (!clock.duration || clock.duration > UINT32_MAX)
+        if (!clock.duration)
             return;
         const unsigned state = fRunning.fetch_or(processing, std::memory_order_acq_rel);
         if (state & closing)
@@ -683,8 +755,10 @@ private:
         if (recovering && !fRecovering)
             fXruns.fetch_add(1, std::memory_order_relaxed);
         fRecovering = recovering;
-        const uint32_t frames = static_cast<uint32_t>(clock.duration);
-        const bool usable = frames <= quantumLimit;
+        const uint32_t frames = static_cast<uint32_t>(std::min<uint64_t>(clock.duration, UINT32_MAX));
+        const bool usable = clock.duration <= quantumLimit;
+        if (!usable && (state & enabled))
+            fNeedsRestart.store(true, std::memory_order_release);
         bool missingBuffers = false;
 
         for (std::size_t i = 0; i < fOutputPorts.size(); ++i)
@@ -716,8 +790,9 @@ private:
                                        std::memory_order_relaxed);
             fRate.store(rate, std::memory_order_relaxed);
             fFrames.store(frames, std::memory_order_relaxed);
+            fCycles.fetch_add(1, std::memory_order_release);
 
-            if (state & enabled)
+            if ((state & enabled) && !fNeedsRestart.load(std::memory_order_relaxed))
             {
                 const CallbackTime time{clock.nsec, fPosition};
                 fCallback.process(fCallback.userData, fInput.empty() ? nullptr : fInput.data(),
@@ -740,6 +815,7 @@ private:
     pw_filter* fFilter = nullptr;
     pw_filter_state fState = PW_FILTER_STATE_UNCONNECTED;
     spa_hook fFilterHook{};
+    std::vector<std::pair<Port, Port>> fRoutes;
     std::vector<pw_proxy*> fLinks;
     std::vector<void*> fInputPorts, fOutputPorts;
     std::vector<pw_buffer*> fInputBuffers, fOutputBuffers;
@@ -747,10 +823,14 @@ private:
     std::vector<float*> fOutput;
     std::vector<float> fSilence, fDiscard;
     uint32_t fInputCount = 0, fOutputCount = 0;
+    uint32_t fRequestedRate = 0, fRequestedFrames = 0;
     std::atomic<unsigned> fRunning{0};
     std::atomic<uint32_t> fRate{0}, fFrames{0}, fInputLatencyFrames{0}, fOutputLatencyFrames{0};
     std::atomic<uint64_t> fXruns{0};
+    std::atomic<uint64_t> fCycles{0};
+    std::atomic<bool> fNeedsRestart{false};
     uint64_t fPosition = 0;
+    bool fActiveGraph = false;
     bool fRecovering = false;
 };
 

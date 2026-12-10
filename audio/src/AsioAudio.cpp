@@ -7,6 +7,7 @@
 # define NOMINMAX
 #endif
 #include <windows.h>
+#include <mmsystem.h>
 #include <objbase.h>
 #include <iasiodrv.h>
 
@@ -501,6 +502,29 @@ uint64_t timestampValue(const T& value) noexcept
 #endif
 }
 
+// The Windows ASIO clock is timeGetTime() in nanoseconds. Pair it with the
+// steady clock before starting the driver so callback scheduling delay does
+// not become part of the conversion.
+constexpr uint64_t tickNanoseconds = 1000000;
+constexpr uint64_t tickWrap = (uint64_t{1} << 32) * tickNanoseconds;
+
+uint64_t steadyNanoseconds() noexcept
+{
+    using namespace std::chrono;
+    return static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+uint64_t asioHostTime(uint64_t driverTime, uint64_t now, uint64_t anchor, uint64_t anchorTick) noexcept
+{
+    // Use the nearest timer era, including around the 32-bit millisecond wrap.
+    const uint64_t elapsed = now >= anchor ? now - anchor : 0;
+    const uint64_t currentTick = (anchorTick + elapsed % tickWrap) % tickWrap;
+    const uint64_t ahead = (driverTime % tickWrap + tickWrap - currentTick) % tickWrap;
+    if (ahead <= tickWrap / 2)
+        return now + std::min(ahead, std::numeric_limits<uint64_t>::max() - now);
+    return now - std::min(tickWrap - ahead, now);
+}
+
 class AsioStream final : public Stream {
 public:
     AsioStream(std::shared_ptr<Driver> driver, DriverRegistration registration, const StreamConfig& config, Callback cb)
@@ -615,7 +639,8 @@ public:
 
     bool start(std::string& error) override
     {
-        if (fNeedsRestart.load())
+        checkClock();
+        if (fRestart.load())
         {
             if (fDriver->panelOpen())
             {
@@ -623,33 +648,54 @@ public:
                 return false;
             }
             stop();
-            dispose();
-            fNeedsRestart.store(false);
-            fDriver->unload();
-            if (!fDriver->load(fRegistration, nullptr, error) || !prepare(error))
+            // Resync restarts the engine with the existing driver and buffers.
+            // A full reset must be a separate close and open on the control
+            // thread, never an unload triggered by the reset notification here.
+            if (fRestart.fetch_and(~resync) & reopen)
             {
-                fNeedsRestart.store(true);
-                dispose();
-                fDriver->unload();
+                error = "ASIO driver requested a reset. Close and reopen the stream";
+                return false;
+            }
+            double rate = 0.0;
+            BufferRange range;
+            IASIO& driver = *fDriver->get();
+            if (!currentRate(driver, rate) || rate != fInfo.sampleRate || !range.read(driver) ||
+                !range.includes(static_cast<long>(fInfo.bufferSize)) ||
+                (!fConfig.bufferSize && static_cast<uint32_t>(range.preferred) != fInfo.bufferSize))
+            {
+                requestRestart(reopen);
+                error = "ASIO format changed. Close and reopen the stream";
                 return false;
             }
         }
         if (!fStarted)
         {
+            if (fRestart.load() & reopen)
+            {
+                error = "ASIO format changed. Close and reopen the stream";
+                return false;
+            }
             silence(0);
             silence(1);
             fNextSample = 0;
             fHaveSampleTime = false;
-            fHaveHostTime = false;
             fLastHostTime = 0;
+            const uint64_t before = steadyNanoseconds();
+            fHostAnchorTick = static_cast<uint64_t>(timeGetTime()) * tickNanoseconds;
+            fHostAnchor = before + (steadyNanoseconds() - before) / 2;
             fAccepting.store(true);
             const auto status = fDriver->get()->start();
-            if (status != ASE_OK)
+            if (status != ASE_OK || fRestart.load())
             {
                 fAccepting.store(false);
                 fDriver->get()->stop();
                 waitForCallbacks();
-                error = "ASIO driver could not start (" + std::to_string(status) + ")";
+                if (status != ASE_OK)
+                    error = "ASIO driver could not start (" + std::to_string(status) + ")";
+                else if (fRestart.load() & reopen)
+                    error = "ASIO driver requested a reset during start. Close and reopen the stream";
+                else
+                    error = "ASIO driver requested resynchronization during start. Retry start on the control thread";
                 return false;
             }
             fStarted = true;
@@ -682,7 +728,11 @@ public:
         return result;
     }
 
-    bool needsRestart() const noexcept override { return fNeedsRestart.load(); }
+    bool needsRestart() const noexcept override
+    {
+        checkClock();
+        return fRestart.load() != 0;
+    }
     uint64_t xruns() const noexcept override { return fOverruns.load(std::memory_order_relaxed); }
 
     std::shared_ptr<Driver> driverFor(const std::string& id) const
@@ -691,6 +741,8 @@ public:
     }
 
 private:
+    enum Restart : unsigned { resync = 1, reopen = 2 };
+
     static void waitForCallbacks() noexcept
     {
         while (callbackReaders.load() != 0)
@@ -707,10 +759,28 @@ private:
         fBuffersAttempted = false;
     }
 
-    void requestRestart() noexcept
+    void requestRestart(Restart reason) const noexcept
     {
-        if (!fNeedsRestart.exchange(true))
+        if (!(fRestart.fetch_or(reason) & reason))
             deviceRevision.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void updateSampleRate(double rate) const noexcept
+    {
+        const bool known = rate > 0.0 && std::isfinite(rate);
+        if (known && rate != fConfiguredRate.load(std::memory_order_relaxed))
+            requestRestart(reopen);
+        fClockLost.store(!known);
+    }
+
+    void checkClock() const noexcept
+    {
+        // Legacy callbacks may have no valid rate in their timing data.
+        // Check the native rate from the control thread while it is unknown.
+        double rate = 0.0;
+        if (fClockLost.load() && !(fRestart.load() & reopen) && !fDriver->panelOpen() &&
+            currentRate(*fDriver->get(), rate))
+            updateSampleRate(rate);
     }
 
     static void onBufferSwitch(long index, ASIOBool) noexcept
@@ -732,8 +802,7 @@ private:
     {
         CallbackReader guard;
         if (auto* stream = guard.stream)
-            if (rate != stream->fConfiguredRate.load(std::memory_order_relaxed))
-                stream->requestRestart();
+            stream->updateSampleRate(rate);
     }
 
     static long onMessage(long selector, long value, void*, double*) noexcept
@@ -766,10 +835,10 @@ private:
         {
         case kAsioResyncRequest:
             stream->fOverruns.fetch_add(1, std::memory_order_relaxed);
-            stream->requestRestart();
+            stream->requestRestart(resync);
             return 1;
         case kAsioResetRequest:
-            stream->requestRestart();
+            stream->requestRestart(reopen);
             return 1;
         case kAsioLatenciesChanged:
             deviceRevision.fetch_add(1, std::memory_order_relaxed);
@@ -796,35 +865,23 @@ private:
         if (timing != nullptr && (timing->flags & kSamplePositionValid))
         {
             const uint64_t raw = timestampValue(timing->samplePosition);
-            if (!fHaveSampleTime || raw < fSampleOrigin || raw - fSampleOrigin < position - fSampleBase)
+            if (!fHaveSampleTime || raw < fLastDriverSample)
             {
                 fSampleOrigin = raw;
                 fSampleBase = position;
                 fHaveSampleTime = true;
             }
+            fLastDriverSample = raw;
             const uint64_t elapsed = raw - fSampleOrigin;
-            if (elapsed <= std::numeric_limits<uint64_t>::max() - fSampleBase - fInfo.bufferSize)
-                position = fSampleBase + elapsed;
+            if (elapsed <= std::numeric_limits<uint64_t>::max() - fSampleBase)
+                position = std::max(position, fSampleBase + elapsed);
         }
         fNextSample = position + std::min<uint64_t>(fInfo.bufferSize, std::numeric_limits<uint64_t>::max() - position);
 
-        using namespace std::chrono;
-        uint64_t host = static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+        const uint64_t now = steadyNanoseconds();
+        uint64_t host = now;
         if (timing != nullptr && (timing->flags & kSystemTimeValid))
-        {
-            const uint64_t raw = timestampValue(timing->systemTime);
-            if (!fHaveHostTime || raw < fLastDriverHostTime)
-            {
-                // Map the device's epoch to the host clock, including timeGetTime wraparound.
-                fDriverHostOrigin = raw;
-                fHostOrigin = host;
-                fHaveHostTime = true;
-            }
-            fLastDriverHostTime = raw;
-            const uint64_t elapsed = raw - fDriverHostOrigin;
-            if (elapsed <= std::numeric_limits<uint64_t>::max() - fHostOrigin)
-                host = fHostOrigin + elapsed;
-        }
+            host = asioHostTime(timestampValue(timing->systemTime), now, fHostAnchor, fHostAnchorTick);
         fLastHostTime = std::max(fLastHostTime, host);
         return {fLastHostTime, position};
     }
@@ -845,27 +902,22 @@ private:
             return;
         }
 
-        if (timing != nullptr)
+        if (timing != nullptr && ((timing->flags & kSampleRateChanged) || fClockLost.load()))
         {
-            // A new clock source can use a different timestamp origin at the same sample rate.
-            if (timing->flags & kClockSourceChanged)
-            {
-                fHaveSampleTime = false;
-                fHaveHostTime = false;
-            }
-            if ((timing->flags & kSampleRateChanged)
-                && (!(timing->flags & kSampleRateValid) || timing->sampleRate != fInfo.sampleRate))
-                requestRestart();
+            if (timing->flags & kSampleRateValid)
+                updateSampleRate(timing->sampleRate);
+            else if (timing->flags & kSampleRateChanged)
+                updateSampleRate(0.0);
         }
 
-        if (fNeedsRestart.load())
+        const CallbackTime time = blockTime(timing);
+        if (fRestart.load() || fClockLost.load())
             silence(index);
         else
         {
             const uint32_t frames = fInfo.bufferSize;
             for (uint32_t in = 0; in < fInfo.inputChannels; ++in)
                 readSamples(fBuffers[in].buffers[index], fInputs.data() + static_cast<size_t>(in) * frames, frames, fFormats[in]);
-            const auto time = blockTime(timing);
             fCallback.process(fCallback.userData, fInputPointers.empty() ? nullptr : fInputPointers.data(),
                                fOutputPointers.empty() ? nullptr : fOutputPointers.data(), frames, time);
             for (uint32_t out = 0; out < fInfo.outputChannels; ++out)
@@ -895,18 +947,18 @@ private:
     bool fStarted = false;
     std::atomic<double> fConfiguredRate{0.0};
     std::atomic<bool> fAccepting{false};
-    std::atomic<bool> fNeedsRestart{false};
+    mutable std::atomic<unsigned> fRestart{0};
+    mutable std::atomic<bool> fClockLost{false};
     std::atomic<uint64_t> fOverruns{0};
     std::atomic_flag fProcessing = ATOMIC_FLAG_INIT;
     uint64_t fNextSample = 0;
     uint64_t fSampleBase = 0;
     uint64_t fSampleOrigin = 0;
-    uint64_t fDriverHostOrigin = 0;
-    uint64_t fHostOrigin = 0;
-    uint64_t fLastDriverHostTime = 0;
+    uint64_t fLastDriverSample = 0;
+    uint64_t fHostAnchorTick = 0;
+    uint64_t fHostAnchor = 0;
     uint64_t fLastHostTime = 0;
     bool fHaveSampleTime = false;
-    bool fHaveHostTime = false;
 };
 
 const DriverRegistration* selectDriver(const std::vector<DriverRegistration>& drivers, const std::string& id)
@@ -949,6 +1001,7 @@ public:
                     return device.id == registration.id;
                 });
                 auto info = cached == fDeviceCache.end() ? basicInfo(registration, isDefault) : *cached;
+                info.name = registration.name;
                 info.defaultInput = info.defaultOutput = isDefault;
                 result.push_back(std::move(info));
             }

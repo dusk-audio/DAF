@@ -1,0 +1,212 @@
+// Copyright (C) 2026 Dusk Audio
+// SPDX-License-Identifier: ISC
+#ifndef NOMINMAX
+# define NOMINMAX
+#endif
+#include <windows.h>
+#include <objbase.h>
+#include <iasiodrv.h>
+
+#include <iostream>
+
+namespace {
+
+struct DriverState {
+    float buffers[2][128] = {};
+    ASIOCallbacks* callbacks = nullptr;
+    double rate = 48000.0;
+    long preferred = 64;
+    unsigned stops = 0;
+    unsigned releases = 0;
+    bool resetOnStart = false;
+
+    void block(unsigned long long position, unsigned long flags, double reportedRate = 48000.0)
+    {
+        ASIOTime timing{};
+        timing.timeInfo.samplePosition = position;
+        timing.timeInfo.sampleRate = reportedRate;
+        timing.timeInfo.flags = kSamplePositionValid | flags;
+        callbacks->bufferSwitchTimeInfo(&timing, 0, ASIOFalse);
+    }
+};
+
+DriverState* fixture = nullptr;
+
+class TestDriver final : public IASIO {
+public:
+    unsigned long Release() override { ++fixture->releases; delete this; return 0; }
+    ASIOBool init(void*) override { return ASIOTrue; }
+    void getErrorMessage(char* text) override { *text = '\0'; }
+    ASIOError start() override
+    {
+        if (fixture->resetOnStart)
+            fixture->callbacks->asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
+        return ASE_OK;
+    }
+    ASIOError stop() override { ++fixture->stops; return ASE_OK; }
+    ASIOError getChannels(long* inputs, long* outputs) override { *inputs = 0; *outputs = 1; return ASE_OK; }
+    ASIOError getLatencies(long* input, long* output) override { *input = 0; *output = 64; return ASE_OK; }
+    ASIOError getBufferSize(long* min, long* max, long* preferred, long* step) override
+    {
+        *min = 32;
+        *max = 128;
+        *preferred = fixture->preferred;
+        *step = 32;
+        return ASE_OK;
+    }
+    ASIOError getSampleRate(ASIOSampleRate* rate) override { *rate = fixture->rate; return ASE_OK; }
+    ASIOError canSampleRate(ASIOSampleRate) override { return ASE_OK; }
+    ASIOError setSampleRate(ASIOSampleRate rate) override { fixture->rate = rate; return ASE_OK; }
+    ASIOError getSamplePosition(unsigned long long*, unsigned long long*) override { return ASE_InvalidMode; }
+    ASIOError getChannelInfo(ASIOChannelInfo* info) override { info->type = ASIOSTFloat32LSB; return ASE_OK; }
+    ASIOError createBuffers(ASIOBufferInfo* buffer, long count, long frames, ASIOCallbacks* callbacks) override
+    {
+        if (count != 1 || frames > 128)
+            return ASE_InvalidMode;
+        buffer->buffers[0] = fixture->buffers[0];
+        buffer->buffers[1] = fixture->buffers[1];
+        fixture->callbacks = callbacks;
+        return ASE_OK;
+    }
+    ASIOError disposeBuffers() override { return ASE_OK; }
+    ASIOError controlPanel() override { return ASE_OK; }
+    ASIOError outputReady() override { return ASE_OK; }
+};
+
+HRESULT createTestDriver(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID* object)
+{
+    *object = static_cast<IASIO*>(new TestDriver);
+    return S_OK;
+}
+
+} // namespace
+
+// Compile the complete backend with the test interface and bypass COM discovery.
+#define CoCreateInstance createTestDriver
+#include "../../audio/src/AsioAudio.cpp"
+#undef CoCreateInstance
+
+START_NAMESPACE_DAF
+namespace Audio {
+namespace detail {
+namespace {
+
+struct TestStream {
+    DriverState native;
+    unsigned callbacks = 0;
+    uint64_t position = 0;
+    std::string error;
+    std::unique_ptr<AsioStream> stream;
+
+    bool open()
+    {
+        fixture = &native;
+        DriverRegistration registration{};
+        const auto driver = std::make_shared<Driver>();
+        if (!driver->load(registration, nullptr, error))
+            return false;
+        StreamConfig config;
+        config.outputChannels = 1;
+        stream.reset(new AsioStream(driver, registration, config, {render, this}));
+        return stream->prepare(error);
+    }
+
+    static void render(void* data, const float* const*, float* const* output, uint32_t frames, const CallbackTime& time)
+    {
+        auto& test = *static_cast<TestStream*>(data);
+        ++test.callbacks;
+        test.position = time.samplePosition;
+        std::fill_n(output[0], frames, 0.25f);
+    }
+};
+
+bool expect(bool condition, const char* message)
+{
+    if (!condition)
+        std::cerr << message << '\n';
+    return condition;
+}
+
+bool clockAndResync()
+{
+    TestStream test;
+    if (!expect(test.open() && test.stream->start(test.error), "Could not start the fake ASIO stream"))
+        return false;
+    test.native.block(0, kSampleRateValid);
+    test.native.rate = 0.0;
+    test.native.callbacks->sampleRateDidChange(0.0);
+    test.native.block(64, 0);
+    if (!expect(test.callbacks == 1 && !test.stream->needsRestart() && test.native.buffers[0][0] == 0.0f,
+                "Clock loss must silence audio without requesting a restart"))
+        return false;
+    test.native.rate = 48000.0;
+    test.native.block(192, kSampleRateValid | kClockSourceChanged);
+    if (!expect(test.callbacks == 2 && test.position == 192 && test.native.buffers[0][0] == 0.25f,
+                "Clock recovery must resume audio and preserve the forward sample counter"))
+        return false;
+    test.native.block(0, kSampleRateValid | kClockSourceChanged);
+    if (!expect(test.position == 256, "A backward sample counter must rebase to the next stream frame"))
+        return false;
+    test.native.rate = 0.0;
+    test.native.block(64, kSampleRateChanged);
+    test.native.rate = 48000.0;
+    if (!expect(!test.stream->needsRestart(), "A known unchanged rate must clear a legacy clock loss"))
+        return false;
+    test.native.block(128, 0);
+    if (!expect(test.callbacks == 4 && test.position == 384, "Legacy callbacks must resume after a rate query"))
+        return false;
+
+    test.native.callbacks->asioMessage(kAsioResyncRequest, 0, nullptr, nullptr);
+    if (!expect(test.stream->start(test.error) && !test.stream->needsRestart() && test.native.releases == 0,
+                "A compatible resync must restart without unloading the driver"))
+        return false;
+    test.native.preferred = 128;
+    test.native.callbacks->asioMessage(kAsioResyncRequest, 0, nullptr, nullptr);
+    return expect(!test.stream->start(test.error) && test.stream->needsRestart() &&
+                  test.stream->info().bufferSize == 64 && test.native.releases == 0,
+                  "A changed default period must require reopening with the new format");
+}
+
+bool resetAndRate()
+{
+    {
+        TestStream test;
+        if (!expect(test.open(), "Could not open the fake ASIO stream"))
+            return false;
+        test.native.resetOnStart = true;
+        if (!expect(!test.stream->start(test.error) && test.stream->needsRestart() && test.native.stops == 1,
+                    "A reset during native start must stop the driver and fail the start"))
+            return false;
+        test.native.block(0, kSampleRateValid);
+        if (!expect(test.callbacks == 0 && !test.stream->start(test.error) && test.native.releases == 0,
+                    "A full reset must keep callbacks disabled and leave unloading to close"))
+            return false;
+    }
+    TestStream test;
+    if (!expect(test.open() && test.stream->start(test.error), "Could not start the fake ASIO stream"))
+        return false;
+    test.native.callbacks->sampleRateDidChange(44100.0);
+    test.native.block(0, kSampleRateValid, 48000.0);
+    return expect(test.callbacks == 0 && test.stream->needsRestart(),
+                  "A confirmed rate change remains pending even if the original rate returns");
+}
+
+} // namespace
+
+int testAsio()
+{
+    const uint64_t anchor = 100 * tickNanoseconds;
+    const uint64_t driverTick = tickNanoseconds;
+    const uint64_t anchorTick = tickWrap - 2 * tickNanoseconds;
+    const uint64_t firstFrame = anchor + 3 * tickNanoseconds;
+    const bool timing = expect(asioHostTime(driverTick, anchor + 8 * tickNanoseconds, anchor, anchorTick) == firstFrame &&
+                               asioHostTime(driverTick, anchor + 16 * tickNanoseconds, anchor, anchorTick) == firstFrame,
+                               "Host time must preserve callback delay across a timer wrap");
+    return timing && clockAndResync() && resetAndRate() ? 0 : 1;
+}
+
+} // namespace detail
+} // namespace Audio
+END_NAMESPACE_DAF
+
+int main() { return DAF_NAMESPACE::Audio::detail::testAsio(); }

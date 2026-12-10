@@ -30,7 +30,7 @@ AUDIO_LIBS += -lole32 -luuid -lavrt
 ifneq ($(strip $(DAF_ASIO_SDK)),)
 SOURCES += src/AsioAudio.cpp
 AUDIO_FLAGS += -DDAF_AUDIO_ASIO -isystem "$(DAF_ASIO_SDK)/common"
-AUDIO_LIBS += -ladvapi32 -luser32
+AUDIO_LIBS += -ladvapi32 -luser32 -lwinmm
 endif
 endif
 

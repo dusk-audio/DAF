@@ -30,6 +30,8 @@ struct DeviceInfo {
     uint32_t maxBufferSize = 0;
     bool defaultInput = false;
     bool defaultOutput = false;
+    // True when the preferred and range values are estimates rather than verified sizes.
+    bool bufferSizeHintsAreEstimates = false;
 };
 
 struct StreamConfig {
@@ -77,7 +79,7 @@ public:
     virtual void stop() noexcept = 0; // callbacks are quiescent when this returns
     virtual StreamInfo info() const noexcept = 0;
     virtual uint64_t xruns() const noexcept = 0;
-    // Driver reconfiguration can require closing the stream and opening it again.
+    // Query on the control thread. Driver reconfiguration can require reopening the stream.
     virtual bool needsRestart() const noexcept { return false; }
 };
 

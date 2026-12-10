@@ -7,6 +7,7 @@
 #include <Block.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreAudio/HostTime.h>
+#include <dispatch/dispatch.h>
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +16,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <thread>
 
 START_NAMESPACE_DAF
@@ -73,51 +75,156 @@ bool readArray(AudioObjectID object, const AudioObjectPropertyAddress& property,
 }
 
 template<class T>
-bool setValue(AudioObjectID object, const AudioObjectPropertyAddress& property, T wanted) noexcept
+bool write(AudioObjectID object, const AudioObjectPropertyAddress& property, T wanted) noexcept
 {
-    if (value<T>(object, property) == wanted)
-        return true;
-    if (AudioObjectSetPropertyData(object, &property, 0, nullptr, sizeof(T), &wanted) != noErr)
-        return false;
+    return AudioObjectSetPropertyData(object, &property, 0, nullptr, sizeof(T), &wanted) == noErr;
+}
 
+enum class SettingResult { Applied, Pending, Superseded };
+
+template<class T>
+SettingResult waitForSetting(AudioObjectID object, const AudioObjectPropertyAddress& property,
+                             T previous, T wanted) noexcept
+{
     // HAL property writes can take effect asynchronously.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
     do
     {
-        if (value<T>(object, property) == wanted)
-            return true;
+        T current{};
+        if (read(object, property, current))
+        {
+            if (current == wanted)
+                return SettingResult::Applied;
+            if (current != previous)
+                return SettingResult::Superseded;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     } while (std::chrono::steady_clock::now() < deadline);
-    return false;
+    return SettingResult::Pending;
+}
+
+struct DeviceSettings {
+    explicit DeviceSettings(AudioDeviceID id) : device(id) {}
+
+    AudioDeviceID device;
+    std::mutex mutex;
+    uint64_t generation = 0;
+};
+
+std::shared_ptr<DeviceSettings> settingsFor(AudioDeviceID device)
+{
+    static std::mutex mutex;
+    static std::vector<std::weak_ptr<DeviceSettings>> settings;
+    const std::lock_guard<std::mutex> lock(mutex);
+    settings.erase(std::remove_if(settings.begin(), settings.end(), [](const std::weak_ptr<DeviceSettings>& entry) {
+        return entry.expired();
+    }), settings.end());
+    for (const auto& entry : settings)
+        if (const auto existing = entry.lock())
+            if (existing->device == device)
+                return existing;
+    const auto added = std::make_shared<DeviceSettings>(device);
+    settings.push_back(added);
+    return added;
+}
+
+template<class T>
+void restoreLateSetting(const std::shared_ptr<DeviceSettings>& settings, AudioObjectPropertyAddress property,
+                        T previous, T wanted) noexcept
+{
+    const auto uidProperty = address(kAudioDevicePropertyDeviceUID);
+    NSString* const uid = (NSString*)value<CFStringRef>(settings->device, uidProperty);
+    if (uid == nil)
+        return;
+
+    // A newer DAF open owns the settings from that point. The block holds only
+    // the settings lock and device identity, so it can outlive a failed open.
+    const auto pending = settings;
+    const auto generation = pending->generation;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        do
+        {
+            {
+                const std::lock_guard<std::mutex> lock(pending->mutex);
+                if (pending->generation != generation || std::chrono::steady_clock::now() >= deadline)
+                    return;
+                const AudioDeviceID device = pending->device;
+                const CFStringRef activeUID = value<CFStringRef>(device, uidProperty);
+                const bool sameDevice = activeUID != nullptr && CFEqual(activeUID, (CFStringRef)uid);
+                if (activeUID != nullptr)
+                    CFRelease(activeUID);
+                if (!sameDevice)
+                    return;
+                T current{};
+                if (read(device, property, current))
+                {
+                    if (current == wanted)
+                    {
+                        if (write(device, property, previous))
+                            waitForSetting(device, property, wanted, previous);
+                        return;
+                    }
+                    if (current != previous)
+                        return;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        } while (std::chrono::steady_clock::now() < deadline);
+    });
+    [uid release];
 }
 
 template<class T>
 class DeviceSetting {
 public:
-    DeviceSetting(AudioDeviceID device, AudioObjectPropertySelector selector, T wanted) noexcept
-        : fDevice(device), fProperty(address(selector)), fWanted(wanted), fPrevious(value<T>(device, fProperty)) {}
+    DeviceSetting(const std::shared_ptr<DeviceSettings>& settings, AudioObjectPropertyAddress property, T wanted) noexcept
+        : fSettings(settings), fProperty(property), fWanted(wanted) {}
 
     ~DeviceSetting()
     {
-        // An unsuccessful open must not leave its new settings on a shared device.
-        if (fRestore && value<T>(fDevice, fProperty) == fWanted)
-            setValue(fDevice, fProperty, fPrevious);
+        if (!fRestore)
+            return;
+        T current{};
+        const auto device = fSettings->device;
+        const bool readable = read(device, fProperty, current);
+        if (readable && current == fWanted)
+        {
+            if (write(device, fProperty, fPrevious))
+                waitForSetting(device, fProperty, fWanted, fPrevious);
+        }
+        else if (fPending && (!readable || current == fPrevious))
+        {
+            restoreLateSetting(fSettings, fProperty, fPrevious, fWanted);
+        }
     }
 
     bool apply() noexcept
     {
-        fRestore = fPrevious > 0 && fWanted > 0 && fWanted != fPrevious;
-        return fWanted == 0 || setValue(fDevice, fProperty, fWanted);
+        if (fWanted == 0)
+            return true;
+        const auto device = fSettings->device;
+        if (!read(device, fProperty, fPrevious))
+            return false;
+        if (fPrevious == fWanted)
+            return true;
+        if (!write(device, fProperty, fWanted))
+            return false;
+        const auto result = waitForSetting(device, fProperty, fPrevious, fWanted);
+        fRestore = fPrevious > 0 && result != SettingResult::Superseded;
+        fPending = result == SettingResult::Pending;
+        return result == SettingResult::Applied;
     }
 
     void keep() noexcept { fRestore = false; }
 
 private:
-    AudioDeviceID fDevice;
+    const std::shared_ptr<DeviceSettings>& fSettings;
     AudioObjectPropertyAddress fProperty;
     T fWanted;
-    T fPrevious;
+    T fPrevious{};
     bool fRestore = false;
+    bool fPending = false;
 };
 
 std::string stringValue(AudioObjectID object, const AudioObjectPropertyAddress& property)
@@ -334,6 +441,26 @@ public:
         return false;
     }
 
+    bool ensure(AudioObjectID object, const AudioObjectPropertyAddress& property)
+    {
+        for (const auto& registered : fRegistered)
+            if (registered.object == object && registered.property.mSelector == property.mSelector
+                && registered.property.mScope == property.mScope && registered.property.mElement == property.mElement)
+                return true;
+        return !AudioObjectHasProperty(object, &property) || add(object, property);
+    }
+
+    void removeAbsent(const std::vector<AudioDeviceID>& devices) noexcept
+    {
+        const auto absent = [&](const Registration& registration) {
+            if (std::find(devices.begin(), devices.end(), registration.object) != devices.end())
+                return false;
+            AudioObjectRemovePropertyListenerBlock(registration.object, &registration.property, nullptr, fListener);
+            return true;
+        };
+        fRegistered.erase(std::remove_if(fRegistered.begin(), fRegistered.end(), absent), fRegistered.end());
+    }
+
     void clear() noexcept
     {
         for (const auto& registration : fRegistered)
@@ -486,6 +613,11 @@ bool blockFrames(const AudioBufferList* buffers, const std::vector<StreamSlice>&
     return true;
 }
 
+struct StreamNotices {
+    std::atomic<uint64_t> xruns{0};
+    std::atomic<bool> stoppedAbnormally{false};
+};
+
 class CoreAudioStream final : public Stream {
 public:
     explicit CoreAudioStream(Callback callback)
@@ -521,10 +653,13 @@ public:
             fDevice = output != kAudioObjectUnknown ? output : input;
         }
 
+        const auto settings = settingsFor(fDevice);
+        const std::lock_guard<std::mutex> lock(settings->mutex);
+        ++settings->generation;
         const auto rateProperty = address(kAudioDevicePropertyNominalSampleRate);
         const auto sizeProperty = address(kAudioDevicePropertyBufferFrameSize);
-        DeviceSetting<Float64> rate(fDevice, rateProperty.mSelector, config.sampleRate);
-        DeviceSetting<UInt32> size(fDevice, sizeProperty.mSelector, config.bufferSize);
+        DeviceSetting<Float64> rate(settings, rateProperty, config.sampleRate);
+        DeviceSetting<UInt32> size(settings, sizeProperty, config.bufferSize);
         if (!rate.apply())
         {
             error = "Core Audio could not set the requested sample rate";
@@ -579,15 +714,20 @@ public:
             return false;
         }
 
-        const auto xruns = fXruns;
+        const auto stream = fNotices;
         const auto changed = notices;
         fListeners.reset(new PropertyListeners(^(UInt32 count, const AudioObjectPropertyAddress* properties) {
             for (UInt32 i = 0; i < count; ++i)
             {
-                if (properties[i].mSelector == kAudioDeviceProcessorOverload)
-                    xruns->fetch_add(1, std::memory_order_relaxed);
-                else
-                    changed->revision.fetch_add(1, std::memory_order_relaxed);
+                const auto selector = properties[i].mSelector;
+                if (selector == kAudioDeviceProcessorOverload)
+                {
+                    stream->xruns.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (selector == kAudioDevicePropertyIOStoppedAbnormally)
+                    stream->stoppedAbnormally.store(true, std::memory_order_relaxed);
+                changed->revision.fetch_add(1, std::memory_order_relaxed);
             }
         }));
         fListeners->add(fDevice, address(kAudioDeviceProcessorOverload));
@@ -606,7 +746,7 @@ public:
 
     bool start(std::string& error) override
     {
-        if (!fStarted)
+        if (!fStarted && !fNotices->stoppedAbnormally.load(std::memory_order_relaxed))
         {
             fNextSample = 0;
             fHaveSampleTime = false;
@@ -619,6 +759,12 @@ public:
                 return false;
             }
             fStarted = true;
+        }
+        if (fNotices->stoppedAbnormally.load(std::memory_order_relaxed))
+        {
+            stop();
+            error = "Core Audio stopped the device unexpectedly. Close and reopen the stream";
+            return false;
         }
         error.clear();
         return true;
@@ -650,12 +796,13 @@ public:
 
     uint64_t xruns() const noexcept override
     {
-        return fXruns->load(std::memory_order_relaxed);
+        return fNotices->xruns.load(std::memory_order_relaxed);
     }
 
     bool needsRestart() const noexcept override
     {
-        return (fDefaultInput != kAudioObjectUnknown && defaultDevice(inputScope) != fDefaultInput) ||
+        return fNotices->stoppedAbnormally.load(std::memory_order_relaxed) ||
+               (fDefaultInput != kAudioObjectUnknown && defaultDevice(inputScope) != fDefaultInput) ||
                (fDefaultOutput != kAudioObjectUnknown && defaultDevice(outputScope) != fDefaultOutput);
     }
 
@@ -691,7 +838,7 @@ private:
     {
         auto& self = *static_cast<CoreAudioStream*>(opaque);
         self.fCallbacks.fetch_add(1);
-        if (self.fAccepting.load())
+        if (self.fAccepting.load() && !self.fNotices->stoppedAbnormally.load(std::memory_order_relaxed))
             self.render(now, input, inputTime, output, outputTime);
         self.fCallbacks.fetch_sub(1);
         return noErr;
@@ -705,7 +852,7 @@ private:
             || frames == 0 || frames > fFrameCapacity)
         {
             // HAL has already cleared the output buffers.
-            fXruns->fetch_add(1, std::memory_order_relaxed);
+            fNotices->xruns.fetch_add(1, std::memory_order_relaxed);
             return;
         }
 
@@ -746,7 +893,7 @@ private:
     AudioDeviceIOProcID fProc = nullptr;
     bool fAggregate = false;
     bool fStarted = false;
-    std::shared_ptr<std::atomic<uint64_t>> fXruns = std::make_shared<std::atomic<uint64_t>>(0);
+    std::shared_ptr<StreamNotices> fNotices = std::make_shared<StreamNotices>();
     std::unique_ptr<PropertyListeners> fListeners;
     std::vector<StreamSlice> fInputSlices;
     std::vector<StreamSlice> fOutputSlices;
@@ -798,7 +945,7 @@ public:
         const AudioDeviceID input = defaultDevice(inputScope);
         const AudioDeviceID output = defaultDevice(outputScope);
         std::vector<DeviceInfo> result;
-        for (const AudioDeviceID device : fWatched)
+        for (const AudioDeviceID device : fDevices)
         {
             DeviceInfo info = describe(device, input, output);
             if (!info.id.empty() && (!info.inputChannels.empty() || !info.outputChannels.empty()))
@@ -811,10 +958,11 @@ public:
     {
         error.clear();
         const auto revision = fNotices->revision.load(std::memory_order_relaxed);
-        if (revision == fSeen || !refreshListeners(error))
+        const bool changed = revision != fSeen;
+        if ((!changed && !fRetryProperties) || !refreshListeners(error))
             return false;
         fSeen = revision;
-        return true;
+        return changed;
     }
 
 protected:
@@ -857,10 +1005,9 @@ private:
             return false;
         }
         error.clear();
-        if (devices == fWatched)
-            return true;
-
-        fProperties->clear();
+        if (devices != fDevices)
+            fProperties->removeAbsent(devices);
+        fRetryProperties = false;
         constexpr AudioObjectPropertySelector selectors[] = {
             kAudioObjectPropertyName, kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceHasChanged,
             kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyAvailableNominalSampleRates,
@@ -869,18 +1016,19 @@ private:
         for (const AudioDeviceID device : devices)
         {
             for (const auto selector : selectors)
-                fProperties->add(device, address(selector));
-            fProperties->add(device, address(kAudioDevicePropertyStreamConfiguration, inputScope));
-            fProperties->add(device, address(kAudioDevicePropertyStreamConfiguration, outputScope));
+                fRetryProperties |= !fProperties->ensure(device, address(selector));
+            fRetryProperties |= !fProperties->ensure(device, address(kAudioDevicePropertyStreamConfiguration, inputScope));
+            fRetryProperties |= !fProperties->ensure(device, address(kAudioDevicePropertyStreamConfiguration, outputScope));
         }
-        fWatched = std::move(devices);
+        fDevices = std::move(devices);
         return true;
     }
 
     std::shared_ptr<DeviceNotices> fNotices = std::make_shared<DeviceNotices>();
     std::unique_ptr<PropertyListeners> fSystem = makeNoticeListeners(fNotices);
     std::unique_ptr<PropertyListeners> fProperties = makeNoticeListeners(fNotices);
-    std::vector<AudioDeviceID> fWatched;
+    std::vector<AudioDeviceID> fDevices;
+    bool fRetryProperties = false;
     uint64_t fSeen = 0;
 };
 
