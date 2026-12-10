@@ -8,7 +8,7 @@ include Makefile.base.mk
 
 all: dgl widgets examples gen
 ifneq ($(WASM),true)
-all: audio
+all: audio midi
 endif
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -35,6 +35,9 @@ endif
 
 audio:
 	$(MAKE) -C audio
+
+midi:
+	$(MAKE) -C midi
 
 examples: dgl
 	$(MAKE) all -C examples/CVPort
@@ -69,7 +72,7 @@ tests: dgl
 	$(MAKE) -C tests
 
 ifneq ($(WASM),true)
-tests: audio
+tests: audio midi
 endif
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -95,4 +98,4 @@ clean:
 
 # ---------------------------------------------------------------------------------------------------------------------
 
-.PHONY: all clean dgl widgets audio examples tests
+.PHONY: all clean dgl widgets audio midi examples tests

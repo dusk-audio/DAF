@@ -39,6 +39,11 @@ Standalones can link the `daf-audio` library directly to enumerate and open audi
 provides planar float callbacks, timestamps, latency and device-change reporting for PipeWire,
 ALSA, CoreAudio, WASAPI and optional ASIO. See the [audio module build and usage guide](audio/README.md).
 
+### Application MIDI devices
+
+Standalones can link `daf-midi` to enumerate MIDI ports, read timestamped messages, and schedule
+output through the ALSA sequencer, CoreMIDI or WinMM. See the [MIDI device guide](midi/README.md).
+
 ### Plugin API
 
 - **Parameters** with ranges, units, enumerations, groups, boolean, integer and logarithmic hints,

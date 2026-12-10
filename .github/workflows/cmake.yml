@@ -135,6 +135,18 @@ jobs:
           cmake -S tests/audio-devices -B build-audio-tests -DCMAKE_BUILD_TYPE=Release
           cmake --build build-audio-tests -j "$(nproc)"
           ctest --test-dir build-audio-tests --output-on-failure
+      - name: Test standalone MIDI devices
+        run: |
+          cmake -S tests/midi-devices -B build-midi-tests -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-midi-tests -j "$(nproc)"
+          if [ ! -c /dev/snd/seq ]; then
+            sudo modprobe snd-seq-dummy || echo "ALSA sequencer module is unavailable on this runner"
+          fi
+          if [ -c /dev/snd/seq ] && [ ! -w /dev/snd/seq ]; then
+            sudo chgrp "$(id -gn)" /dev/snd/seq
+            sudo chmod g+rw /dev/snd/seq
+          fi
+          ctest --test-dir build-midi-tests --output-on-failure --no-tests=error
       # what reaches Wayland, the vendored wl_*_interface objects among it, stays inside whatever links DGL
       - name: Verify DGL hides what reaches Wayland
         run: |
@@ -295,6 +307,11 @@ jobs:
           cmake -S tests/audio-devices -B build-audio-tests -DCMAKE_BUILD_TYPE=Release
           cmake --build build-audio-tests -j "$(sysctl -n hw.logicalcpu)"
           ctest --test-dir build-audio-tests --output-on-failure
+      - name: Test standalone MIDI devices
+        run: |
+          cmake -S tests/midi-devices -B build-midi-tests -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-midi-tests -j "$(sysctl -n hw.logicalcpu)"
+          ctest --test-dir build-midi-tests --output-on-failure --no-tests=error
       - name: Test top-level window state
         run: |
           cmake -S tests/window-state -B build-window-state -DCMAKE_BUILD_TYPE=Release
@@ -337,6 +354,11 @@ jobs:
        cmake -S tests/audio-devices -B build-audio-tests -G "Visual Studio 17 2022" -A x64 "-DDAF_ASIO_SDK=$env:DAF_ASIO_SDK"
        cmake --build build-audio-tests --config Release
        ctest --test-dir build-audio-tests -C Release --output-on-failure
+    - name: Test standalone MIDI devices
+      run: |
+       cmake -S tests/midi-devices -B build-midi-tests -G "Visual Studio 17 2022" -A x64
+       cmake --build build-midi-tests --config Release
+       ctest --test-dir build-midi-tests -C Release --output-on-failure --no-tests=error
     - name: Test native OLE file payload
       run: |
        cmake -S tests/native-file-drag -B build-file-drag -G"Visual Studio 17 2022" -A"x64"
