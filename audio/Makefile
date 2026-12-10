@@ -11,7 +11,8 @@ AUDIO_LIBS += $(shell $(PKG_CONFIG) --libs alsa)
 endif
 ifeq ($(shell $(PKG_CONFIG) --exists 'libpipewire-0.3 >= 0.3.48' && echo true),true)
 SOURCES += src/PipeWireAudio.cpp
-AUDIO_FLAGS += -DDAF_AUDIO_PIPEWIRE $(shell $(PKG_CONFIG) --cflags libpipewire-0.3)
+# Match CMake's system include paths for the PipeWire and SPA headers.
+AUDIO_FLAGS += -DDAF_AUDIO_PIPEWIRE $(patsubst -I%,-isystem %,$(shell $(PKG_CONFIG) --cflags libpipewire-0.3))
 AUDIO_LIBS += $(shell $(PKG_CONFIG) --libs libpipewire-0.3)
 endif
 endif
