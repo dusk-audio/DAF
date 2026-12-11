@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <limits>
 #include <thread>
 
 namespace Midi = DAF_NAMESPACE::Midi;
@@ -164,16 +165,18 @@ int main()
     backend.reset();
 
     mach_timebase_info_data_t timebase{};
-    if (mach_timebase_info(&timebase) != KERN_SUCCESS || timebase.numer == 0)
+    if (mach_timebase_info(&timebase) != KERN_SUCCESS || timebase.numer == 0 || timebase.denom == 0)
         return fail("Could not read the CoreMIDI test clock");
     const uint64_t past = 20000000;
-    const auto expectedTime = Midi::hostTimeNs() - past;
+    // Bound the paired sample even if the test thread is descheduled between reads.
+    const auto earliestTime = Midi::hostTimeNs() - past;
     const auto ticks = mach_absolute_time() - past * timebase.denom / timebase.numer;
+    const auto latestTime = Midi::hostTimeNs() - past;
     const std::vector<uint8_t> note{0x90, 60, 100};
     Midi::Message received;
     const auto read = [&] { return waitFor([&] { return input->read(received); }); };
     if (!endpoints.emit(note, ticks) || !read() || received.bytes != note ||
-        received.hostTimeNs + 5000000 < expectedTime || received.hostTimeNs > expectedTime + 5000000)
+        received.hostTimeNs + 5000000 < earliestTime || received.hostTimeNs > latestTime + 5000000)
         return fail("CoreMIDI did not preserve the note bytes or host timestamp");
 
     if (!endpoints.emit({0xf0, 0x7d, 1}, ticks) || !endpoints.emit({0xf8}, ticks) ||
@@ -197,7 +200,7 @@ int main()
     if (!output->send(sysex, error) || !read() || received.bytes != sysex.bytes)
         return fail("CoreMIDI large SysEx loopback failed. " + error);
 
-    scheduled.hostTimeNs = Midi::hostTimeNs() + 250000000;
+    scheduled.hostTimeNs = std::numeric_limits<uint64_t>::max();
     if (!output->send(scheduled, error))
         return fail("Could not queue a message for the output close test. " + error);
     output.reset();

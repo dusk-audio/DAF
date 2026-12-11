@@ -4,7 +4,7 @@ SOURCES = src/MidiDevice.cpp
 MIDI_LIBS = -pthread
 
 ifeq ($(LINUX),true)
-ifeq ($(HAVE_ALSA),true)
+ifeq ($(shell $(PKG_CONFIG) --exists alsa && echo true),true)
 SOURCES += src/AlsaMidi.cpp
 MIDI_FLAGS += -DDAF_MIDI_ALSA $(shell $(PKG_CONFIG) --cflags alsa)
 MIDI_LIBS += $(shell $(PKG_CONFIG) --libs alsa)

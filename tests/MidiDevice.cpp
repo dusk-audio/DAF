@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
@@ -208,7 +209,10 @@ bool deviceChanges()
 
 struct OutputTrace {
     std::mutex mutex;
+    std::condition_variable ready;
     std::vector<Midi::Message> messages;
+    bool workerWaiting = false;
+    bool releaseWorker = false;
     std::atomic<bool> fail{false};
 };
 
@@ -218,6 +222,14 @@ public:
 
     bool transmit(const uint8_t* bytes, std::size_t size, std::string& error) override
     {
+        if (size == 1 && bytes[0] == 0xf8)
+        {
+            std::unique_lock<std::mutex> lock(fTrace.mutex);
+            fTrace.workerWaiting = true;
+            fTrace.ready.notify_one();
+            fTrace.ready.wait(lock, [this] { return fTrace.releaseWorker; });
+            return true;
+        }
         if (fTrace.fail.load())
         {
             error = "injected output failure";
@@ -229,6 +241,13 @@ public:
         const std::lock_guard<std::mutex> lock(fTrace.mutex);
         fTrace.messages.push_back(std::move(message));
         return true;
+    }
+
+    void cancelPending() noexcept override
+    {
+        const std::lock_guard<std::mutex> lock(fTrace.mutex);
+        fTrace.releaseWorker = true;
+        fTrace.ready.notify_one();
     }
 
 private:
@@ -257,11 +276,23 @@ bool scheduledOutput()
     if (!expect(output != nullptr, "Start MIDI output scheduler"))
         return false;
 
-    const auto due = Midi::hostTimeNs() + 40000000U;
     Midi::Message message;
     message.bytes = {0xf0, 0x7d};
     if (!expect(!output->send(message, error) && !error.empty(), "Reject incomplete outgoing SysEx"))
         return false;
+
+    // Hold the worker in a transmission while the messages under test are queued.
+    message.bytes = {0xf8};
+    if (!expect(output->send(message, error), "Start the blocking test transmission"))
+        return false;
+    {
+        std::unique_lock<std::mutex> lock(trace.mutex);
+        if (!expect(trace.ready.wait_for(lock, std::chrono::seconds(2), [&] { return trace.workerWaiting; }),
+                    "Worker reached the blocking test transmission"))
+            return false;
+    }
+
+    const auto due = Midi::hostTimeNs() + 40000000U;
     message.bytes = {0xf0, 0x7d, 1, 0xf7};
     message.hostTimeNs = due + 30000000U;
     if (!expect(output->send(message, error), "Schedule future SysEx"))
@@ -273,6 +304,11 @@ bool scheduledOutput()
     message.bytes = {0x80, 60, 0};
     if (!expect(output->send(message, error), "Schedule equal-time note-off"))
         return false;
+    {
+        const std::lock_guard<std::mutex> lock(trace.mutex);
+        trace.releaseWorker = true;
+        trace.ready.notify_one();
+    }
     if (!expect(waitFor([&] {
             const std::lock_guard<std::mutex> lock(trace.mutex);
             return trace.messages.size() == 3;

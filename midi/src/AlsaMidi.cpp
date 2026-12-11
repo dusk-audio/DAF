@@ -7,7 +7,9 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <fstream>
+#include <mutex>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <thread>
@@ -323,18 +325,29 @@ private:
 
 class AlsaOutput final : public OutputPort {
 public:
-    AlsaOutput(Sequence seq, Codec codec, snd_seq_addr_t source, snd_seq_addr_t destination)
-        : fSequence(std::move(seq)), fCodec(std::move(codec)), fSource(source), fDestination(destination) {}
+    AlsaOutput(Sequence seq, Codec codec, snd_seq_addr_t source, snd_seq_addr_t destination, bool paceHardware)
+        : fSequence(std::move(seq)), fCodec(std::move(codec)), fSource(source), fDestination(destination),
+          fPaceHardware(paceHardware) {}
+
+    void cancelPending() noexcept override
+    {
+        {
+            const std::lock_guard<std::mutex> lock(fMutex);
+            fCancelled = true;
+        }
+        fReady.notify_one();
+    }
 
     bool transmit(const uint8_t* bytes, std::size_t size, std::string& error) override
     {
-        if (!checkAlsa(subscriptionStatus(fSequence.get(), fSource, fDestination),
-                       "ALSA MIDI output subscription was lost", error))
-            return false;
-
+        using namespace std::chrono;
+        std::unique_lock<std::mutex> lock(fMutex);
         snd_midi_event_reset_encode(fCodec.get());
         while (size)
         {
+            if (fReady.wait_until(lock, fNextOutput, [this] { return fCancelled; }) || !checkRoute(error))
+                return false;
+
             snd_seq_event_t event{};
             const long encoded = snd_midi_event_encode(fCodec.get(), bytes, static_cast<long>(size), &event);
             if (encoded <= 0 || event.type == SND_SEQ_EVENT_NONE)
@@ -352,18 +365,39 @@ public:
                 return false;
             bytes += encoded;
             size -= static_cast<std::size_t>(encoded);
-            // Each variable event consumes multiple cells in the receiving
-            // FIFO. Give the receiver time to drain a long SysEx transfer.
-            if (size)
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (fPaceHardware)
+            {
+                // ALSA's RawMIDI bridge can discard writes that overfill its ring.
+                // A DIN byte takes 10 bits at 31,250 bit/s. Budget that wire time
+                // across both SysEx chunks and consecutive MIDI messages.
+                fNextOutput = steady_clock::now() + microseconds(320) * encoded;
+            }
+            else if (size)
+            {
+                // Let software destinations drain their sequencer FIFO.
+                fNextOutput = steady_clock::now() + milliseconds(1);
+            }
         }
-        return true;
+        // Direct writes can succeed with zero subscribers. Check again after
+        // the last chunk in case the route disappeared during that write.
+        return checkRoute(error);
     }
 
 private:
+    bool checkRoute(std::string& error) const
+    {
+        return checkAlsa(subscriptionStatus(fSequence.get(), fSource, fDestination),
+                         "ALSA MIDI output subscription was lost", error);
+    }
+
     Sequence fSequence;
     Codec fCodec;
     snd_seq_addr_t fSource, fDestination;
+    const bool fPaceHardware;
+    std::mutex fMutex;
+    std::condition_variable fReady;
+    std::chrono::steady_clock::time_point fNextOutput;
+    bool fCancelled = false;
 };
 
 class AlsaDeviceType final : public DeviceType {
@@ -418,7 +452,14 @@ public:
         {
             if (!verifyEndpoint(seq.get(), id, Direction::Output, source, destination, error))
                 return {};
-            std::unique_ptr<OutputPort> output(new AlsaOutput(std::move(seq), std::move(codec), source, destination));
+            snd_seq_port_info_t* info;
+            snd_seq_port_info_alloca(&info);
+            if (!checkAlsa(snd_seq_get_any_port_info(seq.get(), destination.client, destination.port, info),
+                           "Get ALSA MIDI output port info", error))
+                return {};
+            const bool paceHardware = (snd_seq_port_info_get_type(info) & SND_SEQ_PORT_TYPE_HARDWARE) != 0;
+            std::unique_ptr<OutputPort> output(new AlsaOutput(std::move(seq), std::move(codec), source, destination,
+                                                            paceHardware));
             return makeScheduledOutput(std::move(output), error);
         }
         catch (const std::exception& exception)

@@ -51,11 +51,32 @@ Sequence makeClient(const std::string& name)
     return seq;
 }
 
-int makePort(snd_seq_t* seq)
+int makePort(snd_seq_t* seq, unsigned extraType = 0)
 {
     return checkAlsa(snd_seq_create_simple_port(seq, "Duplex: MIDI",
         SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ | SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE,
-        SND_SEQ_PORT_TYPE_MIDI_GENERIC | SND_SEQ_PORT_TYPE_APPLICATION), "Create sequencer fixture port");
+        SND_SEQ_PORT_TYPE_MIDI_GENERIC | SND_SEQ_PORT_TYPE_APPLICATION | extraType), "Create sequencer fixture port");
+}
+
+int enableArrivalTimestamps(snd_seq_t* seq, int port)
+{
+    const int queue = checkAlsa(snd_seq_alloc_queue(seq), "Allocate the fixture's timestamp queue");
+    checkAlsa(snd_seq_start_queue(seq, queue, nullptr), "Start the fixture's timestamp queue");
+    checkAlsa(snd_seq_drain_output(seq), "Flush the fixture's timestamp queue start");
+
+    snd_seq_port_info_t* info;
+    snd_seq_port_info_alloca(&info);
+    checkAlsa(snd_seq_get_port_info(seq, port, info), "Get the fixture's MIDI port info");
+    snd_seq_port_info_set_timestamping(info, 1);
+    snd_seq_port_info_set_timestamp_real(info, 1);
+    snd_seq_port_info_set_timestamp_queue(info, queue);
+    checkAlsa(snd_seq_set_port_info(seq, port, info), "Timestamp incoming MIDI events");
+    return queue;
+}
+
+uint64_t toNanoseconds(const snd_seq_real_time_t& time)
+{
+    return uint64_t(time.tv_sec) * 1000000000 + time.tv_nsec;
 }
 
 std::string deviceId(DeviceType& type, const std::string& name, Direction direction)
@@ -97,34 +118,80 @@ Message readInput(Input& input)
     return message;
 }
 
-std::vector<uint8_t> readOutput(snd_seq_t* seq, snd_midi_event_t* codec, std::size_t size)
-{
+struct ReceivedOutput {
     std::vector<uint8_t> bytes;
+    uint64_t firstTimeNs = 0;
+    uint64_t lastTimeNs = 0;
+};
+
+ReceivedOutput readOutput(snd_seq_t* seq, snd_midi_event_t* codec, std::size_t size)
+{
+    ReceivedOutput output;
     waitFor([&] {
-        while (bytes.size() < size)
+        while (output.bytes.size() < size)
         {
             snd_seq_event_t* event = nullptr;
             const int result = snd_seq_event_input(seq, &event);
             if (result == -EAGAIN || result == -EINTR)
                 return false;
             checkAlsa(result, "Read native MIDI output");
+            require((event->flags & SND_SEQ_TIME_STAMP_MASK) == SND_SEQ_TIME_STAMP_REAL,
+                    "No ALSA arrival timestamp on received MIDI output");
+            output.lastTimeNs = toNanoseconds(event->time.time);
+            if (output.bytes.empty())
+                output.firstTimeNs = output.lastTimeNs;
             if (event->type == SND_SEQ_EVENT_SYSEX)
             {
                 const auto* data = static_cast<const uint8_t*>(event->data.ext.ptr);
-                bytes.insert(bytes.end(), data, data + event->data.ext.len);
+                output.bytes.insert(output.bytes.end(), data, data + event->data.ext.len);
             }
             else
             {
                 uint8_t data[16];
                 const long length = snd_midi_event_decode(codec, data, sizeof(data), event);
                 if (length > 0)
-                    bytes.insert(bytes.end(), data, data + length);
+                    output.bytes.insert(output.bytes.end(), data, data + length);
             }
-            require(bytes.size() <= size, "Native MIDI output exceeded the expected size");
+            require(output.bytes.size() <= size, "Native MIDI output exceeded the expected size");
         }
         return true;
     }, "Timed out waiting for native MIDI output");
-    return bytes;
+    return output;
+}
+
+void testPacedOutput(DeviceType& type, snd_midi_event_t* codec, const Message& longSysex)
+{
+    const std::string clientName = "DAF ALSA hardware pacing " + std::to_string(getpid());
+    auto seq = makeClient(clientName);
+    const int port = makePort(seq.get(), SND_SEQ_PORT_TYPE_HARDWARE);
+    enableArrivalTimestamps(seq.get(), port);
+    std::string error;
+    auto output = type.openOutput(deviceId(type, clientName + " - Duplex: MIDI", Direction::Output), error);
+    require(output != nullptr, "Open hardware-paced fixture output: " + error);
+
+    Message sysex;
+    sysex.bytes.assign(2048, 0x42);
+    sysex.bytes.front() = 0xf0;
+    sysex.bytes.back() = 0xf7;
+    Message note;
+    note.bytes = {0x90, 60, 100};
+    require(output->send(sysex, error), "Queue hardware-paced SysEx: " + error);
+    require(output->send(note, error), "Queue note after hardware-paced SysEx: " + error);
+    const auto receivedSysex = readOutput(seq.get(), codec, sysex.bytes.size());
+    const auto receivedNote = readOutput(seq.get(), codec, note.bytes.size());
+    // Each 1024-byte chunk takes 327.68 ms at the MIDI DIN rate.
+    constexpr uint64_t minChunkTimeNs = 320000000;
+    require(receivedSysex.bytes == sysex.bytes && receivedNote.bytes == note.bytes &&
+            receivedSysex.lastTimeNs >= receivedSysex.firstTimeNs + minChunkTimeNs &&
+            receivedNote.firstTimeNs >= receivedSysex.lastTimeNs + minChunkTimeNs,
+            "Hardware-paced output did not reserve wire time for each SysEx chunk");
+
+    require(output->send(longSysex, error), "Queue SysEx before hardware-paced endpoint removal: " + error);
+    const auto prefix = readOutput(seq.get(), codec, 1024);
+    require(std::equal(prefix.bytes.begin(), prefix.bytes.end(), longSysex.bytes.begin()),
+            "Hardware-paced output altered the first SysEx chunk");
+    seq.reset();
+    waitFor([&] { return output->needsReconnect(); }, "ALSA did not report a route lost mid-SysEx");
 }
 
 void runTest()
@@ -137,6 +204,7 @@ void runTest()
     const std::string deviceName = clientName + " - Duplex: MIDI";
     auto seq = makeClient(clientName);
     const int port = makePort(seq.get());
+    const int queue = enableArrivalTimestamps(seq.get(), port);
     const int originalClient = snd_seq_client_id(seq.get());
     checkAlsa(snd_seq_set_client_pool_input(seq.get(), 2000), "Allocate the fixture's receive buffer");
     require(type->pollDeviceChanges(error), "ALSA device addition was not reported: " + error);
@@ -186,12 +254,21 @@ void runTest()
     snd_midi_event_t* rawCodec = nullptr;
     checkAlsa(snd_midi_event_new(0, &rawCodec), "Initialize fixture MIDI decoder");
     const std::unique_ptr<snd_midi_event_t, decltype(&snd_midi_event_free)> codec(rawCodec, snd_midi_event_free);
+    snd_midi_event_no_status(codec.get(), 1);
     Message note;
     note.bytes = {0x90, 60, 100};
-    note.hostTimeNs = hostTimeNs() + 50000000;
+    snd_seq_queue_status_t* queueStatus;
+    snd_seq_queue_status_alloca(&queueStatus);
+    checkAlsa(snd_seq_get_queue_status(seq.get(), queue, queueStatus), "Sample the fixture's timestamp queue");
+    // Sample host time after the kernel clock so a delay between reads makes
+    // the earliest expected arrival conservative. Allow 5 ms of timer jitter.
+    const uint64_t delayNs = 50000000;
+    note.hostTimeNs = hostTimeNs() + delayNs;
+    const uint64_t earliestArrivalNs = toNanoseconds(*snd_seq_queue_status_get_real_time(queueStatus)) +
+                                       delayNs - 5000000;
     require(output->send(note, error), "Queue MIDI note: " + error);
-    const auto noteBytes = readOutput(seq.get(), codec.get(), note.bytes.size());
-    require(noteBytes == note.bytes && hostTimeNs() >= note.hostTimeNs,
+    const auto receivedNote = readOutput(seq.get(), codec.get(), note.bytes.size());
+    require(receivedNote.bytes == note.bytes && receivedNote.firstTimeNs >= earliestArrivalNs,
             "Scheduled ALSA note was wrong or arrived early");
 
     Message longSysex;
@@ -207,8 +284,9 @@ void runTest()
     require(readInput(*input).bytes == longSysex.bytes && input->droppedPackets() == 0,
             "ALSA altered maximum size SysEx input");
     require(output->send(longSysex, error), "Queue maximum size SysEx: " + error);
-    require(readOutput(seq.get(), codec.get(), longSysex.bytes.size()) == longSysex.bytes,
+    require(readOutput(seq.get(), codec.get(), longSysex.bytes.size()).bytes == longSysex.bytes,
             "ALSA altered maximum size SysEx");
+    testPacedOutput(*type, codec.get(), longSysex);
 
     seq.reset();
     waitFor([&] { return input->needsReconnect(); }, "ALSA input did not report a removed endpoint");

@@ -4,13 +4,20 @@
 adding DAF as a CMake subproject, then link `daf-midi`. The Make build also provides
 `make -C midi` and writes the static library under `build/midi/`.
 
+On Linux, install `pkg-config` and the ALSA development package (`libasound2-dev`
+on Debian and Ubuntu, `alsa-lib-devel` on Fedora). Run `pkg-config --modversion alsa`
+before configuring or building. Without these prerequisites, both build systems
+omit the ALSA backend. A build with ALSA lists `Backend::ALSA` in
+`Midi::DeviceType::availableBackends()`.
+
 Include `midi/MidiDevice.hpp`. Use `Midi::DeviceType::availableBackends()` to find the backends in
 the build and `DeviceType::create()` to select one. `devices()` returns a name, ID and direction for
 each endpoint. Pass the ID to `openInput()` or `openOutput()` for its direction. Store IDs for
 reconnects and use the current list for display names. CoreMIDI uses its endpoint unique ID. ALSA
 uses device and port identity from the sequencer. WinMM prefers the device interface identity and
-can use unique capability information. Identical fallback identities require distinct device names
-or driver-provided identifiers to open them reliably.
+can use unique capability information. WinMM omits endpoints that share the same fallback identity
+from `devices()`. These endpoints need distinct device names or driver-provided identifiers to be
+enumerated and opened reliably.
 
 Call `pollDeviceChanges()` on the control thread to compare the current list with the last successful
 scan. Check the error string to distinguish a failed scan from an unchanged list. Re-enumerate and
@@ -32,14 +39,16 @@ support SysEx messages up to 65,536 bytes including the start and end bytes.
 ## Tests
 
 ```sh
-cmake -S tests/midi-devices -B build/midi-tests
-cmake --build build/midi-tests
-ctest --test-dir build/midi-tests --output-on-failure
+cmake -S tests/midi-devices -B build/midi-tests -DCMAKE_BUILD_TYPE=Release
+cmake --build build/midi-tests --config Release
+ctest --test-dir build/midi-tests -C Release --output-on-failure
 ```
 
 The shared tests cover decoding, queue loss, scheduling and error propagation. Linux and macOS
-also exercise virtual endpoints. The Linux test requires access to `/dev/snd/seq` and skips when
-the ALSA sequencer is unavailable. The Windows test injects a WinMM driver.
+also exercise virtual endpoints. On Linux, `ctest --test-dir build/midi-tests -C Release -N`
+should list `midi-alsa-virtual` when the ALSA development dependency was found. That test requires
+access to `/dev/snd/seq` and skips when the ALSA sequencer is unavailable. The Windows test injects
+a WinMM driver.
 
 For Windows loopback sign-off, connect a virtual output to an input, verify a note and a fragmented
 SysEx message, then remove and recreate the endpoint and reopen by saved ID. For hardware sign-off,
