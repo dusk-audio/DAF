@@ -1154,6 +1154,9 @@ void Window::PrivateData::onPuglExpose()
             widget->pData->display();
     }
 
+    if (hostCoverAlpha > 0.f)
+        drawHostCover(hostCoverAlpha);
+
     if (char* const filename = filenameToRenderInto)
     {
         const PuglArea size = puglGetSizeHint(view, PUGL_CURRENT_SIZE);
@@ -1823,6 +1826,13 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
     ///< Mouse button released, a #PuglButtonEvent
     case PUGL_BUTTON_RELEASE:
     {
+        // Under a host's cover the press is the host's, and it takes no focus here either.
+        if (event->type == PUGL_BUTTON_PRESS && pData->hostCoverBlocksInput)
+        {
+            ++pData->hostCoverPresses;
+            break;
+        }
+
         Widget::MouseEvent ev;
         ev.mod    = event->button.state;
         ev.flags  = event->button.flags;
@@ -1889,6 +1899,9 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
     ///< Scrolled, a #PuglScrollEvent
     case PUGL_SCROLL:
     {
+        if (pData->hostCoverBlocksInput)
+            break;
+
         Widget::ScrollEvent ev;
         ev.mod       = event->scroll.state;
         ev.flags     = event->scroll.flags;

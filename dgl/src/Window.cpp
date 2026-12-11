@@ -937,6 +937,27 @@ void Window::renderToPicture(const char* const filename)
     pData->filenameToRenderInto = strdup(filename);
 }
 
+void Window::setHostCover(const float alpha, const bool blocksInput) noexcept
+{
+    // NaN fails the first test as well, and takes the cover away.
+    const float cover = alpha > 0.f ? (alpha < 1.f ? alpha : 1.f) : 0.f;
+
+    pData->hostCoverBlocksInput = blocksInput;
+
+    if (d_isEqual(pData->hostCoverAlpha, cover))
+        return;
+
+    pData->hostCoverAlpha = cover;
+    repaint();
+}
+
+uint32_t Window::takeHostCoverPresses() noexcept
+{
+    const uint32_t presses = pData->hostCoverPresses;
+    pData->hostCoverPresses = 0;
+    return presses;
+}
+
 void Window::runAsModal(bool blockWait)
 {
     pData->runAsModal(blockWait);

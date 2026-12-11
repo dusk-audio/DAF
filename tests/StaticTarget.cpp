@@ -44,7 +44,12 @@ static_assert(std::is_same<decltype(&DAF_NAMESPACE::UIExporter::setWindowEmbedde
 #include "dgl/StandaloneWindow.hpp"
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <memory>
+#include <string>
+#include <unistd.h>
 
 START_NAMESPACE_DAF
 
@@ -53,6 +58,9 @@ static unsigned int uiDestructions = 0;
 static bool destructionContextValid = true;
 static int constructionFailure = 0;
 
+class TestUI;
+static TestUI* lastTestUI = nullptr;
+
 class TestUI : public UI
 {
 public:
@@ -60,6 +68,7 @@ public:
     {
         if (constructionFailure == 1)
             throw 7;
+        lastTestUI = this;
     }
     ~TestUI() override
     {
@@ -115,6 +124,16 @@ static std::unique_ptr<DAF_NAMESPACE::UIExporter> makeEditor(DGL_NAMESPACE::Appl
         "static-editor", DGL_NAMESPACE::Application::kWindowSystemAuto, app));
 }
 
+// The top-left pixel of a picture written by Window::renderToPicture.
+static bool firstPixelOf(const char* const path, int rgb[3])
+{
+    std::ifstream picture(path);
+    std::string magic;
+    int width = 0, height = 0, maxValue = 0;
+    return picture >> magic >> width >> height >> maxValue >> rgb[0] >> rgb[1] >> rgb[2]
+        && magic == "P3" && width > 0 && height > 0 && maxValue == 255;
+}
+
 template<class Predicate>
 static bool pumpUntil(DGL_NAMESPACE::Application& app, HostWindow& host, Predicate ready)
 {
@@ -141,6 +160,7 @@ int main()
     app.addIdleCallback(&idle);
     auto first = makeEditor(&app);
     auto second = makeEditor(&app);
+    DAF_NAMESPACE::TestUI* const secondUI = DAF_NAMESPACE::lastTestUI;
     DAF_ASSERT_EQUAL(first->plugin_idle(), true, "an editor not shown yet is open");
     first->setWindowVisible(true);
     second->setWindowVisible(true);
@@ -196,6 +216,32 @@ int main()
     DAF_ASSERT_EQUAL(pumpUntil(app, host, [&] {
         return second->getCompletedDisplayCount() > beforeDraw;
     }), true, "sibling must draw after editor destruction");
+
+    // A host cover darkens everything the editor drew, and lifting it brings the editor's colours back.
+    const char* const scratch = std::getenv("TMPDIR");
+    const std::string picture = std::string(scratch != nullptr && scratch[0] != '\0' ? scratch : "/tmp")
+                              + "/daf-static-target-cover-" + std::to_string(getpid()) + ".ppm";
+    const auto drawnPixel = [&](int rgb[3]) -> bool {
+        std::remove(picture.c_str());
+        secondUI->getWindow().renderToPicture(picture.c_str());
+        const uint64_t before = second->getCompletedDisplayCount();
+        second->repaint();
+        return pumpUntil(app, host, [&] { return second->getCompletedDisplayCount() > before; })
+            && firstPixelOf(picture.c_str(), rgb);
+    };
+    int plain[3] = {}, covered[3] = {}, lifted[3] = {};
+    DAF_ASSERT_EQUAL(drawnPixel(plain), true, "an editor renders into a picture");
+    second->setHostCover(0.5f, true);
+    DAF_ASSERT_EQUAL(drawnPixel(covered), true, "a covered editor renders into a picture");
+    second->setHostCover(0.f, false);
+    DAF_ASSERT_EQUAL(drawnPixel(lifted), true, "an editor renders into a picture once uncovered");
+    std::remove(picture.c_str());
+    DAF_ASSERT_EQUAL(plain[2] > 100, true, "the editor draws its own colour");
+    for (int c = 0; c < 3; ++c)
+    {
+        DAF_ASSERT_EQUAL(std::abs(covered[c] - plain[c] / 2) <= 2, true, "a cover at 0.5 halves what the editor drew");
+        DAF_ASSERT_EQUAL(std::abs(lifted[c] - plain[c]) <= 1, true, "a lifted cover leaves the editor's colours");
+    }
 
     auto embedded = makeEditor(&app, host.getNativeWindowHandle());
     if (app.getWindowSystem() == Application::kWindowSystemWayland)

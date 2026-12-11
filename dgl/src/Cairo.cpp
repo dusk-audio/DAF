@@ -883,6 +883,21 @@ void Window::PrivateData::endContext()
 {
 }
 
+void Window::PrivateData::drawHostCover(const float alpha)
+{
+    cairo_t* const handle = reinterpret_cast<const CairoGraphicsContext&>(graphicsContext).handle;
+
+    if (handle == nullptr)
+        return;
+
+    cairo_save(handle);
+    cairo_reset_clip(handle);
+    cairo_set_operator(handle, CAIRO_OPERATOR_OVER);
+    cairo_set_source_rgba(handle, 0.0, 0.0, 0.0, alpha);
+    cairo_paint(handle);
+    cairo_restore(handle);
+}
+
 // --------------------------------------------------------------------------------------------------------------------
 
 END_NAMESPACE_DGL
