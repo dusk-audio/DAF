@@ -37,6 +37,9 @@ nanoseconds to schedule it, or zero to send it as soon as possible. Output uses 
 scheduled with the host's thread and timer precision. A native send failure sets `needsReconnect()`
 and is reported on the next `send()`. An output close discards queued messages. Both directions
 support SysEx messages up to 65,536 bytes including the start and end bytes.
+For ALSA input this limit applies to the reassembled message. Individual variable-length events
+must fit in the kernel sequencer's receive pool. Send large SysEx messages as several smaller
+events, for example in 1,024-byte fragments.
 
 ## Tests
 

@@ -64,7 +64,7 @@ static TestUI* lastTestUI = nullptr;
 class TestUI : public UI
 {
 public:
-    bool useCustomBlendEquation = false;
+    bool useCustomDrawingState = false;
 
     TestUI() : UI(160, 120)
     {
@@ -85,8 +85,12 @@ protected:
     {
         glClearColor(0.1f, 0.4f, 0.6f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
-        if (useCustomBlendEquation)
+        if (useCustomDrawingState)
+        {
             glBlendEquationSeparate(GL_MAX, GL_MIN);
+            glPolygonMode(GL_FRONT, GL_LINE);
+            glPolygonMode(GL_BACK, GL_POINT);
+        }
     }
 };
 
@@ -128,14 +132,22 @@ static std::unique_ptr<DAF_NAMESPACE::UIExporter> makeEditor(DGL_NAMESPACE::Appl
         "static-editor", DGL_NAMESPACE::Application::kWindowSystemAuto, app));
 }
 
-// The top-left pixel of a picture written by Window::renderToPicture.
-static bool firstPixelOf(const char* const path, int rgb[3])
+// Sample the interior so a wireframe cover cannot pass by darkening only an edge.
+static bool centerPixelOf(const char* const path, int rgb[3])
 {
     std::ifstream picture(path);
     std::string magic;
     int width = 0, height = 0, maxValue = 0;
-    return picture >> magic >> width >> height >> maxValue >> rgb[0] >> rgb[1] >> rgb[2]
-        && magic == "P3" && width > 0 && height > 0 && maxValue == 255;
+    if (!(picture >> magic >> width >> height >> maxValue)
+        || magic != "P3" || width <= 0 || height <= 0 || maxValue != 255)
+        return false;
+
+    const std::size_t center = static_cast<std::size_t>(height / 2) * width + width / 2;
+    for (std::size_t pixel = 0; pixel <= center; ++pixel)
+        if (!(picture >> rgb[0] >> rgb[1] >> rgb[2]))
+            return false;
+
+    return true;
 }
 
 template<class Predicate>
@@ -231,10 +243,10 @@ int main()
         const uint64_t before = second->getCompletedDisplayCount();
         second->repaint();
         return pumpUntil(app, host, [&] { return second->getCompletedDisplayCount() > before; })
-            && firstPixelOf(picture.c_str(), rgb);
+            && centerPixelOf(picture.c_str(), rgb);
     };
     int plain[3] = {}, covered[3] = {}, lifted[3] = {};
-    secondUI->useCustomBlendEquation = true;
+    secondUI->useCustomDrawingState = true;
     DAF_ASSERT_EQUAL(drawnPixel(plain), true, "an editor renders into a picture");
     second->setHostCover(0.5f, true);
     DAF_ASSERT_EQUAL(drawnPixel(covered), true, "a covered editor renders into a picture");
@@ -245,9 +257,14 @@ int main()
         glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &alphaEquation);
         DAF_ASSERT_EQUAL(rgbEquation, GL_MAX, "the cover restores the editor's RGB blend equation");
         DAF_ASSERT_EQUAL(alphaEquation, GL_MIN, "the cover restores the editor's alpha blend equation");
+        GLint polygonModes[2] = {};
+        glGetIntegerv(GL_POLYGON_MODE, polygonModes);
+        DAF_ASSERT_EQUAL(polygonModes[0], GL_LINE, "the cover restores the editor's front polygon mode");
+        DAF_ASSERT_EQUAL(polygonModes[1], GL_POINT, "the cover restores the editor's back polygon mode");
         glBlendEquation(GL_FUNC_ADD);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
     }
-    secondUI->useCustomBlendEquation = false;
+    secondUI->useCustomDrawingState = false;
     second->setHostCover(0.f, false);
     DAF_ASSERT_EQUAL(drawnPixel(lifted), true, "an editor renders into a picture once uncovered");
     std::remove(picture.c_str());
