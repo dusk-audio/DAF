@@ -64,6 +64,8 @@ static TestUI* lastTestUI = nullptr;
 class TestUI : public UI
 {
 public:
+    bool useCustomBlendEquation = false;
+
     TestUI() : UI(160, 120)
     {
         if (constructionFailure == 1)
@@ -83,6 +85,8 @@ protected:
     {
         glClearColor(0.1f, 0.4f, 0.6f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
+        if (useCustomBlendEquation)
+            glBlendEquationSeparate(GL_MAX, GL_MIN);
     }
 };
 
@@ -230,9 +234,20 @@ int main()
             && firstPixelOf(picture.c_str(), rgb);
     };
     int plain[3] = {}, covered[3] = {}, lifted[3] = {};
+    secondUI->useCustomBlendEquation = true;
     DAF_ASSERT_EQUAL(drawnPixel(plain), true, "an editor renders into a picture");
     second->setHostCover(0.5f, true);
     DAF_ASSERT_EQUAL(drawnPixel(covered), true, "a covered editor renders into a picture");
+    {
+        const DGL_NAMESPACE::Window::ScopedGraphicsContext context(secondUI->getWindow());
+        GLint rgbEquation = 0, alphaEquation = 0;
+        glGetIntegerv(GL_BLEND_EQUATION_RGB, &rgbEquation);
+        glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &alphaEquation);
+        DAF_ASSERT_EQUAL(rgbEquation, GL_MAX, "the cover restores the editor's RGB blend equation");
+        DAF_ASSERT_EQUAL(alphaEquation, GL_MIN, "the cover restores the editor's alpha blend equation");
+        glBlendEquation(GL_FUNC_ADD);
+    }
+    secondUI->useCustomBlendEquation = false;
     second->setHostCover(0.f, false);
     DAF_ASSERT_EQUAL(drawnPixel(lifted), true, "an editor renders into a picture once uncovered");
     std::remove(picture.c_str());

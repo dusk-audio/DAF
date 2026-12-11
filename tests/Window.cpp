@@ -24,6 +24,10 @@
 #include "dgl/src/Application.cpp"
 #include "dgl/src/ApplicationPrivateData.cpp"
 #include "dgl/src/Geometry.cpp"
+#include "dgl/src/SubWidget.cpp"
+#include "dgl/src/SubWidgetPrivateData.cpp"
+#include "dgl/src/TopLevelWidget.cpp"
+#include "dgl/src/TopLevelWidgetPrivateData.cpp"
 #include "dgl/src/Widget.cpp"
 #include "dgl/src/WidgetPrivateData.cpp"
 #include "dgl/src/Window.cpp"
@@ -129,6 +133,30 @@ struct ClosingIdle : DGL_NAMESPACE::IdleCallback
 {
     std::function<void()> step;
     void idleCallback() override { step(); }
+};
+
+struct PointerProbe : DGL_NAMESPACE::TopLevelWidget
+{
+    explicit PointerProbe(DGL_NAMESPACE::Window& window) : TopLevelWidget(window) {}
+
+    unsigned presses = 0, releases = 0, scrolls = 0;
+
+    bool onMouse(const MouseEvent& event) override
+    {
+        if (event.press)
+            ++presses;
+        else
+            ++releases;
+        return true;
+    }
+
+    bool onScroll(const ScrollEvent&) override
+    {
+        ++scrolls;
+        return true;
+    }
+
+    void onDisplay() override {}
 };
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -427,9 +455,12 @@ int main()
         using Covered = DAF_NAMESPACE::PluginWindow;
         Application app(true);
         Covered win(app, 160, 160, 1.0);
+        PointerProbe pointer(win);
         win.sendPointer(Covered::kPointerPress);
         win.sendPointer(Covered::kPointerRelease);
         DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 0u, "an uncovered window holds no press back");
+        DAF_ASSERT_EQUAL(pointer.presses, 1u, "an uncovered press reaches the widget");
+        DAF_ASSERT_EQUAL(pointer.releases, 1u, "an uncovered release reaches the widget");
 
         win.setHostCover(0.82f, true);
         win.sendPointer(Covered::kPointerPress);
@@ -438,6 +469,14 @@ int main()
         win.sendPointer(Covered::kPointerPress);
         DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 2u, "a covered window counts each press it holds back");
         DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 0u, "taking the presses resets the count");
+        DAF_ASSERT_EQUAL(pointer.presses, 1u, "a covered press stays with the host");
+        DAF_ASSERT_EQUAL(pointer.releases, 2u, "a covered release still reaches the widget");
+        DAF_ASSERT_EQUAL(pointer.scrolls, 0u, "a covered scroll stays with the host");
+
+        win.setWaitingForClipboard(true);
+        win.sendPointer(Covered::kPointerPress);
+        win.setWaitingForClipboard(false);
+        DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 1u, "a covered press is counted during clipboard retrieval");
 
         win.setHostCover(0.f, true);
         win.sendPointer(Covered::kPointerPress);
@@ -445,7 +484,10 @@ int main()
 
         win.setHostCover(0.f, false);
         win.sendPointer(Covered::kPointerPress);
+        win.sendPointer(Covered::kPointerScroll);
         DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 0u, "a lifted cover lets presses through");
+        DAF_ASSERT_EQUAL(pointer.presses, 2u, "a lifted cover delivers presses to the widget");
+        DAF_ASSERT_EQUAL(pointer.scrolls, 1u, "a lifted cover delivers scrolls to the widget");
     }
 
     // Top-level geometry used to save and restore a window across sessions.

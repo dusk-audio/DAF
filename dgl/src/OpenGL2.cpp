@@ -33,6 +33,10 @@
 
 START_NAMESPACE_DGL
 
+#ifdef DAF_OS_WINDOWS
+# include "pugl/gl.h"
+#endif
+
 // --------------------------------------------------------------------------------------------------------------------
 // Check for correct build config
 
@@ -566,6 +570,16 @@ void Window::PrivateData::endContext()
 {
 }
 
+#ifdef DAF_OS_WINDOWS
+static PFNGLBLENDEQUATIONPROC getBlendEquation(const char* const name)
+{
+    const PuglGlFunc proc = puglGetProcAddress(name);
+    const uintptr_t address = reinterpret_cast<uintptr_t>(proc);
+    // Some WGL drivers return a small integer or -1 for an unsupported function.
+    return address > 3 && address != UINTPTR_MAX ? reinterpret_cast<PFNGLBLENDEQUATIONPROC>(address) : nullptr;
+}
+#endif
+
 void Window::PrivateData::drawHostCover(const float alpha)
 {
     const PuglArea size = puglGetSizeHint(view, PUGL_CURRENT_SIZE);
@@ -583,6 +597,16 @@ void Window::PrivateData::drawHostCover(const float alpha)
     glDisable(GL_ALPHA_TEST);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   #ifdef DAF_OS_WINDOWS
+    // OpenGL 1.1 already uses additive blending and does not export glBlendEquation.
+    PFNGLBLENDEQUATIONPROC blendEquation = getBlendEquation("glBlendEquation");
+    if (blendEquation == nullptr)
+        blendEquation = getBlendEquation("glBlendEquationEXT");
+    if (blendEquation != nullptr)
+        blendEquation(GL_FUNC_ADD);
+   #else
+    glBlendEquation(GL_FUNC_ADD);
+   #endif
     glViewport(0, 0, static_cast<GLsizei>(size.width), static_cast<GLsizei>(size.height));
     glMatrixMode(GL_PROJECTION);
     glPushMatrix();
