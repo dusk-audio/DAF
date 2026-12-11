@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
+#include <mutex>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -241,36 +243,80 @@ private:
     std::atomic<unsigned int>& active_;
 };
 
+// A live WinMM handle can still call back after close fails. Retry briefly
+// here, then keep the handle and cookie for the next open or close rather than
+// starting a thread that could outlive the module.
+template<class State>
+class DeferredCloses {
+public:
+    void close(std::unique_ptr<State> state) noexcept
+    {
+        retry();
+        if (state->tryClose())
+            return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (!state->tryClose())
+            retain(std::move(state));
+    }
+
+    void retry() noexcept
+    {
+        State* next = pending_.exchange(nullptr, std::memory_order_acquire);
+        while (next)
+        {
+            std::unique_ptr<State> state(next);
+            next = state->nextClose;
+            if (!state->tryClose())
+                retain(std::move(state));
+        }
+    }
+
+private:
+    void retain(std::unique_ptr<State> state) noexcept
+    {
+        // Ownership transfers to the list without an allocation, even when
+        // WinMM failed to close because it ran out of memory.
+        State* const retained = state.release();
+        State* previous = pending_.load(std::memory_order_relaxed);
+        do
+        {
+            retained->nextClose = previous;
+        } while (!pending_.compare_exchange_weak(previous, retained, std::memory_order_acq_rel,
+                                                  std::memory_order_relaxed));
+    }
+
+    // Do not destroy cookies still owned by WinMM during static teardown.
+    std::atomic<State*> pending_{nullptr};
+};
+
 constexpr std::size_t captureBufferSize = 4096;
 constexpr std::size_t captureBuffers = maxMessageSize / captureBufferSize;
-static_assert(captureBuffers <= 16, "Capture masks allow 16 headers");
+static_assert(captureBuffers <= 32, "The capture mask allows 32 headers");
 
 class CaptureHeaders {
 public:
     void beginAdd(unsigned int index) noexcept
     {
-        state_.fetch_or(pendingBit(index), std::memory_order_acq_rel);
+        // The driver can complete a buffer before midiInAddBuffer returns.
+        state_.fetch_or(uint64_t{1} << index, std::memory_order_acq_rel);
     }
 
-    void finishAdd(unsigned int index, bool success) noexcept
+    void failedAdd(unsigned int index) noexcept
     {
-        const uint64_t pending = pendingBit(index);
-        const uint64_t queued = success ? uint64_t{1} << index : 0;
-        uint64_t state = state_.load(std::memory_order_acquire);
-        // A synchronous callback can return a header before midiInAddBuffer ends.
-        while ((state & pending) &&
-               !state_.compare_exchange_weak(state, (state & ~pending) | queued, std::memory_order_acq_rel)) {}
+        state_.fetch_and(~(uint64_t{1} << index), std::memory_order_acq_rel);
     }
 
     uint32_t returned(unsigned int index) noexcept
     {
-        const uint64_t returned = (uint64_t{1} << index) | pendingBit(index);
+        const uint64_t returned = uint64_t{1} << index;
         uint64_t state = state_.load(std::memory_order_acquire);
         uint64_t next;
         do
         {
             next = state & ~returned;
-            if ((next & 0xffff) == 0)
+            // A header being added can already be available to WinMM. Only
+            // reset once no queued or pending headers remain.
+            if ((next & UINT32_MAX) == 0)
                 next += uint64_t{1} << 32;
         } while (!state_.compare_exchange_weak(state, next, std::memory_order_acq_rel));
         // The bytes in the last available header precede any unbuffered data.
@@ -283,9 +329,7 @@ public:
     }
 
 private:
-    static uint64_t pendingBit(unsigned int index) noexcept { return uint64_t{1} << (16 + index); }
-
-    // Available buffers, pending adds, then the SysEx exhaustion generation.
+    // The mask of queued or pending headers, then the SysEx exhaustion generation.
     std::atomic<uint64_t> state_{0};
 };
 
@@ -297,6 +341,27 @@ struct CaptureBuffer {
 };
 
 struct CaptureState {
+    explicit CaptureState(const WinMmApi& entryPoints) : api(entryPoints) {}
+
+    bool tryClose() noexcept
+    {
+        if (!device)
+            return true;
+        if (std::any_of(buffers.begin(), buffers.end(), [](const CaptureBuffer& buffer) { return buffer.prepared; }))
+            api.inputReset(device);
+        for (auto& buffer : buffers)
+            if (buffer.prepared && api.inputUnprepare(device, &buffer.header, sizeof(buffer.header)) == MMSYSERR_NOERROR)
+                buffer.prepared = false;
+        const MMRESULT status = api.inputClose(device);
+        if (status != MMSYSERR_NOERROR && status != MMSYSERR_INVALHANDLE)
+            return false;
+        CallbackActivity::wait(callbacks);
+        return true;
+    }
+
+    const WinMmApi api;
+    HMIDIIN device = nullptr;
+    CaptureState* nextClose = nullptr;
     WakeEvent wake;
     CallbackQueue queue;
     CaptureHeaders headers;
@@ -305,6 +370,8 @@ struct CaptureState {
     std::atomic<bool> accepting{false};
     std::atomic<bool> disconnected{false};
 };
+
+DeferredCloses<CaptureState> captureCloses;
 
 void CALLBACK inputCallback(HMIDIIN, UINT message, DWORD_PTR context, DWORD_PTR data, DWORD_PTR milliseconds)
 {
@@ -347,7 +414,7 @@ uint64_t inputTime(uint64_t started, DWORD milliseconds) noexcept
 
 class WinInput final : public QueuedInput {
 public:
-    explicit WinInput(const WinMmApi& api) : api_(api) {}
+    explicit WinInput(const WinMmApi& api) : state_(new CaptureState(api)) {}
     ~WinInput() override
     {
         state_->accepting.store(false, std::memory_order_release);
@@ -356,36 +423,25 @@ public:
             SetEvent(state_->wake.handle);
             worker_.join();
         }
-        if (device_)
-        {
-            api_.inputReset(device_);
-            for (auto& buffer : state_->buffers)
-                if (buffer.prepared)
-                    api_.inputUnprepare(device_, &buffer.header, sizeof(buffer.header));
-            const MMRESULT status = api_.inputClose(device_);
-            // A failed close can leave the headers and callback cookie in use.
-            if (status != MMSYSERR_NOERROR && status != MMSYSERR_INVALHANDLE)
-                state_.release();
-            else
-                CallbackActivity::wait(state_->callbacks);
-        }
+        captureCloses.close(std::move(state_));
     }
 
     bool open(UINT index, const std::string& id, std::string& error)
     {
+        captureCloses.retry();
         if (!state_->wake.handle)
         {
             error = "WinMM could not create an input wake event";
             return false;
         }
-        MMRESULT status = api_.inputOpen(&device_, index, reinterpret_cast<DWORD_PTR>(&inputCallback),
-                                        reinterpret_cast<DWORD_PTR>(state_.get()), CALLBACK_FUNCTION | MIDI_IO_STATUS);
+        MMRESULT status = state_->api.inputOpen(&state_->device, index, reinterpret_cast<DWORD_PTR>(&inputCallback),
+                                                reinterpret_cast<DWORD_PTR>(state_.get()), CALLBACK_FUNCTION | MIDI_IO_STATUS);
         if (status != MMSYSERR_NOERROR)
         {
             error = errorText("open MIDI input", status);
             return false;
         }
-        if (!verifyOpenDevice(api_, Direction::Input, id, index, error))
+        if (!verifyOpenDevice(state_->api, Direction::Input, id, index, error))
             return false;
         state_->accepting.store(true, std::memory_order_release);
         for (std::size_t i = 0; i < state_->buffers.size(); ++i)
@@ -394,7 +450,7 @@ public:
             buffer.header.lpData = reinterpret_cast<LPSTR>(buffer.bytes.data());
             buffer.header.dwBufferLength = static_cast<DWORD>(buffer.bytes.size());
             buffer.header.dwUser = i;
-            status = api_.inputPrepare(device_, &buffer.header, sizeof(buffer.header));
+            status = state_->api.inputPrepare(state_->device, &buffer.header, sizeof(buffer.header));
             if (status != MMSYSERR_NOERROR)
             {
                 error = errorText("prepare a MIDI input buffer", status);
@@ -409,7 +465,7 @@ public:
             }
         }
         started_ = hostTimeNs();
-        status = api_.inputStart(device_);
+        status = state_->api.inputStart(state_->device);
         if (status != MMSYSERR_NOERROR)
         {
             error = errorText("start MIDI input", status);
@@ -432,8 +488,9 @@ private:
     {
         const auto index = static_cast<unsigned int>(buffer.header.dwUser);
         state_->headers.beginAdd(index);
-        const MMRESULT status = api_.inputAdd(device_, &buffer.header, sizeof(buffer.header));
-        state_->headers.finishAdd(index, status == MMSYSERR_NOERROR);
+        const MMRESULT status = state_->api.inputAdd(state_->device, &buffer.header, sizeof(buffer.header));
+        if (status != MMSYSERR_NOERROR)
+            state_->headers.failedAdd(index);
         return status;
     }
 
@@ -469,7 +526,7 @@ private:
         if (generationChange && !stale)
         {
             nativeGeneration_ = packet.nativeGeneration;
-            noteDroppedPacket();
+            breakInputStream();
         }
         if (packet.message == MIM_LONGDATA || packet.message == MIM_LONGERROR)
         {
@@ -528,9 +585,7 @@ private:
         }
     }
 
-    const WinMmApi api_;
-    std::unique_ptr<CaptureState> state_{new CaptureState};
-    HMIDIIN device_ = nullptr;
+    std::unique_ptr<CaptureState> state_;
     std::thread worker_;
     uint64_t started_ = 0;
     uint32_t reportedDrops_ = 0;
@@ -545,12 +600,37 @@ struct OutputBuffer {
 };
 
 struct OutputState {
+    explicit OutputState(const WinMmApi& entryPoints) : api(entryPoints) {}
+
+    bool tryClose() noexcept
+    {
+        if (!device)
+            return true;
+        if (std::any_of(buffers.begin(), buffers.end(), [](const OutputBuffer& buffer) {
+                return buffer.inFlight.load(std::memory_order_acquire);
+            }))
+            api.outputReset(device);
+        for (auto& buffer : buffers)
+            if (buffer.prepared && api.outputUnprepare(device, &buffer.header, sizeof(buffer.header)) == MMSYSERR_NOERROR)
+                buffer.prepared = false;
+        const MMRESULT status = api.outputClose(device);
+        if (status != MMSYSERR_NOERROR && status != MMSYSERR_INVALHANDLE)
+            return false;
+        CallbackActivity::wait(callbacks);
+        return true;
+    }
+
+    const WinMmApi api;
+    HMIDIOUT device = nullptr;
+    OutputState* nextClose = nullptr;
     WakeEvent completed;
     std::array<OutputBuffer, 4> buffers;
     std::atomic<unsigned int> callbacks{0};
     std::atomic<bool> cancelled{false};
     std::atomic<bool> disconnected{false};
 };
+
+DeferredCloses<OutputState> outputCloses;
 
 void CALLBACK outputCallback(HMIDIOUT, UINT message, DWORD_PTR context, DWORD_PTR data, DWORD_PTR)
 {
@@ -573,41 +653,29 @@ void CALLBACK outputCallback(HMIDIOUT, UINT message, DWORD_PTR context, DWORD_PT
 
 class WinOutput final : public OutputPort {
 public:
-    explicit WinOutput(const WinMmApi& api) : api_(api) {}
+    explicit WinOutput(const WinMmApi& api) : state_(new OutputState(api)) {}
     ~WinOutput() override
     {
-        if (!device_)
-            return;
-        if (std::any_of(state_->buffers.begin(), state_->buffers.end(), [](const OutputBuffer& buffer) {
-                return buffer.inFlight.load(std::memory_order_acquire);
-            }))
-            api_.outputReset(device_);
-        for (auto& buffer : state_->buffers)
-            if (buffer.prepared)
-                api_.outputUnprepare(device_, &buffer.header, sizeof(buffer.header));
-        const MMRESULT status = api_.outputClose(device_);
-        // Keep the callback cookie and buffers valid if WinMM still owns them.
-        if (status != MMSYSERR_NOERROR && status != MMSYSERR_INVALHANDLE)
-            state_.release();
-        else
-            CallbackActivity::wait(state_->callbacks);
+        outputCloses.close(std::move(state_));
     }
 
     bool open(UINT index, const std::string& id, std::string& error)
     {
+        outputCloses.retry();
         if (!state_->completed.handle)
         {
             error = "WinMM could not create an output completion event";
             return false;
         }
-        const MMRESULT status = api_.outputOpen(&device_, index, reinterpret_cast<DWORD_PTR>(&outputCallback),
-                                               reinterpret_cast<DWORD_PTR>(state_.get()), CALLBACK_FUNCTION);
+        const MMRESULT status = state_->api.outputOpen(&state_->device, index,
+                                                       reinterpret_cast<DWORD_PTR>(&outputCallback),
+                                                       reinterpret_cast<DWORD_PTR>(state_.get()), CALLBACK_FUNCTION);
         if (status != MMSYSERR_NOERROR)
         {
             error = errorText("open MIDI output", status);
             return false;
         }
-        if (!verifyOpenDevice(api_, Direction::Output, id, index, error))
+        if (!verifyOpenDevice(state_->api, Direction::Output, id, index, error))
             return false;
         id_ = id;
         return true;
@@ -615,7 +683,10 @@ public:
 
     void cancelPending() noexcept override
     {
-        state_->cancelled.store(true, std::memory_order_release);
+        {
+            const std::lock_guard<std::mutex> lock(submitMutex_);
+            state_->cancelled.store(true, std::memory_order_release);
+        }
         SetEvent(state_->completed.handle);
     }
 
@@ -632,35 +703,60 @@ public:
         DWORD packed = 0;
         for (std::size_t i = 0; i < size; ++i)
             packed |= DWORD(bytes[i]) << (i * 8);
-        MMRESULT status;
-        do
-        {
-            status = api_.outputShort(device_, packed);
-        } while (status == MIDIERR_NOTREADY && waitForCompletion(true, error));
-        if (status != MMSYSERR_NOERROR)
-            error = errorText("send MIDI output", status);
-        return status == MMSYSERR_NOERROR;
+        return submit([&] { return state_->api.outputShort(state_->device, packed); }, "send MIDI output", error);
     }
 
 private:
-    bool waitForCompletion(bool retryNotReady, std::string& error) const
+    bool stopped() const noexcept
     {
-        if (state_->cancelled.load(std::memory_order_acquire) ||
-            state_->disconnected.load(std::memory_order_acquire))
+        return state_->cancelled.load(std::memory_order_acquire) ||
+               state_->disconnected.load(std::memory_order_acquire);
+    }
+
+    bool waitForCompletion(bool retryNotReady, std::string& error)
+    {
+        if (stopped())
             return false;
         // A driver that returns NOTREADY may have no pending completion.
         const DWORD status = WaitForSingleObject(state_->completed.handle, retryNotReady ? 10 : 500);
-        if (state_->cancelled.load(std::memory_order_acquire) ||
-            state_->disconnected.load(std::memory_order_acquire))
+        if (stopped() || (status != WAIT_OBJECT_0 && status != WAIT_TIMEOUT))
             return false;
-        if (status != WAIT_TIMEOUT)
-            return status == WAIT_OBJECT_0;
-        if (retryNotReady)
+        // Some drivers do not signal removal while there are pending messages
+        // or while every send reports NOTREADY. Poll without scanning on each retry.
+        const uint64_t now = hostTimeNs();
+        if (now < nextRemovalCheck_)
             return true;
-        // Disconnect may leave every SysEx header pending without a callback.
-        // A slow but present port can wait for completion indefinitely.
+        nextRemovalCheck_ = now + 500000000;
         UINT index = 0;
-        return resolve(api_, Direction::Output, id_, index, error);
+        return resolve(state_->api, Direction::Output, id_, index, error);
+    }
+
+    template<class Send>
+    bool submit(Send send, const char* operation, std::string& error)
+    {
+        for (;;)
+        {
+            MMRESULT status;
+            {
+                // Cancellation and native submission use the same lock. A
+                // completed buffer cannot start another send after cancellation.
+                const std::lock_guard<std::mutex> lock(submitMutex_);
+                if (stopped())
+                {
+                    error = "WinMM MIDI output stopped before submission";
+                    return false;
+                }
+                status = send();
+            }
+            if (status == MMSYSERR_NOERROR)
+                return true;
+            if (status != MIDIERR_NOTREADY || !waitForCompletion(true, error))
+            {
+                if (error.empty())
+                    error = errorText(operation, status);
+                return false;
+            }
+        }
     }
 
     bool sendLong(const uint8_t* bytes, std::size_t size, std::string& error)
@@ -674,7 +770,7 @@ private:
                     continue;
                 if (buffer.prepared)
                 {
-                    const MMRESULT status = api_.outputUnprepare(device_, &buffer.header, sizeof(buffer.header));
+                    const MMRESULT status = state_->api.outputUnprepare(state_->device, &buffer.header, sizeof(buffer.header));
                     if (status != MMSYSERR_NOERROR)
                     {
                         error = errorText("recycle a SysEx output buffer", status);
@@ -688,23 +784,20 @@ private:
                 buffer.header.lpData = reinterpret_cast<LPSTR>(buffer.bytes.data());
                 buffer.header.dwBufferLength = static_cast<DWORD>(size);
                 buffer.header.dwUser = i;
-                MMRESULT status = api_.outputPrepare(device_, &buffer.header, sizeof(buffer.header));
+                const MMRESULT status = state_->api.outputPrepare(state_->device, &buffer.header, sizeof(buffer.header));
                 if (status != MMSYSERR_NOERROR)
                 {
                     error = errorText("prepare a SysEx output buffer", status);
                     return false;
                 }
                 buffer.prepared = true;
-                do
-                {
+                return submit([&] {
                     buffer.inFlight.store(true, std::memory_order_release);
-                    status = api_.outputLong(device_, &buffer.header, sizeof(buffer.header));
-                    if (status == MMSYSERR_NOERROR)
-                        return true;
-                    buffer.inFlight.store(false, std::memory_order_release);
-                } while (status == MIDIERR_NOTREADY && waitForCompletion(true, error));
-                error = errorText("send SysEx output", status);
-                return false;
+                    const MMRESULT result = state_->api.outputLong(state_->device, &buffer.header, sizeof(buffer.header));
+                    if (result != MMSYSERR_NOERROR)
+                        buffer.inFlight.store(false, std::memory_order_release);
+                    return result;
+                }, "send SysEx output", error);
             }
         } while (waitForCompletion(false, error));
         if (error.empty())
@@ -712,10 +805,10 @@ private:
         return false;
     }
 
-    const WinMmApi api_;
-    std::unique_ptr<OutputState> state_{new OutputState};
+    std::unique_ptr<OutputState> state_;
+    std::mutex submitMutex_;
     std::string id_;
-    HMIDIOUT device_ = nullptr;
+    uint64_t nextRemovalCheck_ = 0;
 };
 
 class WinMmDevices final : public DeviceType {

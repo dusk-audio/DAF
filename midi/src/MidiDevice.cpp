@@ -223,7 +223,7 @@ struct QueuedInput::Data {
     static constexpr unsigned chunkSize = 256;
     static constexpr unsigned capacity = 512;
     static constexpr uint64_t writing = 1;
-    static constexpr uint64_t lossStep = 2;
+    static constexpr uint64_t generationStep = 2;
 
     struct Chunk {
         uint64_t time;
@@ -234,8 +234,9 @@ struct QueuedInput::Data {
 
     std::array<Chunk, capacity> chunks;
     std::atomic<unsigned> nextWrite{0}, nextRead{0};
-    // Claiming the producer also captures the loss generation.
+    // Claiming the producer also captures the decoder generation.
     std::atomic<uint64_t> producer{0};
+    std::atomic<uint64_t> dropped{0};
     std::atomic<bool> disconnected{false};
     Decoder decoder;
     uint64_t readGeneration = 0;
@@ -258,7 +259,7 @@ bool QueuedInput::pushBytes(const uint8_t* bytes, std::size_t size, uint64_t tim
         noteDroppedPacket();
         return false;
     }
-    const uint64_t generation = state / Data::lossStep;
+    const uint64_t generation = state / Data::generationStep;
 
     unsigned write = data.nextWrite.load(std::memory_order_relaxed);
     const unsigned needed = static_cast<unsigned>((size + Data::chunkSize - 1) / Data::chunkSize);
@@ -284,9 +285,15 @@ bool QueuedInput::pushBytes(const uint8_t* bytes, std::size_t size, uint64_t tim
     return true;
 }
 
+void QueuedInput::breakInputStream() noexcept
+{
+    fData->producer.fetch_add(Data::generationStep, std::memory_order_relaxed);
+}
+
 void QueuedInput::noteDroppedPacket() noexcept
 {
-    fData->producer.fetch_add(Data::lossStep, std::memory_order_relaxed);
+    breakInputStream();
+    fData->dropped.fetch_add(1, std::memory_order_relaxed);
 }
 
 void QueuedInput::markDisconnected() noexcept
@@ -296,7 +303,7 @@ void QueuedInput::markDisconnected() noexcept
 
 uint64_t QueuedInput::droppedPackets() const noexcept
 {
-    return fData->producer.load(std::memory_order_relaxed) / Data::lossStep;
+    return fData->dropped.load(std::memory_order_relaxed);
 }
 
 bool QueuedInput::needsReconnect() const noexcept

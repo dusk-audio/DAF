@@ -20,6 +20,8 @@ public:
 protected:
     // Copies a native packet without allocating or waiting on a consumer.
     bool pushBytes(const uint8_t* bytes, std::size_t size, uint64_t time) noexcept;
+    // Break the decoder stream when a native gap is possible but loss is unconfirmed.
+    void breakInputStream() noexcept;
     void noteDroppedPacket() noexcept;
     void markDisconnected() noexcept;
 

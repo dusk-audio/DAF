@@ -28,6 +28,8 @@ bounded queue. The reader does the decoding and can allocate, so run it on a con
 the audio callback. `Message::hostTimeNs` uses the monotonic clock returned by `Midi::hostTimeNs()`.
 CoreMIDI and WinMM use native input timestamps when available. ALSA timestamps at sequencer receipt.
 `droppedPackets()` reports packet loss. A loss discards partial decoding state before the next packet.
+WinMM can discard SysEx bytes without reporting an error when it runs out of capture buffers.
+The loss count includes observed drops only.
 The decoder expands running status and supplies the end byte for an implicitly terminated SysEx.
 
 `Output::send()` queues one complete wire message with a status byte. Supply a host time in

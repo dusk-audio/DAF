@@ -67,10 +67,12 @@ struct Fixture {
     unsigned inputIndex = 99, outputIndex = 99;
     unsigned inputPrepared = 0, inputUnprepared = 0, inputStarts = 0, inputCloses = 0;
     unsigned outputPrepared = 0, outputUnprepared = 0, outputCloses = 0, outputResets = 0;
-    unsigned shortOutputAttempts = 0;
+    unsigned shortOutputAttempts = 0, longOutputAttempts = 0;
     unsigned failInputPrepareAt = 0;
+    unsigned failInputCloses = 0, failOutputCloses = 0;
     bool moveInputOnOpen = false, moveOutputOnOpen = false;
-    bool pauseRecycle = false, recyclePaused = false;
+    bool pauseRecycle = false, pauseRecycleAfterQueue = false, recyclePaused = false;
+    bool pauseOutputPrepare = false, outputPreparePaused = false;
     std::atomic<bool> deferOutputDone{false};
     std::atomic<bool> outputNotReady{false};
     std::atomic<bool> outputPresent{true};
@@ -108,10 +110,12 @@ struct Fixture {
         std::unique_lock<std::mutex> lock(mutex);
         assert(ready.wait_for(lock, std::chrono::seconds(3), [&] { return sent.size() >= count; }));
     }
-    void waitForShortAttempts(unsigned count)
+    void waitForOutputAttempts(unsigned count, bool sysEx = false)
     {
         std::unique_lock<std::mutex> lock(mutex);
-        assert(ready.wait_for(lock, std::chrono::seconds(3), [&] { return shortOutputAttempts >= count; }));
+        assert(ready.wait_for(lock, std::chrono::seconds(3), [&] {
+            return (sysEx ? longOutputAttempts : shortOutputAttempts) >= count;
+        }));
     }
     void waitForBuffers(std::size_t count)
     {
@@ -123,11 +127,20 @@ struct Fixture {
         std::unique_lock<std::mutex> lock(mutex);
         assert(ready.wait_for(lock, std::chrono::seconds(3), [&] { return recyclePaused; }));
     }
-    void pauseNextRecycle()
+    void pauseNextRecycle(bool afterQueue = false)
     {
         const std::lock_guard<std::mutex> lock(mutex);
         recyclePaused = false;
         pauseRecycle = true;
+        pauseRecycleAfterQueue = afterQueue;
+    }
+    void maybePauseRecycle(std::unique_lock<std::mutex>& lock, bool queued)
+    {
+        if (!pauseRecycle || pauseRecycleAfterQueue != queued)
+            return;
+        recyclePaused = true;
+        ready.notify_all();
+        assert(ready.wait_for(lock, std::chrono::seconds(3), [&] { return !pauseRecycle; }));
     }
     void resumeRecycle(const std::vector<uint8_t>& synchronous = {})
     {
@@ -135,6 +148,27 @@ struct Fixture {
         synchronousInput = synchronous;
         pauseRecycle = false;
         ready.notify_all();
+    }
+    void pauseNextOutputPrepare()
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        pauseOutputPrepare = true;
+    }
+    void waitForOutputPreparePause()
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        assert(ready.wait_for(lock, std::chrono::seconds(3), [&] { return outputPreparePaused; }));
+    }
+    void resumeOutputPrepare()
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        pauseOutputPrepare = false;
+        ready.notify_all();
+    }
+    void disconnectOutput()
+    {
+        DriverCall guard;
+        output(outputHandle(), MOM_CLOSE, outputCookie, 0, 0);
     }
     void outputDone(MIDIHDR* header)
     {
@@ -227,12 +261,7 @@ struct Fixture {
     {
         assert(!inDriverCallback && size == sizeof(*header) && (header->dwFlags & MHDR_PREPARED));
         std::unique_lock<std::mutex> lock(fixture->mutex);
-        if (fixture->pauseRecycle)
-        {
-            fixture->recyclePaused = true;
-            fixture->ready.notify_all();
-            assert(fixture->ready.wait_for(lock, std::chrono::seconds(3), [] { return !fixture->pauseRecycle; }));
-        }
+        fixture->maybePauseRecycle(lock, false);
         assert(std::find(fixture->inputBuffers.begin(), fixture->inputBuffers.end(), header) == fixture->inputBuffers.end());
         if (!fixture->synchronousInput.empty())
         {
@@ -245,6 +274,7 @@ struct Fixture {
         header->dwFlags = MHDR_PREPARED | MHDR_INQUEUE;
         fixture->inputBuffers.push_back(header);
         fixture->ready.notify_all();
+        fixture->maybePauseRecycle(lock, true);
         return MMSYSERR_NOERROR;
     }
     static MMRESULT WINAPI inputStart(HMIDIIN)
@@ -278,6 +308,11 @@ struct Fixture {
     {
         assert(!inDriverCallback && fixture->inputBuffers.empty());
         ++fixture->inputCloses;
+        if (fixture->failInputCloses > 0)
+        {
+            --fixture->failInputCloses;
+            return MMSYSERR_NOMEM;
+        }
         DriverCall guard;
         fixture->input(inputHandle(), MIM_CLOSE, fixture->inputCookie, 0, 0);
         return MMSYSERR_NOERROR;
@@ -296,6 +331,13 @@ struct Fixture {
     static MMRESULT WINAPI outputPrepare(HMIDIOUT, LPMIDIHDR header, UINT size)
     {
         assert(!inDriverCallback && size == sizeof(*header) && header->lpData && header->dwBufferLength && !header->dwFlags);
+        std::unique_lock<std::mutex> lock(fixture->mutex);
+        if (fixture->pauseOutputPrepare)
+        {
+            fixture->outputPreparePaused = true;
+            fixture->ready.notify_all();
+            assert(fixture->ready.wait_for(lock, std::chrono::seconds(3), [] { return !fixture->pauseOutputPrepare; }));
+        }
         ++fixture->outputPrepared;
         header->dwFlags = MHDR_PREPARED;
         return MMSYSERR_NOERROR;
@@ -317,6 +359,10 @@ struct Fixture {
         const bool defer = fixture->deferOutputDone.load();
         {
             const std::lock_guard<std::mutex> lock(fixture->mutex);
+            ++fixture->longOutputAttempts;
+            fixture->ready.notify_all();
+            if (fixture->outputNotReady.load())
+                return MIDIERR_NOTREADY;
             header->dwFlags = MHDR_PREPARED | MHDR_INQUEUE;
             const auto* begin = reinterpret_cast<const uint8_t*>(header->lpData);
             fixture->sent.push_back({hostTimeNs(), 0, header, {begin, begin + header->dwBufferLength}});
@@ -348,8 +394,12 @@ struct Fixture {
     {
         assert(!inDriverCallback && fixture->outputBuffers.empty());
         ++fixture->outputCloses;
-        DriverCall guard;
-        fixture->output(outputHandle(), MOM_CLOSE, fixture->outputCookie, 0, 0);
+        if (fixture->failOutputCloses > 0)
+        {
+            --fixture->failOutputCloses;
+            return MMSYSERR_NOMEM;
+        }
+        fixture->disconnectOutput();
         return MMSYSERR_NOERROR;
     }
 
@@ -515,30 +565,96 @@ void inputHeaderExhaustion()
     auto input = type->openInput(deviceId(*type, Direction::Input, "Keys \xc3\xa9"), error);
     assert(input && error.empty());
     const auto buffers = native.inputBuffers.size();
-    native.pauseNextRecycle();
-    native.capture({0xf0, 7}, 0);
+    native.pauseNextRecycle(true);
+    native.capture({0xf8}, 0);
     native.waitForRecyclePause();
-    for (std::size_t i = 1; i < buffers; ++i)
-        native.capture({8}, 0);
-    // While every buffer is unavailable, WinMM can discard bytes silently.
-    // It may return a replenished header from inside midiInAddBuffer itself.
+    for (std::size_t i = 0; i < buffers; ++i)
+        native.capture(i == 0 ? std::vector<uint8_t>{0xf0, 7} : std::vector<uint8_t>{8}, 0);
+    // All headers have returned. A later continuation might follow data
+    // lost at the driver, even if the driver reports no explicit error.
     native.resumeRecycle({9, 0xf7});
     native.waitForBuffers(buffers);
     native.receiveShort(0xf8, 0);
     assert((receive(*input).bytes == std::vector<uint8_t>{0xf8}));
-    assert(input->droppedPackets() > 0);
+    assert((receive(*input).bytes == std::vector<uint8_t>{0xf8}));
+    assert(input->droppedPackets() == 0);
 
-    native.pauseNextRecycle();
-    native.capture({0xf0}, 0);
+    native.pauseNextRecycle(true);
+    native.capture({0xf8}, 0);
     native.waitForRecyclePause();
+    native.capture({0xf0}, 0);
     for (std::size_t i = 1; i + 1 < buffers; ++i)
         native.capture({10}, 0);
     native.capture({0xf7}, 0);
     native.resumeRecycle();
+    native.waitForBuffers(buffers);
+    native.receiveShort(0xf8, 0);
     std::vector<uint8_t> expected(buffers, 10);
     expected.front() = 0xf0;
     expected.back() = 0xf7;
+    assert((receive(*input).bytes == std::vector<uint8_t>{0xf8}));
     assert(receive(*input).bytes == expected);
+    assert((receive(*input).bytes == std::vector<uint8_t>{0xf8}));
+    assert(input->droppedPackets() == 0);
+}
+
+void inputPendingHeader()
+{
+    Fixture native;
+    const auto type = makeWinMmMidi(native.api());
+    std::string error;
+    auto input = type->openInput(deviceId(*type, Direction::Input, "Keys \xc3\xa9"), error);
+    assert(input && error.empty());
+    const auto buffers = native.inputBuffers.size();
+    native.pauseNextRecycle(true);
+    native.capture({0xf8}, 0);
+    native.waitForRecyclePause();
+    for (std::size_t i = 1; i + 1 < buffers; ++i)
+        native.capture({0xf8}, 0);
+    native.capture({0xf0, 1}, 0);
+    // The last header is already in the driver, although its inputAdd call
+    // has yet to return. It completes the same contiguous SysEx message.
+    native.capture({2, 0xf7}, 0);
+    native.resumeRecycle();
+    for (std::size_t i = 1; i < buffers; ++i)
+        assert((receive(*input).bytes == std::vector<uint8_t>{0xf8}));
+    assert((receive(*input).bytes == std::vector<uint8_t>{0xf0, 1, 2, 0xf7}));
+    assert(input->droppedPackets() == 0);
+}
+
+void closeRetries()
+{
+    Fixture native;
+    const auto type = makeWinMmMidi(native.api());
+    std::string error;
+    const auto inputId = deviceId(*type, Direction::Input, "Keys \xc3\xa9");
+    auto input = type->openInput(inputId, error);
+    assert(input && error.empty());
+    native.failInputCloses = 2;
+    input.reset();
+    assert(native.inputCloses == 2 && native.inputUnprepared == native.inputPrepared);
+    native.receiveShort(0xf8, 0); // The driver still owns its callback cookie.
+    input = type->openInput(inputId, error);
+    assert(input && error.empty() && native.inputCloses == 3);
+    input.reset();
+    assert(native.inputCloses == 4 && native.inputUnprepared == native.inputPrepared);
+
+    const auto outputId = deviceId(*type, Direction::Output, "Output");
+    auto output = type->openOutput(outputId, error);
+    assert(output && error.empty());
+    native.deferOutputDone.store(true);
+    Message message;
+    message.bytes = {0xf0, 1, 0xf7};
+    assert(output->send(message, error));
+    native.waitForSends(1);
+    native.failOutputCloses = 2;
+    output.reset();
+    assert(native.outputCloses == 2 && native.outputUnprepared == 1 && native.outputResets == 1);
+    native.disconnectOutput();
+    output = type->openOutput(outputId, error);
+    assert(output && error.empty() && native.outputCloses == 3);
+    output.reset();
+    assert(native.outputCloses == 4 && native.outputUnprepared == 1 && native.outputResets == 1);
 }
 
 void outputLifecycle()
@@ -550,17 +666,22 @@ void outputLifecycle()
     auto output = type->openOutput(id, error);
     assert(output && error.empty());
     type.reset();
-    const uint64_t when = hostTimeNs() + 100000000;
     Message message;
-    message.hostTimeNs = when;
-    message.bytes = {0xc2, 12};
+    message.hostTimeNs = UINT64_MAX;
+    message.bytes = {0x82, 60, 0};
     assert(output->send(message, error));
     message.hostTimeNs = 0;
     message.bytes = {0x92, 60, 64};
     assert(output->send(message, error));
+    native.waitForSends(1);
+    const uint64_t when = hostTimeNs() + 100000000;
+    message.hostTimeNs = when;
+    message.bytes = {0xc2, 12};
+    assert(output->send(message, error));
     native.waitForSends(2);
     assert(native.sent[0].packed == 0x403c92 && native.sent[1].packed == 0x0cc2 && native.sent[1].time >= when);
 
+    message.hostTimeNs = 0;
     message.bytes = {0xf0, 1, 0xf7};
     assert(output->send(message, error));
     native.waitForSends(3);
@@ -576,9 +697,6 @@ void outputLifecycle()
     message.bytes = {0xf0, 3, 0xf7};
     assert(output->send(message, error));
     native.waitForSends(5);
-    message.hostTimeNs = hostTimeNs() + 10000000000ull;
-    message.bytes = {0x82, 60, 0};
-    assert(output->send(message, error));
     output.reset();
     assert(native.sent.size() == 5 && native.outputCloses == 1 && native.outputResets == 1);
     assert(native.outputPrepared == 3 && native.outputUnprepared == native.outputPrepared);
@@ -605,11 +723,61 @@ void outputWaitsForDriverAndCancels()
     native.outputNotReady.store(true);
     message.bytes = {0x92, 60, 64};
     assert(output->send(message, error));
-    native.waitForShortAttempts(3);
+    native.waitForOutputAttempts(3);
     const auto closeStarted = std::chrono::steady_clock::now();
     output.reset();
     assert(std::chrono::steady_clock::now() - closeStarted < std::chrono::seconds(2));
     assert(native.sent.size() == 5 && native.outputCloses == 1 && native.outputResets == 1);
+}
+
+void waitForReconnect(const Output& output)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!output.needsReconnect())
+    {
+        assert(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+
+void outputUnplugDuringRetry(bool sysEx)
+{
+    Fixture native;
+    const auto type = makeWinMmMidi(native.api());
+    std::string error;
+    auto output = type->openOutput(deviceId(*type, Direction::Output, "Output"), error);
+    assert(output && error.empty());
+    native.outputNotReady.store(true);
+    Message message;
+    message.bytes = sysEx ? std::vector<uint8_t>{0xf0, 1, 0xf7} : std::vector<uint8_t>{0x92, 60, 64};
+    assert(output->send(message, error));
+    native.waitForOutputAttempts(2, sysEx);
+    native.outputPresent.store(false);
+    waitForReconnect(*output);
+    assert(!output->send(message, error) && error.find("unavailable") != std::string::npos);
+    assert(native.sent.empty());
+}
+
+void outputDisconnectBeforeSubmission()
+{
+    Fixture native;
+    const auto type = makeWinMmMidi(native.api());
+    std::string error;
+    auto output = type->openOutput(deviceId(*type, Direction::Output, "Output"), error);
+    assert(output && error.empty());
+    native.deferOutputDone.store(true);
+    Message message;
+    message.bytes = {0xf0, 1, 0xf7};
+    for (unsigned i = 0; i < 5; ++i)
+        assert(output->send(message, error));
+    native.waitForSends(4);
+    native.pauseNextOutputPrepare();
+    native.completeOldestOutput();
+    native.waitForOutputPreparePause();
+    native.disconnectOutput();
+    native.resumeOutputPrepare();
+    waitForReconnect(*output);
+    assert(native.sent.size() == 4);
 }
 
 void outputUnplugWhileWaiting()
@@ -626,12 +794,7 @@ void outputUnplugWhileWaiting()
         assert(output->send(message, error));
     native.waitForSends(4);
     native.outputPresent.store(false);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (!output->needsReconnect())
-    {
-        assert(std::chrono::steady_clock::now() < deadline);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
+    waitForReconnect(*output);
     assert(!output->send(message, error) && error.find("unavailable") != std::string::npos);
     output.reset();
     assert(native.sent.size() == 4 && native.outputCloses == 1 && native.outputResets == 1);
@@ -646,7 +809,12 @@ int main()
     reindexDuringOpen();
     inputOverflowRecyclesBuffers();
     inputHeaderExhaustion();
+    inputPendingHeader();
+    closeRetries();
     outputLifecycle();
     outputWaitsForDriverAndCancels();
+    outputUnplugDuringRetry(false);
+    outputUnplugDuringRetry(true);
+    outputDisconnectBeforeSubmission();
     outputUnplugWhileWaiting();
 }
