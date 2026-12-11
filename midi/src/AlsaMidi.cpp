@@ -192,6 +192,9 @@ public:
     {
         snd_seq_t* const seq = fSequence.get();
         // A native packet and its ALSA header must fit in one input-buffer read.
+        // The kernel's separate receive pool can reject a single 65,536-byte
+        // SysEx event before handle() sees it, regardless of the read buffer size.
+        // Send large messages in fragments for reassembly by the MIDI decoder.
         if (!checkAlsa(snd_seq_set_input_buffer_size(seq, maxMessageSize + 4096),
                        "Allocate ALSA sequencer input buffer", error) ||
             !checkAlsa(snd_seq_set_client_pool_input(seq, 2000),
