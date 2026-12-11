@@ -4,6 +4,8 @@
 
 #include "../MidiDevice.hpp"
 
+#include <thread>
+
 START_NAMESPACE_DAF
 namespace Midi {
 namespace detail {
@@ -36,6 +38,9 @@ public:
     virtual bool transmit(const uint8_t* bytes, std::size_t size, std::string& error) = 0;
     // Called during close. May race with transmit() to interrupt a device wait.
     virtual void cancelPending() noexcept {}
+    // A backend with a blocking native send can take ownership of joining the
+    // scheduler worker. Its task retains this port until it exits.
+    virtual bool deferWorkerJoin(std::thread&) noexcept { return false; }
 };
 
 std::unique_ptr<Output> makeScheduledOutput(std::unique_ptr<OutputPort> port, std::string& error);

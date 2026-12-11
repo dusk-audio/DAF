@@ -340,12 +340,11 @@ bool QueuedInput::read(Message& message)
 
 namespace {
 
-class ScheduledOutput final : public Output {
+class OutputScheduler {
 public:
-    explicit ScheduledOutput(std::unique_ptr<OutputPort> port)
-        : fPort(std::move(port)), fWorker(&ScheduledOutput::run, this) {}
+    explicit OutputScheduler(std::unique_ptr<OutputPort> port) : fPort(std::move(port)) {}
 
-    ~ScheduledOutput() override
+    void close(std::thread& worker)
     {
         {
             const std::lock_guard<std::mutex> lock(fMutex);
@@ -353,10 +352,11 @@ public:
         }
         fPort->cancelPending();
         fReady.notify_one();
-        fWorker.join();
+        if (!fPort->deferWorkerJoin(worker))
+            worker.join();
     }
 
-    bool send(const Message& message, std::string& error) override
+    bool send(const Message& message, std::string& error)
     {
         if (!completeMessage(message.bytes))
         {
@@ -387,12 +387,11 @@ public:
         return true;
     }
 
-    bool needsReconnect() const noexcept override
+    bool needsReconnect() const noexcept
     {
         return fFailed.load(std::memory_order_acquire);
     }
 
-private:
     void run()
     {
         using namespace std::chrono;
@@ -436,6 +435,7 @@ private:
         }
     }
 
+private:
     std::unique_ptr<OutputPort> fPort;
     std::mutex fMutex;
     std::condition_variable fReady;
@@ -443,6 +443,25 @@ private:
     std::string fError;
     bool fClosing = false;
     std::atomic<bool> fFailed{false};
+};
+
+class ScheduledOutput final : public Output {
+public:
+    explicit ScheduledOutput(std::unique_ptr<OutputPort> port)
+        : fScheduler(std::make_shared<OutputScheduler>(std::move(port))),
+          fWorker(&OutputScheduler::run, fScheduler) {}
+
+    ~ScheduledOutput() override { fScheduler->close(fWorker); }
+
+    bool send(const Message& message, std::string& error) override
+    {
+        return fScheduler->send(message, error);
+    }
+
+    bool needsReconnect() const noexcept override { return fScheduler->needsReconnect(); }
+
+private:
+    std::shared_ptr<OutputScheduler> fScheduler;
     std::thread fWorker;
 };
 

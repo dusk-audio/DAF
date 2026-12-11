@@ -9,7 +9,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#include <mutex>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -147,11 +146,16 @@ std::size_t shortMessageLength(uint8_t status) noexcept
     return status == 0xf2 ? 3 : 1;
 }
 
+struct CaptureGeneration {
+    uint16_t definite;
+    uint16_t possible;
+};
+
 struct InputPacket {
     UINT message;
     DWORD data;
     DWORD milliseconds;
-    uint32_t nativeGeneration;
+    CaptureGeneration generation;
     uint32_t dropSequence;
 };
 
@@ -289,52 +293,73 @@ private:
     std::atomic<State*> pending_{nullptr};
 };
 
-constexpr std::size_t captureBufferSize = 4096;
-constexpr std::size_t captureBuffers = maxMessageSize / captureBufferSize;
-static_assert(captureBuffers <= 32, "The capture mask allows 32 headers");
+// WinMM returns a capture buffer when full or when the SysEx completes.
+// A supported SysEx can fit in one header, and the pool can absorb a burst.
+constexpr std::size_t captureBuffers = 16;
 
 class CaptureHeaders {
 public:
     void beginAdd(unsigned int index) noexcept
     {
-        // The driver can complete a buffer before midiInAddBuffer returns.
-        state_.fetch_or(uint64_t{1} << index, std::memory_order_acq_rel);
+        state_.fetch_or(pendingBit(index), std::memory_order_acq_rel);
     }
 
-    void failedAdd(unsigned int index) noexcept
+    void finishAdd(unsigned int index, bool success) noexcept
     {
-        state_.fetch_and(~(uint64_t{1} << index), std::memory_order_acq_rel);
+        const uint64_t pending = pendingBit(index);
+        const uint64_t queued = success ? uint64_t{1} << index : 0;
+        uint64_t state = state_.load(std::memory_order_acquire);
+        // A synchronous callback can return the header before the add finishes.
+        while ((state & pending) &&
+               !state_.compare_exchange_weak(state, (state & ~pending) | queued, std::memory_order_acq_rel)) {}
     }
 
-    uint32_t returned(unsigned int index) noexcept
+    CaptureGeneration returned(unsigned int index) noexcept
     {
-        const uint64_t returned = uint64_t{1} << index;
+        const uint64_t returned = (uint64_t{1} << index) | pendingBit(index);
         uint64_t state = state_.load(std::memory_order_acquire);
         uint64_t next;
         do
         {
             next = state & ~returned;
-            // A header being added can already be available to WinMM. Only
-            // reset once no queued or pending headers remain.
-            if ((next & UINT32_MAX) == 0)
-                next += uint64_t{1} << 32;
+            if ((next & queuedMask) == 0)
+            {
+                if ((next & pendingMask) == 0)
+                    next += definiteStep;
+                else
+                    next = (next & ~possibleMask) | ((next + possibleStep) & possibleMask);
+            }
         } while (!state_.compare_exchange_weak(state, next, std::memory_order_acq_rel));
         // The bytes in the last available header precede any unbuffered data.
-        return static_cast<uint32_t>(state >> 32);
+        return generationOf(state);
     }
 
-    uint32_t generation() const noexcept
+    CaptureGeneration generation() const noexcept
     {
-        return static_cast<uint32_t>(state_.load(std::memory_order_acquire) >> 32);
+        return generationOf(state_.load(std::memory_order_acquire));
     }
 
 private:
-    // The mask of queued or pending headers, then the SysEx exhaustion generation.
+    static_assert(captureBuffers <= 16, "Capture masks allow 16 headers");
+    static constexpr uint64_t queuedMask = UINT16_MAX;
+    static constexpr uint64_t pendingMask = queuedMask << 16;
+    static constexpr uint64_t possibleMask = queuedMask << 32;
+    static constexpr uint64_t possibleStep = uint64_t{1} << 32;
+    static constexpr uint64_t definiteStep = uint64_t{1} << 48;
+
+    static uint64_t pendingBit(unsigned int index) noexcept { return uint64_t{1} << (index + 16); }
+
+    static CaptureGeneration generationOf(uint64_t state) noexcept
+    {
+        return {static_cast<uint16_t>(state >> 48), static_cast<uint16_t>(state >> 32)};
+    }
+
+    // Queued and pending header masks, then possible and definite exhaustion generations.
     std::atomic<uint64_t> state_{0};
 };
 
 struct CaptureBuffer {
-    std::array<uint8_t, captureBufferSize> bytes;
+    std::array<uint8_t, maxMessageSize> bytes;
     MIDIHDR header{};
     std::atomic<bool> returnedAfterDrop{false};
     bool prepared = false;
@@ -397,7 +422,7 @@ void CALLBACK inputCallback(HMIDIIN, UINT message, DWORD_PTR context, DWORD_PTR 
             return;
         payload = static_cast<DWORD>(header->dwUser);
     }
-    const uint32_t generation = longMessage ? state.headers.returned(payload) : state.headers.generation();
+    const auto generation = longMessage ? state.headers.returned(payload) : state.headers.generation();
     if (!state.queue.push({message, payload, static_cast<DWORD>(milliseconds), generation, 0}) && longMessage)
         state.buffers[payload].returnedAfterDrop.store(true, std::memory_order_release);
     SetEvent(state.wake.handle);
@@ -489,8 +514,7 @@ private:
         const auto index = static_cast<unsigned int>(buffer.header.dwUser);
         state_->headers.beginAdd(index);
         const MMRESULT status = state_->api.inputAdd(state_->device, &buffer.header, sizeof(buffer.header));
-        if (status != MMSYSERR_NOERROR)
-            state_->headers.failedAdd(index);
+        state_->headers.finishAdd(index, status == MMSYSERR_NOERROR);
         return status;
     }
 
@@ -516,24 +540,55 @@ private:
         }
     }
 
+    void discardIncompleteAfterPossibleGap() noexcept
+    {
+        if (possibleGap_)
+        {
+            breakInputStream();
+            possibleGap_ = false;
+        }
+    }
+
     void deliver(const InputPacket& packet) noexcept
     {
         reportLossThrough(packet.dropSequence);
         // Native completions can enter the raw queue in a different order
         // from their header returns. Never join bytes across an exhausted pool.
-        const uint32_t generationChange = packet.nativeGeneration - nativeGeneration_;
-        const bool stale = generationChange > UINT32_MAX / 2;
+        const auto generationChange = static_cast<uint16_t>(packet.generation.definite - nativeGeneration_.definite);
+        const auto possibleChange = static_cast<uint16_t>(packet.generation.possible - nativeGeneration_.possible);
+        const bool stale = generationChange > UINT16_MAX / 2 ||
+                           (generationChange == 0 && possibleChange > UINT16_MAX / 2);
         if (generationChange && !stale)
         {
-            nativeGeneration_ = packet.nativeGeneration;
+            nativeGeneration_ = packet.generation;
             breakInputStream();
+            possibleGap_ = false;
+        }
+        else if (possibleChange && !stale)
+        {
+            nativeGeneration_.possible = packet.generation.possible;
+            possibleGap_ = true;
         }
         if (packet.message == MIM_LONGDATA || packet.message == MIM_LONGERROR)
         {
             auto& buffer = state_->buffers[packet.data];
             const DWORD bytes = buffer.header.dwBytesRecorded;
             if (!stale && packet.message == MIM_LONGDATA && bytes <= buffer.bytes.size())
+            {
+                // A replacement may already have been queued. Preserve a
+                // continuation with explicit EOX, but don't synthesize EOX
+                // if another message starts before it.
+                if (possibleGap_)
+                {
+                    const auto end = buffer.bytes.begin() + bytes;
+                    const auto status = std::find_if(buffer.bytes.begin(), end, [](uint8_t byte) {
+                        return byte >= 0x80 && byte < 0xf8;
+                    });
+                    if (status != end && *status != 0xf7)
+                        discardIncompleteAfterPossibleGap();
+                }
                 pushBytes(buffer.bytes.data(), bytes, inputTime(started_, packet.milliseconds));
+            }
             else
                 noteDroppedPacket();
             recycle(buffer);
@@ -548,7 +603,13 @@ private:
                                      static_cast<uint8_t>(packet.data >> 16)};
             const auto length = shortMessageLength(bytes[0]);
             if (length)
+            {
+                // Non-real-time short status can implicitly end SysEx. If
+                // capture may have stopped, that would publish a partial message.
+                if (bytes[0] < 0xf7)
+                    discardIncompleteAfterPossibleGap();
                 pushBytes(bytes, length, inputTime(started_, packet.milliseconds));
+            }
             else
                 noteDroppedPacket();
         }
@@ -589,7 +650,8 @@ private:
     std::thread worker_;
     uint64_t started_ = 0;
     uint32_t reportedDrops_ = 0;
-    uint32_t nativeGeneration_ = 0;
+    CaptureGeneration nativeGeneration_{};
+    bool possibleGap_ = false;
 };
 
 struct OutputBuffer {
@@ -599,8 +661,55 @@ struct OutputBuffer {
     bool prepared = false;
 };
 
+HMODULE retainOutputModule() noexcept
+{
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                       reinterpret_cast<LPCWSTR>(&retainOutputModule), &module);
+    return module;
+}
+
+class DeferredOutputJoin {
+public:
+    DeferredOutputJoin() : work_(CreateThreadpoolWork(&join, this, nullptr)) {}
+
+    ~DeferredOutputJoin()
+    {
+        if (work_)
+            CloseThreadpoolWork(work_);
+        if (module_)
+            FreeLibrary(module_);
+    }
+
+    bool ready() const noexcept { return work_ && module_; }
+
+    static void start(std::unique_ptr<DeferredOutputJoin> task, std::thread& worker) noexcept
+    {
+        task->worker_ = std::move(worker);
+        const PTP_WORK work = task.release()->work_;
+        SubmitThreadpoolWork(work);
+    }
+
+private:
+    static void CALLBACK join(PTP_CALLBACK_INSTANCE instance, void* context, PTP_WORK) noexcept
+    {
+        std::unique_ptr<DeferredOutputJoin> task(static_cast<DeferredOutputJoin*>(context));
+        CallbackMayRunLong(instance);
+        task->worker_.join();
+        // Both the C++ thread entry and the native cleanup are finished. Let
+        // Windows release the module after this callback returns as well.
+        FreeLibraryWhenCallbackReturns(instance, task->module_);
+        task->module_ = nullptr;
+    }
+
+    HMODULE module_ = retainOutputModule();
+    const PTP_WORK work_;
+    std::thread worker_;
+};
+
 struct OutputState {
     explicit OutputState(const WinMmApi& entryPoints) : api(entryPoints) {}
+    ~OutputState() { if (module) FreeLibrary(module); }
 
     bool tryClose() noexcept
     {
@@ -620,14 +729,17 @@ struct OutputState {
         return true;
     }
 
+    enum : unsigned { cancelled = 1, disconnected = 2, submitting = 4 };
     const WinMmApi api;
+    // A close failure can leave this WinMM callback registered after the
+    // scheduler has exited and released its own reference to the module.
+    const HMODULE module = retainOutputModule();
     HMIDIOUT device = nullptr;
     OutputState* nextClose = nullptr;
     WakeEvent completed;
     std::array<OutputBuffer, 4> buffers;
     std::atomic<unsigned int> callbacks{0};
-    std::atomic<bool> cancelled{false};
-    std::atomic<bool> disconnected{false};
+    std::atomic<unsigned int> submission{0};
 };
 
 DeferredCloses<OutputState> outputCloses;
@@ -638,7 +750,7 @@ void CALLBACK outputCallback(HMIDIOUT, UINT message, DWORD_PTR context, DWORD_PT
     const CallbackActivity activity(state.callbacks);
     if (message == MOM_CLOSE)
     {
-        state.disconnected.store(true, std::memory_order_release);
+        state.submission.fetch_or(OutputState::disconnected, std::memory_order_release);
         SetEvent(state.completed.handle);
     }
     if (message != MOM_DONE)
@@ -667,6 +779,12 @@ public:
             error = "WinMM could not create an output completion event";
             return false;
         }
+        deferredJoin_.reset(new DeferredOutputJoin);
+        if (!state_->module || !deferredJoin_->ready())
+        {
+            error = "WinMM could not retain the output worker for asynchronous close";
+            return false;
+        }
         const MMRESULT status = state_->api.outputOpen(&state_->device, index,
                                                        reinterpret_cast<DWORD_PTR>(&outputCallback),
                                                        reinterpret_cast<DWORD_PTR>(state_.get()), CALLBACK_FUNCTION);
@@ -683,16 +801,22 @@ public:
 
     void cancelPending() noexcept override
     {
-        {
-            const std::lock_guard<std::mutex> lock(submitMutex_);
-            state_->cancelled.store(true, std::memory_order_release);
-        }
+        const auto previous = state_->submission.fetch_or(OutputState::cancelled, std::memory_order_acq_rel);
+        closeInBackground_ = (previous & OutputState::submitting) != 0;
         SetEvent(state_->completed.handle);
+    }
+
+    bool deferWorkerJoin(std::thread& worker) noexcept override
+    {
+        if (!closeInBackground_)
+            return false;
+        DeferredOutputJoin::start(std::move(deferredJoin_), worker);
+        return true;
     }
 
     bool transmit(const uint8_t* bytes, std::size_t size, std::string& error) override
     {
-        if (state_->disconnected.load(std::memory_order_acquire))
+        if (stopped())
         {
             error = "WinMM MIDI output disconnected";
             return false;
@@ -709,8 +833,8 @@ public:
 private:
     bool stopped() const noexcept
     {
-        return state_->cancelled.load(std::memory_order_acquire) ||
-               state_->disconnected.load(std::memory_order_acquire);
+        return (state_->submission.load(std::memory_order_acquire) &
+                (OutputState::cancelled | OutputState::disconnected)) != 0;
     }
 
     bool waitForCompletion(bool retryNotReady, std::string& error)
@@ -734,28 +858,40 @@ private:
     template<class Send>
     bool submit(Send send, const char* operation, std::string& error)
     {
+        using namespace std::chrono;
+        // A driver can be legitimately busy while already accepted SysEx
+        // drains. Allow those bytes their MIDI DIN wire time, plus two seconds.
+        auto allowance = microseconds(seconds(2));
+        for (const auto& buffer : state_->buffers)
+            if (buffer.inFlight.load(std::memory_order_acquire))
+                allowance += microseconds(320) * buffer.header.dwBufferLength;
+        const auto deadline = steady_clock::now() + allowance;
+
         for (;;)
         {
-            MMRESULT status;
+            // Admission and cancellation compete in one atomic operation.
+            // An admitted driver call may block without holding a lock.
+            unsigned int expected = 0;
+            if (!state_->submission.compare_exchange_strong(expected, OutputState::submitting,
+                                                            std::memory_order_acq_rel))
             {
-                // Cancellation and native submission use the same lock. A
-                // completed buffer cannot start another send after cancellation.
-                const std::lock_guard<std::mutex> lock(submitMutex_);
-                if (stopped())
-                {
-                    error = "WinMM MIDI output stopped before submission";
-                    return false;
-                }
-                status = send();
-            }
-            if (status == MMSYSERR_NOERROR)
-                return true;
-            if (status != MIDIERR_NOTREADY || !waitForCompletion(true, error))
-            {
-                if (error.empty())
-                    error = errorText(operation, status);
+                error = "WinMM MIDI output stopped before submission";
                 return false;
             }
+            const MMRESULT status = send();
+            state_->submission.fetch_and(~unsigned(OutputState::submitting), std::memory_order_release);
+            if (status == MMSYSERR_NOERROR)
+                return true;
+            if (status == MIDIERR_NOTREADY && steady_clock::now() < deadline && waitForCompletion(true, error))
+            {
+                if (steady_clock::now() < deadline)
+                    continue;
+            }
+            if (error.empty())
+                error = status == MIDIERR_NOTREADY && steady_clock::now() >= deadline && !stopped()
+                      ? "WinMM MIDI output stayed busy. Close and reopen the port"
+                      : errorText(operation, status);
+            return false;
         }
     }
 
@@ -806,9 +942,10 @@ private:
     }
 
     std::unique_ptr<OutputState> state_;
-    std::mutex submitMutex_;
+    std::unique_ptr<DeferredOutputJoin> deferredJoin_;
     std::string id_;
     uint64_t nextRemovalCheck_ = 0;
+    bool closeInBackground_ = false;
 };
 
 class WinMmDevices final : public DeviceType {

@@ -35,8 +35,11 @@ The decoder expands running status and supplies the end byte for an implicitly t
 `Output::send()` queues one complete wire message with a status byte. Supply a host time in
 nanoseconds to schedule it, or zero to send it as soon as possible. Output uses a worker and is
 scheduled with the host's thread and timer precision. A native send failure sets `needsReconnect()`
-and is reported on the next `send()`. An output close discards queued messages. Both directions
-support SysEx messages up to 65,536 bytes including the start and end bytes.
+and is reported on the next `send()`. An output close discards queued messages. If a WinMM driver
+is sending synchronously, the library retains the port in the background until that call returns.
+WinMM retries a busy send for two seconds plus the MIDI wire time of outstanding SysEx buffers.
+
+Both directions support SysEx messages up to 65,536 bytes including the start and end bytes.
 For ALSA input this limit applies to the reassembled message. Individual variable-length events
 must fit in the kernel sequencer's receive pool. Send large SysEx messages as several smaller
 events, for example in 1,024-byte fragments.
