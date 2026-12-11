@@ -219,6 +219,27 @@ public:
         return Window::PrivateData::puglEventCallback(pData->view, &event) == PUGL_SUCCESS;
     }
 
+    enum PointerKind { kPointerPress, kPointerRelease, kPointerScroll };
+
+    // hand the Window a pugl press, release or scroll as a backend would
+    void sendPointer(const PointerKind kind)
+    {
+        USE_NAMESPACE_DGL;
+        PuglEvent event = {};
+        if (kind == kPointerScroll)
+        {
+            event.scroll.type = PUGL_SCROLL;
+            event.scroll.x = event.scroll.y = 10.0;
+            event.scroll.dy = 1.0;
+        }
+        else
+        {
+            event.button.type = kind == kPointerPress ? PUGL_BUTTON_PRESS : PUGL_BUTTON_RELEASE;
+            event.button.x = event.button.y = 10.0;
+        }
+        Window::PrivateData::puglEventCallback(pData->view, &event);
+    }
+
     void forceAcceptingFileDrops(const bool accepting) { pData->acceptingFileDrops = accepting; }
     void setAutoScale(const double factor) { pData->autoScaling = factor != 1.0; pData->autoScaleFactor = factor; }
     void setWaitingForClipboard(const bool waiting) { pData->waitingForClipboardEvents = waiting; }
@@ -399,6 +420,32 @@ int main()
         DAF_NAMESPACE::PluginWindow recovered(app, 160, 160, 1.0);
         DAF_ASSERT_NOT_EQUAL(recovered.getNativeWindowHandle(), 0u, "another window can open after failure");
         DAF_ASSERT_EQUAL(survivor.registeredViews(), 2u, "only the two healthy views remain");
+    }
+
+    // A host cover holds presses and scrolling back from the widgets, and counts the presses.
+    {
+        using Covered = DAF_NAMESPACE::PluginWindow;
+        Application app(true);
+        Covered win(app, 160, 160, 1.0);
+        win.sendPointer(Covered::kPointerPress);
+        win.sendPointer(Covered::kPointerRelease);
+        DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 0u, "an uncovered window holds no press back");
+
+        win.setHostCover(0.82f, true);
+        win.sendPointer(Covered::kPointerPress);
+        win.sendPointer(Covered::kPointerRelease);
+        win.sendPointer(Covered::kPointerScroll);
+        win.sendPointer(Covered::kPointerPress);
+        DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 2u, "a covered window counts each press it holds back");
+        DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 0u, "taking the presses resets the count");
+
+        win.setHostCover(0.f, true);
+        win.sendPointer(Covered::kPointerPress);
+        DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 1u, "presses stay held back after the dim is gone");
+
+        win.setHostCover(0.f, false);
+        win.sendPointer(Covered::kPointerPress);
+        DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 0u, "a lifted cover lets presses through");
     }
 
     // Top-level geometry used to save and restore a window across sessions.

@@ -751,6 +751,26 @@ public:
     void renderToPicture(const char* filename);
 
    /**
+      Dim this window's content and hold the pointer back from it, for a host that shows something
+      of its own over the window but cannot draw above it, such as a menu over an embedded editor.
+
+      @a alpha is the opacity of a black cover drawn over every widget, from 0 (none) to 1.
+      While @a blocksInput is set, a button press or a scroll does not reach the widgets. Each press
+      held back is counted for takeHostCoverPresses(), so the host can take it as a click on its own
+      surface. Releases, motion and keys still reach the widgets, so a drag under way when the cover
+      arrives ends normally. The two settings are independent: a host can keep holding presses back
+      for a moment after the dim is gone.
+
+      The cover is not drawn over external content such as a web view, nor by the Vulkan renderer.
+    */
+    void setHostCover(float alpha, bool blocksInput) noexcept;
+
+   /**
+      Number of presses setHostCover() has held back since the last call, which resets it.
+    */
+    uint32_t takeHostCoverPresses() noexcept;
+
+   /**
       Run this window as a modal, blocking input events from the parent.
       Only valid for windows that have been created with another window as parent (as passed in the constructor).
       Can optionally block-wait, but such option is only available if the application is running as standalone.
