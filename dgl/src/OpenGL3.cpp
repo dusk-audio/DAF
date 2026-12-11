@@ -67,6 +67,8 @@ START_NAMESPACE_DGL
 DGL_EXT(PFNGLACTIVETEXTUREPROC,            glActiveTexture)
 DGL_EXT(PFNGLATTACHSHADERPROC,             glAttachShader)
 DGL_EXT(PFNGLBINDBUFFERPROC,               glBindBuffer)
+DGL_EXT(PFNGLBLENDEQUATIONSEPARATEPROC,    glBlendEquationSeparate)
+DGL_EXT(PFNGLBLENDFUNCSEPARATEPROC,        glBlendFuncSeparate)
 DGL_EXT(PFNGLBUFFERDATAPROC,               glBufferData)
 DGL_EXT(PFNGLCOMPILESHADERPROC,            glCompileShader)
 DGL_EXT(PFNGLCREATEPROGRAMPROC,            glCreateProgram)
@@ -972,6 +974,8 @@ void Window::PrivateData::createContextIfNeeded()
 DGL_EXT(PFNGLACTIVETEXTUREPROC,            glActiveTexture)
 DGL_EXT(PFNGLATTACHSHADERPROC,             glAttachShader)
 DGL_EXT(PFNGLBINDBUFFERPROC,               glBindBuffer)
+DGL_EXT(PFNGLBLENDEQUATIONSEPARATEPROC,    glBlendEquationSeparate)
+DGL_EXT(PFNGLBLENDFUNCSEPARATEPROC,        glBlendFuncSeparate)
 DGL_EXT(PFNGLBUFFERDATAPROC,               glBufferData)
 DGL_EXT(PFNGLCOMPILESHADERPROC,            glCompileShader)
 DGL_EXT(PFNGLCREATEPROGRAMPROC,            glCreateProgram)
@@ -1161,6 +1165,55 @@ void Window::PrivateData::endContext()
 {
     unbindVertexArray();
     glUseProgram(0);
+}
+
+void Window::PrivateData::drawHostCover(const float alpha)
+{
+    const OpenGL3GraphicsContext& gl3context = reinterpret_cast<const OpenGL3GraphicsContext&>(graphicsContext);
+
+    if (gl3context.program == 0 || gl3context.width == 0 || gl3context.height == 0)
+        return;
+
+    // The UI's own renderer may leave another program bound and clipping or blending set its way.
+    GLboolean blendEnabled;
+    GLint srcRGB, dstRGB, srcAlpha, dstAlpha, equationRGB, equationAlpha;
+    glGetBooleanv(GL_BLEND, &blendEnabled);
+    glGetIntegerv(GL_BLEND_SRC_RGB, &srcRGB);
+    glGetIntegerv(GL_BLEND_DST_RGB, &dstRGB);
+    glGetIntegerv(GL_BLEND_SRC_ALPHA, &srcAlpha);
+    glGetIntegerv(GL_BLEND_DST_ALPHA, &dstAlpha);
+    glGetIntegerv(GL_BLEND_EQUATION_RGB, &equationRGB);
+    glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &equationAlpha);
+    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+    const GLboolean stencil = glIsEnabled(GL_STENCIL_TEST);
+    const GLboolean depth = glIsEnabled(GL_DEPTH_TEST);
+    const GLboolean cull = glIsEnabled(GL_CULL_FACE);
+
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glViewport(0, 0, static_cast<GLsizei>(gl3context.width), static_cast<GLsizei>(gl3context.height));
+
+    glUseProgram(gl3context.program);
+    glUniform1i(gl3context.usingTexture, 0);
+    const GLfloat color[4] = { 0.f, 0.f, 0.f, alpha };
+    glUniform4fv(gl3context.color, 1, color);
+    drawRectangle(getGraphicsContext(),
+                  Rectangle<int>(0, 0, static_cast<int>(gl3context.width), static_cast<int>(gl3context.height)),
+                  false);
+
+    if (cull) glEnable(GL_CULL_FACE);
+    if (depth) glEnable(GL_DEPTH_TEST);
+    if (stencil) glEnable(GL_STENCIL_TEST);
+    if (scissor) glEnable(GL_SCISSOR_TEST);
+    if (! blendEnabled) glDisable(GL_BLEND);
+    glBlendEquationSeparate(static_cast<GLenum>(equationRGB), static_cast<GLenum>(equationAlpha));
+    glBlendFuncSeparate(static_cast<GLenum>(srcRGB), static_cast<GLenum>(dstRGB),
+                        static_cast<GLenum>(srcAlpha), static_cast<GLenum>(dstAlpha));
 }
 
 // --------------------------------------------------------------------------------------------------------------------

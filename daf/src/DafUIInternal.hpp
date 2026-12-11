@@ -309,6 +309,17 @@ public:
         uiData->window->repaint();
     }
 
+    // For a host that shows something of its own over this editor, see Window::setHostCover.
+    void setHostCover(const float alpha, const bool blocksInput) noexcept
+    {
+        uiData->window->setHostCover(alpha, blocksInput);
+    }
+
+    uint32_t takeHostCoverPresses() noexcept
+    {
+        return uiData->window->takeHostCoverPresses();
+    }
+
     // The plugin instance is gone: getPluginInstancePointer() returns nullptr from now on. Any thread.
     void clearPluginInstancePointer() noexcept
     {

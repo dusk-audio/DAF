@@ -768,10 +768,7 @@ void SubWidget::PrivateData::display(const uint width, const uint height, const 
 {
     cairo_t* const handle = static_cast<const CairoGraphicsContext&>(self->getGraphicsContext()).handle;
 
-    bool needsResetClip = false;
-
-    cairo_matrix_t matrix;
-    cairo_get_matrix(handle, &matrix);
+    cairo_save(handle);
 
     if (needsViewportScaling)
     {
@@ -797,7 +794,6 @@ void SubWidget::PrivateData::display(const uint width, const uint height, const 
                         std::round(self->getHeight() * autoScaleFactor));
 
         cairo_clip(handle);
-        needsResetClip = true;
 
         // set viewport scaling
         cairo_scale(handle, autoScaleFactor, autoScaleFactor);
@@ -805,11 +801,7 @@ void SubWidget::PrivateData::display(const uint width, const uint height, const 
 
     // display widget
     self->onDisplay();
-
-    if (needsResetClip)
-        cairo_reset_clip(handle);
-
-    cairo_set_matrix(handle, &matrix);
+    cairo_restore(handle);
 
     selfw->pData->displaySubWidgets(width, height, autoScaleFactor);
 }
@@ -829,8 +821,7 @@ void TopLevelWidget::PrivateData::display()
 
     const double autoScaleFactor = window.pData->autoScaleFactor;
 
-    cairo_matrix_t matrix;
-    cairo_get_matrix(handle, &matrix);
+    cairo_save(handle);
 
     // full viewport size
     cairo_translate(handle, 0, 0);
@@ -842,8 +833,7 @@ void TopLevelWidget::PrivateData::display()
 
     // main widget drawing
     self->onDisplay();
-
-    cairo_set_matrix(handle, &matrix);
+    cairo_restore(handle);
 
     // now draw subwidgets if there are any
     selfw->pData->displaySubWidgets(width, height, autoScaleFactor);
@@ -881,6 +871,21 @@ bool Window::PrivateData::startContext()
 
 void Window::PrivateData::endContext()
 {
+}
+
+void Window::PrivateData::drawHostCover(const float alpha)
+{
+    cairo_t* const handle = reinterpret_cast<const CairoGraphicsContext&>(graphicsContext).handle;
+
+    if (handle == nullptr)
+        return;
+
+    cairo_save(handle);
+    // The backend may retain pixels outside the expose clip from the preceding frame.
+    cairo_set_operator(handle, CAIRO_OPERATOR_OVER);
+    cairo_set_source_rgba(handle, 0.0, 0.0, 0.0, alpha);
+    cairo_paint(handle);
+    cairo_restore(handle);
 }
 
 // --------------------------------------------------------------------------------------------------------------------

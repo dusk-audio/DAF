@@ -173,6 +173,11 @@ struct Window::PrivateData : IdleCallback {
     /** Render to a picture file when non-null, automatically free+unset after saving. */
     char* filenameToRenderInto;
 
+    /** What Window::setHostCover() asked for, and the presses held back since the last take. */
+    float hostCoverAlpha = 0.f;
+    bool hostCoverBlocksInput = false;
+    uint32_t hostCoverPresses = 0;
+
     /** Whether this Window receives files dragged onto it, see Window::setAcceptingFileDrops. */
     bool acceptingFileDrops;
 
@@ -309,6 +314,9 @@ struct Window::PrivateData : IdleCallback {
    #endif
 
     static void renderToPicture(const char* filename, const GraphicsContext& context, uint width, uint height);
+
+    /** Draws the host cover over everything drawn so far, with the context current. Per renderer. */
+    void drawHostCover(float alpha);
 
     // modal handling
     void startModal();

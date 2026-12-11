@@ -24,6 +24,10 @@
 #include "dgl/src/Application.cpp"
 #include "dgl/src/ApplicationPrivateData.cpp"
 #include "dgl/src/Geometry.cpp"
+#include "dgl/src/SubWidget.cpp"
+#include "dgl/src/SubWidgetPrivateData.cpp"
+#include "dgl/src/TopLevelWidget.cpp"
+#include "dgl/src/TopLevelWidgetPrivateData.cpp"
 #include "dgl/src/Widget.cpp"
 #include "dgl/src/WidgetPrivateData.cpp"
 #include "dgl/src/Window.cpp"
@@ -131,6 +135,30 @@ struct ClosingIdle : DGL_NAMESPACE::IdleCallback
     void idleCallback() override { step(); }
 };
 
+struct PointerProbe : DGL_NAMESPACE::TopLevelWidget
+{
+    explicit PointerProbe(DGL_NAMESPACE::Window& window) : TopLevelWidget(window) {}
+
+    unsigned presses = 0, releases = 0, scrolls = 0;
+
+    bool onMouse(const MouseEvent& event) override
+    {
+        if (event.press)
+            ++presses;
+        else
+            ++releases;
+        return true;
+    }
+
+    bool onScroll(const ScrollEvent&) override
+    {
+        ++scrolls;
+        return true;
+    }
+
+    void onDisplay() override {}
+};
+
 // --------------------------------------------------------------------------------------------------------------------
 // Window befriends the plugin wrappers' PluginWindow, which is how a host-provided scale factor reaches
 // Window::PrivateData::setScaleFactor (see UIExporter::notifyScaleFactorChanged). This translation unit
@@ -217,6 +245,27 @@ public:
 
         // the Window may delete itself from its callback, so nothing of it is touched afterwards
         return Window::PrivateData::puglEventCallback(pData->view, &event) == PUGL_SUCCESS;
+    }
+
+    enum PointerKind { kPointerPress, kPointerRelease, kPointerScroll };
+
+    // hand the Window a pugl press, release or scroll as a backend would
+    void sendPointer(const PointerKind kind)
+    {
+        USE_NAMESPACE_DGL;
+        PuglEvent event = {};
+        if (kind == kPointerScroll)
+        {
+            event.scroll.type = PUGL_SCROLL;
+            event.scroll.x = event.scroll.y = 10.0;
+            event.scroll.dy = 1.0;
+        }
+        else
+        {
+            event.button.type = kind == kPointerPress ? PUGL_BUTTON_PRESS : PUGL_BUTTON_RELEASE;
+            event.button.x = event.button.y = 10.0;
+        }
+        Window::PrivateData::puglEventCallback(pData->view, &event);
     }
 
     void forceAcceptingFileDrops(const bool accepting) { pData->acceptingFileDrops = accepting; }
@@ -399,6 +448,46 @@ int main()
         DAF_NAMESPACE::PluginWindow recovered(app, 160, 160, 1.0);
         DAF_ASSERT_NOT_EQUAL(recovered.getNativeWindowHandle(), 0u, "another window can open after failure");
         DAF_ASSERT_EQUAL(survivor.registeredViews(), 2u, "only the two healthy views remain");
+    }
+
+    // A host cover holds presses and scrolling back from the widgets, and counts the presses.
+    {
+        using Covered = DAF_NAMESPACE::PluginWindow;
+        Application app(true);
+        Covered win(app, 160, 160, 1.0);
+        PointerProbe pointer(win);
+        win.sendPointer(Covered::kPointerPress);
+        win.sendPointer(Covered::kPointerRelease);
+        DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 0u, "an uncovered window holds no press back");
+        DAF_ASSERT_EQUAL(pointer.presses, 1u, "an uncovered press reaches the widget");
+        DAF_ASSERT_EQUAL(pointer.releases, 1u, "an uncovered release reaches the widget");
+
+        win.setHostCover(0.82f, true);
+        win.sendPointer(Covered::kPointerPress);
+        win.sendPointer(Covered::kPointerRelease);
+        win.sendPointer(Covered::kPointerScroll);
+        win.sendPointer(Covered::kPointerPress);
+        DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 2u, "a covered window counts each press it holds back");
+        DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 0u, "taking the presses resets the count");
+        DAF_ASSERT_EQUAL(pointer.presses, 1u, "a covered press stays with the host");
+        DAF_ASSERT_EQUAL(pointer.releases, 2u, "a covered release still reaches the widget");
+        DAF_ASSERT_EQUAL(pointer.scrolls, 0u, "a covered scroll stays with the host");
+
+        win.setWaitingForClipboard(true);
+        win.sendPointer(Covered::kPointerPress);
+        win.setWaitingForClipboard(false);
+        DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 1u, "a covered press is counted during clipboard retrieval");
+
+        win.setHostCover(0.f, true);
+        win.sendPointer(Covered::kPointerPress);
+        DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 1u, "presses stay held back after the dim is gone");
+
+        win.setHostCover(0.f, false);
+        win.sendPointer(Covered::kPointerPress);
+        win.sendPointer(Covered::kPointerScroll);
+        DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 0u, "a lifted cover lets presses through");
+        DAF_ASSERT_EQUAL(pointer.presses, 2u, "a lifted cover delivers presses to the widget");
+        DAF_ASSERT_EQUAL(pointer.scrolls, 1u, "a lifted cover delivers scrolls to the widget");
     }
 
     // Top-level geometry used to save and restore a window across sessions.

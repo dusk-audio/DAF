@@ -33,6 +33,10 @@
 
 START_NAMESPACE_DGL
 
+#ifdef DAF_OS_WINDOWS
+# include "pugl/gl.h"
+#endif
+
 // --------------------------------------------------------------------------------------------------------------------
 // Check for correct build config
 
@@ -564,6 +568,62 @@ bool Window::PrivateData::startContext()
 
 void Window::PrivateData::endContext()
 {
+}
+
+#ifdef DAF_OS_WINDOWS
+static PFNGLBLENDEQUATIONPROC getBlendEquation(const char* const name)
+{
+    const PuglGlFunc proc = puglGetProcAddress(name);
+    const uintptr_t address = reinterpret_cast<uintptr_t>(proc);
+    // Some WGL drivers return a small integer or -1 for an unsupported function.
+    return address > 3 && address != UINTPTR_MAX ? reinterpret_cast<PFNGLBLENDEQUATIONPROC>(address) : nullptr;
+}
+#endif
+
+void Window::PrivateData::drawHostCover(const float alpha)
+{
+    const PuglArea size = puglGetSizeHint(view, PUGL_CURRENT_SIZE);
+
+    if (size.width == 0 || size.height == 0)
+        return;
+
+    // Save the drawing state the cover overrides.
+    glPushAttrib(GL_COLOR_BUFFER_BIT | GL_CURRENT_BIT | GL_ENABLE_BIT | GL_POLYGON_BIT | GL_TRANSFORM_BIT
+                 | GL_VIEWPORT_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_ALPHA_TEST);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   #ifdef DAF_OS_WINDOWS
+    // OpenGL 1.1 already uses additive blending and does not export glBlendEquation.
+    PFNGLBLENDEQUATIONPROC blendEquation = getBlendEquation("glBlendEquation");
+    if (blendEquation == nullptr)
+        blendEquation = getBlendEquation("glBlendEquationEXT");
+    if (blendEquation != nullptr)
+        blendEquation(GL_FUNC_ADD);
+   #else
+    glBlendEquation(GL_FUNC_ADD);
+   #endif
+    glViewport(0, 0, static_cast<GLsizei>(size.width), static_cast<GLsizei>(size.height));
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+
+    glColor4f(0.f, 0.f, 0.f, alpha);
+    glRectf(-1.f, -1.f, 1.f, 1.f);
+
+    glPopMatrix();
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glPopAttrib();
 }
 
 // --------------------------------------------------------------------------------------------------------------------

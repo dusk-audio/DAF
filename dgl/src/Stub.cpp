@@ -236,6 +236,10 @@ void Window::PrivateData::endContext()
 {
 }
 
+void Window::PrivateData::drawHostCover(float)
+{
+}
+
 // --------------------------------------------------------------------------------------------------------------------
 
 END_NAMESPACE_DGL

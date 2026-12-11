@@ -31,7 +31,7 @@ endif
 MANUAL_TESTS  =
 UNIT_TESTS    = AudioUnitBufferList Color DuskWidgets FileDrop HostKeyFilter IdleCallbacks ImGuiKnobs Point StateParser Utils
 ifneq ($(WASM),true)
-UNIT_TESTS   += AudioDevice
+UNIT_TESTS   += AudioDevice MidiDevice
 endif
 # the AU wrapper's MIDI input queue and output packet list, which need nothing from CoreAudio or CoreMIDI
 UNIT_TESTS   += AUMidiInputQueue AUMidiPacketList
@@ -362,10 +362,12 @@ clean:
 	@echo "Linking $*"
 	$(SILENT)$(CXX) $< $(LINK_FLAGS) $(DGL_SYSTEM_LIBS) $(VULKAN_LIBS) -o $@
 
-# The audio test and its dependencies build without any DGL flags or libraries.
-.PHONY: ../build/tests/AudioDevice$(APP_EXT)
+# The standalone device tests build without DGL flags or libraries.
+.PHONY: ../build/tests/AudioDevice$(APP_EXT) ../build/tests/MidiDevice$(APP_EXT)
 ../build/tests/AudioDevice$(APP_EXT):
 	$(MAKE) -C ../audio test-bin
+../build/tests/MidiDevice$(APP_EXT):
+	$(MAKE) -C ../midi test-bin
 
 # ---------------------------------------------------------------------------------------------------------------------
 # linking steps (special, links against DGL static lib)

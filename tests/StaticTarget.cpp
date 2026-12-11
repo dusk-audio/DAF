@@ -44,7 +44,12 @@ static_assert(std::is_same<decltype(&DAF_NAMESPACE::UIExporter::setWindowEmbedde
 #include "dgl/StandaloneWindow.hpp"
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <memory>
+#include <string>
+#include <unistd.h>
 
 START_NAMESPACE_DAF
 
@@ -53,13 +58,19 @@ static unsigned int uiDestructions = 0;
 static bool destructionContextValid = true;
 static int constructionFailure = 0;
 
+class TestUI;
+static TestUI* lastTestUI = nullptr;
+
 class TestUI : public UI
 {
 public:
+    bool useCustomDrawingState = false;
+
     TestUI() : UI(160, 120)
     {
         if (constructionFailure == 1)
             throw 7;
+        lastTestUI = this;
     }
     ~TestUI() override
     {
@@ -74,6 +85,12 @@ protected:
     {
         glClearColor(0.1f, 0.4f, 0.6f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
+        if (useCustomDrawingState)
+        {
+            glBlendEquationSeparate(GL_MAX, GL_MIN);
+            glPolygonMode(GL_FRONT, GL_LINE);
+            glPolygonMode(GL_BACK, GL_POINT);
+        }
     }
 };
 
@@ -115,6 +132,24 @@ static std::unique_ptr<DAF_NAMESPACE::UIExporter> makeEditor(DGL_NAMESPACE::Appl
         "static-editor", DGL_NAMESPACE::Application::kWindowSystemAuto, app));
 }
 
+// Sample the interior so a wireframe cover cannot pass by darkening only an edge.
+static bool centerPixelOf(const char* const path, int rgb[3])
+{
+    std::ifstream picture(path);
+    std::string magic;
+    int width = 0, height = 0, maxValue = 0;
+    if (!(picture >> magic >> width >> height >> maxValue)
+        || magic != "P3" || width <= 0 || height <= 0 || maxValue != 255)
+        return false;
+
+    const std::size_t center = static_cast<std::size_t>(height / 2) * width + width / 2;
+    for (std::size_t pixel = 0; pixel <= center; ++pixel)
+        if (!(picture >> rgb[0] >> rgb[1] >> rgb[2]))
+            return false;
+
+    return true;
+}
+
 template<class Predicate>
 static bool pumpUntil(DGL_NAMESPACE::Application& app, HostWindow& host, Predicate ready)
 {
@@ -141,6 +176,7 @@ int main()
     app.addIdleCallback(&idle);
     auto first = makeEditor(&app);
     auto second = makeEditor(&app);
+    DAF_NAMESPACE::TestUI* const secondUI = DAF_NAMESPACE::lastTestUI;
     DAF_ASSERT_EQUAL(first->plugin_idle(), true, "an editor not shown yet is open");
     first->setWindowVisible(true);
     second->setWindowVisible(true);
@@ -196,6 +232,48 @@ int main()
     DAF_ASSERT_EQUAL(pumpUntil(app, host, [&] {
         return second->getCompletedDisplayCount() > beforeDraw;
     }), true, "sibling must draw after editor destruction");
+
+    // A host cover darkens everything the editor drew, and lifting it brings the editor's colours back.
+    const char* const scratch = std::getenv("TMPDIR");
+    const std::string picture = std::string(scratch != nullptr && scratch[0] != '\0' ? scratch : "/tmp")
+                              + "/daf-static-target-cover-" + std::to_string(getpid()) + ".ppm";
+    const auto drawnPixel = [&](int rgb[3]) -> bool {
+        std::remove(picture.c_str());
+        secondUI->getWindow().renderToPicture(picture.c_str());
+        const uint64_t before = second->getCompletedDisplayCount();
+        second->repaint();
+        return pumpUntil(app, host, [&] { return second->getCompletedDisplayCount() > before; })
+            && centerPixelOf(picture.c_str(), rgb);
+    };
+    int plain[3] = {}, covered[3] = {}, lifted[3] = {};
+    secondUI->useCustomDrawingState = true;
+    DAF_ASSERT_EQUAL(drawnPixel(plain), true, "an editor renders into a picture");
+    second->setHostCover(0.5f, true);
+    DAF_ASSERT_EQUAL(drawnPixel(covered), true, "a covered editor renders into a picture");
+    {
+        const DGL_NAMESPACE::Window::ScopedGraphicsContext context(secondUI->getWindow());
+        GLint rgbEquation = 0, alphaEquation = 0;
+        glGetIntegerv(GL_BLEND_EQUATION_RGB, &rgbEquation);
+        glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &alphaEquation);
+        DAF_ASSERT_EQUAL(rgbEquation, GL_MAX, "the cover restores the editor's RGB blend equation");
+        DAF_ASSERT_EQUAL(alphaEquation, GL_MIN, "the cover restores the editor's alpha blend equation");
+        GLint polygonModes[2] = {};
+        glGetIntegerv(GL_POLYGON_MODE, polygonModes);
+        DAF_ASSERT_EQUAL(polygonModes[0], GL_LINE, "the cover restores the editor's front polygon mode");
+        DAF_ASSERT_EQUAL(polygonModes[1], GL_POINT, "the cover restores the editor's back polygon mode");
+        glBlendEquation(GL_FUNC_ADD);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    }
+    secondUI->useCustomDrawingState = false;
+    second->setHostCover(0.f, false);
+    DAF_ASSERT_EQUAL(drawnPixel(lifted), true, "an editor renders into a picture once uncovered");
+    std::remove(picture.c_str());
+    DAF_ASSERT_EQUAL(plain[2] > 100, true, "the editor draws its own colour");
+    for (int c = 0; c < 3; ++c)
+    {
+        DAF_ASSERT_EQUAL(std::abs(covered[c] - plain[c] / 2) <= 2, true, "a cover at 0.5 halves what the editor drew");
+        DAF_ASSERT_EQUAL(std::abs(lifted[c] - plain[c]) <= 1, true, "a lifted cover leaves the editor's colours");
+    }
 
     auto embedded = makeEditor(&app, host.getNativeWindowHandle());
     if (app.getWindowSystem() == Application::kWindowSystemWayland)

@@ -1154,6 +1154,9 @@ void Window::PrivateData::onPuglExpose()
             widget->pData->display();
     }
 
+    if (hostCoverAlpha > 0.f)
+        drawHostCover(hostCoverAlpha);
+
     if (char* const filename = filenameToRenderInto)
     {
         const PuglArea size = puglGetSizeHint(view, PUGL_CURRENT_SIZE);
@@ -1352,7 +1355,6 @@ void Window::PrivateData::onPuglMouse(const Widget::MouseEvent& ev)
     if (modal.child != nullptr)
         return modal.child->focus();
 
-#ifndef DAF_TEST_WINDOW_CPP
     FOR_EACH_TOP_LEVEL_WIDGET_INV(rit)
     {
         TopLevelWidget* const widget(*rit);
@@ -1360,7 +1362,6 @@ void Window::PrivateData::onPuglMouse(const Widget::MouseEvent& ev)
         if (widget->isVisible() && widget->onMouse(ev))
             break;
     }
-#endif
 }
 
 void Window::PrivateData::onPuglMotion(const Widget::MotionEvent& ev)
@@ -1399,7 +1400,6 @@ void Window::PrivateData::onPuglScroll(const Widget::ScrollEvent& ev)
     if (modal.child != nullptr)
         return modal.child->focus();
 
-#ifndef DAF_TEST_WINDOW_CPP
     FOR_EACH_TOP_LEVEL_WIDGET_INV(rit)
     {
         TopLevelWidget* const widget(*rit);
@@ -1407,7 +1407,6 @@ void Window::PrivateData::onPuglScroll(const Widget::ScrollEvent& ev)
         if (widget->isVisible() && widget->onScroll(ev))
             break;
     }
-#endif
 }
 
 const void* Window::PrivateData::getClipboard(size_t& dataSize)
@@ -1600,6 +1599,13 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
         {
             pData->heldButtons &= ~bit;
         }
+    }
+
+    // Under a host's cover the press is the host's, even while getClipboard() pumps events.
+    if (event->type == PUGL_BUTTON_PRESS && pData->hostCoverBlocksInput)
+    {
+        ++pData->hostCoverPresses;
+        return PUGL_SUCCESS;
     }
 
     // getClipboard() pumps events while it waits, with the Window's code still on the stack
@@ -1889,6 +1895,9 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
     ///< Scrolled, a #PuglScrollEvent
     case PUGL_SCROLL:
     {
+        if (pData->hostCoverBlocksInput)
+            break;
+
         Widget::ScrollEvent ev;
         ev.mod       = event->scroll.state;
         ev.flags     = event->scroll.flags;
