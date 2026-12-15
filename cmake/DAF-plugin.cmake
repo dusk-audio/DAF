@@ -1195,7 +1195,7 @@ function(daf__set_macos_objc_namespace TARGET_NAME)
   string(MD5 _daf_hash "${_daf_raw}")
   string(SUBSTRING "${_daf_hash}" 0 6 _daf_hash)
   string(REGEX REPLACE "[^A-Za-z0-9_]" "_" _daf_ns "${_daf_raw}")
-  # pugl.cpp compiles these names; nothing else references them.
+  # Both pugl.mm and DafUI_macOS.mm can define Objective-C classes.
   target_compile_definitions("${TARGET_NAME}" PRIVATE "DAF_MACOS_NAMESPACE_TIME=P${_daf_hash}_${_daf_ns}")
 endfunction()
 
@@ -1797,8 +1797,13 @@ endfunction()
 #
 function(daf__add_plugin_specific_ui_sources NAME USE_WEB_VIEW)
   if(APPLE)
-    target_sources("${NAME}" PRIVATE
-      "${DAF_ROOT_DIR}/daf/DafUI_macOS.mm")
+    get_target_property(_daf_type "${NAME}" TYPE)
+    if(USE_WEB_VIEW AND _daf_type STREQUAL "STATIC_LIBRARY")
+      # The DAF WebKit delegate needs the namespace of the final format too.
+      target_sources("${NAME}" INTERFACE "${DAF_ROOT_DIR}/daf/DafUI_macOS.mm")
+    else()
+      target_sources("${NAME}" PRIVATE "${DAF_ROOT_DIR}/daf/DafUI_macOS.mm")
+    endif()
     if(USE_WEB_VIEW)
       find_library(APPLE_WEBKIT_FRAMEWORK "WebKit")
       target_link_libraries("${NAME}" PRIVATE "${APPLE_WEBKIT_FRAMEWORK}")
