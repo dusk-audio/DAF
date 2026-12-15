@@ -456,6 +456,17 @@ protected:
    /* --------------------------------------------------------------------------------------------------------
     * Audio/MIDI Processing */
 
+#if DAF_PLUGIN_WANT_LATENCY
+   /**
+      After a successful CLAP state load while active, return true if activating
+      with the restored controls would change the latency from @a activeLatency.
+      Called on the main thread before the next activation, possibly concurrently
+      with run(). Read thread-safe controls only. The wrapper requests a restart
+      and keeps the active latency fixed. Publish the new value in activate().
+    */
+    virtual bool needsLatencyRestartAfterStateLoad(uint32_t /*activeLatency*/) const noexcept { return false; }
+#endif
+
    /**
       Activate this plugin.
     */

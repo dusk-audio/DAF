@@ -250,9 +250,19 @@ protected:
    #endif
    #endif
 
+   #if DAF_PLUGIN_WANT_LATENCY
+    bool needsLatencyRestartAfterStateLoad(uint32_t activeLatency) const noexcept override
+    {
+        return static_cast<uint32_t>(fParameters[kParamLinearLow]) != activeLatency;
+    }
+   #endif
+
     void activate() override
     {
         ++gActivations;
+       #if DAF_PLUGIN_WANT_LATENCY
+        setLatency(static_cast<uint32_t>(fParameters[kParamLinearLow]));
+       #endif
 
        #ifdef DAF_WRAPPER_TEST_UPDATE_STATE
         char status[32];

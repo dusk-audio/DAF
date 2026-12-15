@@ -2184,7 +2184,8 @@ public:
     // that is still waiting for the restart below to apply it.
     //
     // Thread safety: fReportedLatency is written only by the constructor and by
-    // reportLatencyChangeIfNeeded(), which activate() alone calls, and read only here.
+    // reportLatencyChangeIfNeeded(), which activate() alone calls. The getters
+    // and stateLoad() read it on the main thread.
     // clap_plugin_latency::get is [main-thread & (being-activated | active)] and
     // clap_plugin::activate is [main-thread], so the two cannot overlap and this needs
     // no atomic -- unlike the latch fields below, which the audio thread also touches.
@@ -2613,8 +2614,13 @@ public:
             fHostExtensions.params->rescan(fHost, CLAP_PARAM_RESCAN_VALUES|CLAP_PARAM_RESCAN_TEXT);
 
        #if DAF_PLUGIN_WANT_LATENCY
-        // NOTE: not reported here, it is announced on the next activate()
-        checkForLatencyChanges(fPlugin.isActive());
+        // An active instance can receive its session before the first process().
+        // Latch a restart through the usual retry path. Only activate() can
+        // publish the restored latency, and run() still owns the live value.
+        const bool active = fPlugin.isActive();
+        if (active && fPlugin.needsLatencyRestartAfterStateLoad(fReportedLatency))
+            fLatencyChanged = true;
+        checkForLatencyChanges(active);
        #endif
 
        #if DAF_PLUGIN_HAS_UI

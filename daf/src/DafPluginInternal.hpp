@@ -688,6 +688,11 @@ public:
 
         return fData->latency.load(std::memory_order_relaxed);
     }
+
+    bool needsLatencyRestartAfterStateLoad(const uint32_t activeLatency) const noexcept
+    {
+        return fPlugin->needsLatencyRestartAfterStateLoad(activeLatency);
+    }
 #endif
 
 #if DAF_PLUGIN_WANT_TAIL
