@@ -71,9 +71,12 @@ static uint32_t gTriggerRunPresses = 0;
 static uint32_t gNonFiniteParameterWrites = 0;
 
 // activate() and deactivate() calls. A host reset makes one of each in AU and has the host asked for them in CLAP,
-// since this plugin has neither DAF_PLUGIN_WANT_RESET nor a reset designation (plugin-reset/ has the macro).
+// since those two builds have neither DAF_PLUGIN_WANT_RESET nor a reset designation.
 static uint32_t gActivations = 0;
 static uint32_t gDeactivations = 0;
+#if DAF_PLUGIN_WANT_RESET
+static uint32_t gResets = 0;
+#endif
 
 #if DAF_PLUGIN_WANT_STATE
 static constexpr const char* const kWrapperTestStateKey = "file";
@@ -250,9 +253,19 @@ protected:
    #endif
    #endif
 
+   #if DAF_PLUGIN_WANT_LATENCY
+    bool needsLatencyRestartAfterStateLoad(uint32_t activeLatency) const noexcept override
+    {
+        return static_cast<uint32_t>(fParameters[kParamLinearLow]) != activeLatency;
+    }
+   #endif
+
     void activate() override
     {
         ++gActivations;
+       #if DAF_PLUGIN_WANT_LATENCY
+        setLatency(static_cast<uint32_t>(fParameters[kParamLinearLow]));
+       #endif
 
        #ifdef DAF_WRAPPER_TEST_UPDATE_STATE
         char status[32];
@@ -266,6 +279,10 @@ protected:
     {
         ++gDeactivations;
     }
+
+   #if DAF_PLUGIN_WANT_RESET
+    void reset() override { ++gResets; }
+   #endif
 
     float getParameterValue(const uint32_t index) const override
     {

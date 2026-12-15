@@ -55,6 +55,8 @@ START_NAMESPACE_DAF
    When enabled you need to implement initState() and setState().
 
    DAF_PLUGIN_WANT_RESET lets a CLAP or AU host reset clear the processing state in place.@n
+   DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START opts a plugin with DAF_PLUGIN_WANT_RESET into clearing
+   processing state on the first audio block of each VST3 offline run.@n
    When enabled you need to implement reset().
 
    DAF_PLUGIN_WANT_REMOTE_CONTROLS offers pages of parameters for a host's hardware controls.@n
@@ -456,6 +458,17 @@ protected:
    /* --------------------------------------------------------------------------------------------------------
     * Audio/MIDI Processing */
 
+#if DAF_PLUGIN_WANT_LATENCY
+   /**
+      After a successful CLAP state load while active, return true if activating
+      with the restored controls would change the latency from @a activeLatency.
+      Called on the main thread before the next activation, possibly concurrently
+      with run(). Read thread-safe controls only. The wrapper requests a restart
+      and keeps the active latency fixed. Publish the new value in activate().
+    */
+    virtual bool needsLatencyRestartAfterStateLoad(uint32_t /*activeLatency*/) const noexcept { return false; }
+#endif
+
    /**
       Activate this plugin.
     */
@@ -471,10 +484,12 @@ protected:
       Clear the processing state in place, for a host reset: delay lines, filter and envelope states, tails and
       voices, so that the next run() starts from silence. Parameter values stay as they are. Reallocate nothing: the
       sample rate and buffer size are those of the last activate(), and so is everything sized for them.@n
-      Called when a CLAP host resets the plugin (clap_plugin::reset) or an AU host resets the unit (AudioUnitReset),
-      only while the plugin is active, and never while run() is running:
-      - CLAP calls it on the audio thread, between two process calls.
-      - AU calls it on the thread the host resets the unit from, usually not the audio thread. Render does not run
+      Called only while the plugin is active and never during run():
+      - CLAP calls it from clap_plugin::reset on the audio thread, between two process calls.
+      - With DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START, VST3 calls it on the audio thread before the first
+        run() after setProcessing(true) if that block is offline. Zero-frame parameter flushes do not count.
+        Leave this disabled for plugins that must preserve tails across offline processing pauses.
+      - AU calls it from AudioUnitReset, usually off the audio thread. Render does not run
         the plugin meanwhile: the reset waits for a block in flight to end, and a block that starts during the reset
         plays silence.
 
@@ -489,8 +504,7 @@ protected:
       With DAF_PLUGIN_WANT_RESET a host reset calls this function and leaves a reset designation alone, which still
       reaches setParameterValue() whenever it is set.
       @note This function is only available, and must then be implemented, if DAF_PLUGIN_WANT_RESET is enabled;
-            overriding it without that does not compile. Formats other than CLAP and AU have no host reset and never
-            call it.
+            overriding it without that does not compile. Other formats never call it.
     */
     virtual void reset() = 0;
 #endif

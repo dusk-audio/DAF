@@ -79,6 +79,12 @@ START_NAMESPACE_DAF
 # define DAF_PLUGIN_VST3_LAST_PARAMETER_POINT 0
 #endif
 
+#ifndef DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START
+# define DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START 0
+#elif DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START && !DAF_PLUGIN_WANT_RESET
+# error DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START requires DAF_PLUGIN_WANT_RESET
+#endif
+
 #if defined(DAF_PLUGIN_EXTRA_IO) && DAF_PLUGIN_NUM_INPUTS > 0 && DAF_PLUGIN_NUM_OUTPUTS > 0
 struct Vst3ChannelConfig { uint32_t inputs, outputs; };
 static constexpr Vst3ChannelConfig kVst3ChannelConfigs[] = {
@@ -1143,6 +1149,9 @@ public:
 
     v3_result setActive(const bool active)
     {
+       #if DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START
+        fFirstAudioBlock = false;
+       #endif
         if (active)
             fPlugin.activate();
         else
@@ -1637,6 +1646,9 @@ public:
         if (processing && ! fPlugin.isActive())
             fPlugin.activate();
 
+       #if DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START
+        fFirstAudioBlock = processing;
+       #endif
         return V3_OK;
     }
 
@@ -1918,6 +1930,18 @@ public:
                 _setNormalizedPluginParameterValue(index, normalized);
             }
         }
+
+       #if DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START
+        // A host may start a new bounce without cycling setActive. Wait for
+        // audio so a parameter flush cannot consume the reset. Realtime and
+        // prefetch resumes keep their tails.
+        if (fFirstAudioBlock)
+        {
+            fFirstAudioBlock = false;
+            if (data->process_mode == V3_OFFLINE)
+                fPlugin.reset();
+        }
+       #endif
 
        #if DAF_PLUGIN_WANT_MIDI_INPUT
         const uint32_t midiEventCount = inputEventList.convert(fMidiEvents);
@@ -2943,6 +2967,9 @@ private:
     std::atomic<float>* fCachedParameterValues; // basic offset + real
     float* fDummyAudioBuffer;
     float* fDummyOutputBuffer;
+   #if DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START
+    bool fFirstAudioBlock = false;
+   #endif
     std::atomic<bool>* fParameterValuesChangedDuringProcessing; // basic offset + real
    #if DAF_PLUGIN_NUM_INPUTS > 0
     bool fEnabledInputs[DAF_PLUGIN_NUM_INPUTS];

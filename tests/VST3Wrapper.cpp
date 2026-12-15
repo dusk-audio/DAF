@@ -31,6 +31,8 @@
  * not the queues after it. */
 
 #define DAF_PLUGIN_TARGET_VST3
+#define DAF_PLUGIN_WANT_RESET 1
+#define DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START 1
 #define DAF_WRAPPER_TEST_BYPASS
 #define DAF_WRAPPER_TEST_PARAM_TEXT
 #define DAF_TEST_NO_DGL
@@ -280,7 +282,8 @@ static void initParamChangeObjects()
 // this transport context
 static v3_result processBlock(v3_audio_processor_cpp** const processor,
                               TestParamChanges* const inputParams, TestParamChanges* const outputParams,
-                              v3_process_context* const context = nullptr)
+                              v3_process_context* const context = nullptr, int32_t mode = V3_REALTIME,
+                              int32_t frames = 16)
 {
     float inBuf[16] = {}, outBuf[16] = {};
     float* inChannels[1] = { inBuf };
@@ -292,9 +295,9 @@ static v3_result processBlock(v3_audio_processor_cpp** const processor,
     outputs.channel_buffers_32 = outChannels;
 
     v3_process_data data = {};
-    data.process_mode = V3_REALTIME;
+    data.process_mode = mode;
     data.symbolic_sample_size = V3_SAMPLE_32;
-    data.nframes = 16;
+    data.nframes = frames;
     data.num_input_buses = data.num_output_buses = 1;
     data.inputs = &inputs;
     data.outputs = &outputs;
@@ -701,6 +704,19 @@ int main()
             }
         }
 
+        // A host can stop and resume processing without deactivating the instance.
+        // Parameter flushes must neither reset it nor consume the first audio block.
+        const auto resume = [&](int32_t mode, uint32_t expected) {
+            const uint32_t before = gResets;
+            return (*processor)->proc.set_processing(processor, false) == V3_OK
+                && (*processor)->proc.set_processing(processor, true) == V3_OK
+                && processBlock(processor, nullptr, nullptr, nullptr, mode, 0) == V3_OK && gResets == before
+                && processBlock(processor, nullptr, nullptr, nullptr, mode) == V3_OK && gResets == expected
+                && processBlock(processor, nullptr, nullptr, nullptr, mode) == V3_OK && gResets == expected;
+        };
+        DAF_ASSERT_EQUAL(resume(V3_REALTIME, 0) && resume(V3_PREFETCH, 0)
+                      && resume(V3_OFFLINE, 1) && resume(V3_OFFLINE, 2), true,
+                         "only the first audio block of each offline run resets an opted-in plugin");
         DAF_ASSERT_EQUAL((*processor)->proc.set_processing(processor, false), V3_OK, "set_processing must succeed");
         DAF_ASSERT_EQUAL((*component)->comp.set_active(component, false), V3_OK, "set_active must succeed");
         v3_cpp_obj_unref(processor);

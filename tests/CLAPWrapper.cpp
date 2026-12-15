@@ -33,6 +33,7 @@
  * (CLAPRemoteControls has a plugin with the macro). */
 
 #define DAF_PLUGIN_TARGET_CLAP
+#define DAF_PLUGIN_WANT_LATENCY 1
 #define DAF_PLUGIN_HOMEPAGE "https://example.com/wrapper-test"
 #define DAF_PLUGIN_MANUAL_URL "https://example.com/wrapper-test/manual"
 #define DAF_PLUGIN_SUPPORT_URL "https://example.com/wrapper-test/support"
@@ -569,6 +570,26 @@ int main()
                               "the deactivated flush press's reset must carry the default");
         h.plugin->stop_processing(h.plugin);
         h.plugin->deactivate(h.plugin);
+    }
+
+    // Restoring into an already activated instance must work before its first process call.
+    {
+        const auto* const latency = static_cast<const clap_plugin_latency_t*>(
+            h.plugin->get_extension(h.plugin, CLAP_EXT_LATENCY));
+        h.flush(makeParamEvent(CLAP_CORE_EVENT_SPACE_ID, kParamLinearLow, 7.0));
+        const std::string saved = saveState(h.plugin, state);
+        h.flush(makeParamEvent(CLAP_CORE_EVENT_SPACE_ID, kParamLinearLow, 3.0));
+        const int before = gRestartRequests;
+        const auto activateAndLoad = [&](const uint32_t expected) {
+            if (latency == nullptr || !h.plugin->activate(h.plugin, kSampleRate, 1, kFrames))
+                return false;
+            const bool ok = latency->get(h.plugin) == expected && loadState(h.plugin, state, saved)
+                         && latency->get(h.plugin) == expected && gRestartRequests == before + 1;
+            h.plugin->deactivate(h.plugin);
+            return ok;
+        };
+        DAF_ASSERT_EQUAL(activateAndLoad(3) && activateAndLoad(7), true,
+                         "restored latency requests one restart and changes only at reactivation");
     }
 
     h.plugin->destroy(h.plugin);
