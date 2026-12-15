@@ -138,6 +138,54 @@ static v3_result V3_API handler_query_interface(void*, const v3_tuid iid, void**
 
 static v3_result V3_API no_interface(void*, const v3_tuid, void** const obj) { *obj = nullptr; return V3_NO_INTERFACE; }
 static uint32_t V3_API static_ref(void*) { return 1; }
+
+// A counted factory context lets us observe destruction without inspecting the wrapper.
+static uint32_t hostRefs = 1;
+static uint32_t V3_API retainHost(void*) { return ++hostRefs; }
+static uint32_t V3_API releaseHost(void*) { return --hostRefs; }
+static v3_result V3_API queryHost(void* self, const v3_tuid iid, void** obj)
+{
+    if (!v3_tuid_match(iid, v3_host_application_iid) && !v3_tuid_match(iid, v3_funknown_iid))
+        return no_interface(self, iid, obj);
+    *obj = self;
+    retainHost(self);
+    return V3_OK;
+}
+
+static bool checkReleaseOrders(v3_plugin_factory_cpp** factory, const v3_tuid cid)
+{
+    static v3_host_application_cpp host = {};
+    static v3_funknown* context = &host;
+    host.query_interface = queryHost;
+    host.ref = retainHost;
+    host.unref = releaseHost;
+    (*factory)->v3.set_host_context(factory, &context);
+    bool ok = hostRefs == 2;
+    int order[] = { 0, 1, 2 };
+    do {
+        v3_funknown** obj[3] = {};
+        if ((*factory)->v1.create_instance(factory, cid, v3_component_iid, (void**)&obj[0]) != V3_OK
+            || v3_cpp_obj_query_interface(obj[0], v3_audio_processor_iid, &obj[1]) != V3_OK
+            || v3_cpp_obj_query_interface(obj[0], v3_edit_controller_iid, &obj[2]) != V3_OK)
+            return false;
+        // Leave an alias of the last interface alive, even after releasing all original handles.
+        v3_funknown** alias = nullptr;
+        if (v3_cpp_obj_query_interface(obj[order[2]], v3_funknown_iid, &alias) != V3_OK)
+            return false;
+        for (const int i : order)
+            v3_cpp_obj_unref(obj[i]);
+        const uint32_t held = hostRefs;
+        v3_cpp_obj_unref(alias);
+        if (held <= 2 || hostRefs != 2)
+        {
+            d_stderr2("release %d%d%d: held %u, after last release %u (expected 2)",
+                      order[0], order[1], order[2], held, hostRefs);
+            ok = false;
+        }
+    } while (std::next_permutation(order, order + 3));
+    (*factory)->v3.set_host_context(factory, nullptr);
+    return ok && hostRefs == 1;
+}
 static v3_result V3_API handler_edit(void*, v3_param_id) { return V3_OK; }
 static v3_result V3_API handler_perform_edit(void*, v3_param_id, double) { return V3_OK; }
 static v3_result V3_API handler_restart(void*, int32_t) { return V3_OK; }
@@ -332,6 +380,9 @@ int main()
     DAF_ASSERT_EQUAL((*factory)->v1.get_class_info(factory, 0, &info), V3_OK, "get_class_info must succeed");
     DAF_ASSERT_EQUAL(sdkClassIdString(info.class_id), expectedClassIdString(d_cconst('c', 'l', 'a', 's')),
                      "the component class ID string must match Linux and macOS");
+
+    DAF_ASSERT_EQUAL(checkReleaseOrders(factory, info.class_id), true,
+                     "the final interface release must reclaim the instance while the factory remains alive");
 
     // Required-state rejection must happen before live parameters are changed.
     {

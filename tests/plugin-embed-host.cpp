@@ -323,7 +323,8 @@ static bool embedVst3(const char* const path, const uintptr_t parent)
 
     // the edit controller, from the component itself or from a class of its own
     v3_edit_controller** controller = nullptr;
-    if (v3_cpp_obj_query_interface(component, v3_edit_controller_iid, &controller) != V3_OK)
+    const bool combined = v3_cpp_obj_query_interface(component, v3_edit_controller_iid, &controller) == V3_OK;
+    if (!combined)
     {
         v3_tuid controllerClassId;
         if (v3_cpp_obj(component)->get_controller_class_id(component, controllerClassId) == V3_OK)
@@ -355,11 +356,18 @@ static bool embedVst3(const char* const path, const uintptr_t parent)
         v3_cpp_obj(view)->removed(view);
     }
 
-    v3_cpp_obj_unref(view);
+    // The window has closed, but the host may still hold the view. DAF's
+    // final view release disconnects through the controller's connection.
     v3_cpp_obj_terminate(controller);
-    v3_cpp_obj_unref(controller);
+    const uint32_t controllerRefs = v3_cpp_obj_unref(controller);
     v3_cpp_obj_terminate(component);
-    v3_cpp_obj_unref(component);
+    const uint32_t componentRefs = v3_cpp_obj_unref(component);
+    if ((combined ? componentRefs : controllerRefs) == 0)
+    {
+        fprintf(stderr, "VST3: controller destroyed before the view could disconnect\n");
+        exit(2);
+    }
+    v3_cpp_obj_unref(view);
     v3_cpp_obj_unref(factory);
     moduleExit();
     return embedded;

@@ -418,7 +418,8 @@ const char* tuid2str(const v3_tuid iid)
 // --------------------------------------------------------------------------------------------------------------------
 // daf_plugin_view_create (implemented on UI side)
 
-v3_plugin_view** daf_plugin_view_create(v3_host_application** host, void* instancePointer, double sampleRate);
+v3_plugin_view** daf_plugin_view_create(v3_funknown** controller, v3_host_application** host,
+                                       void* instancePointer, double sampleRate);
 
 // --------------------------------------------------------------------------------------------------------------------
 
@@ -3869,64 +3870,39 @@ static uint32_t V3_API daf_static_ref(void*) { return 1; }
 static uint32_t V3_API daf_static_unref(void*) { return 0; }
 
 // --------------------------------------------------------------------------------------------------------------------
-// v3_funknown for classes with a single instance
-
+// Each queried interface keeps its owning component (or separate controller)
+// alive. Its handle is a pointer into the owner, so the final unref must not
+// touch the child again after forwarding the release.
 template<class T>
-static uint32_t V3_API daf_single_instance_ref(void* const self)
+static uint32_t V3_API daf_child_ref(void* const self)
 {
-    return ++(*static_cast<T**>(self))->refcounter;
+    return v3_cpp_obj_ref((*static_cast<T**>(self))->owner);
 }
 
 template<class T>
-static uint32_t V3_API daf_single_instance_unref(void* const self)
+static uint32_t V3_API daf_child_unref(void* const self)
 {
-    return --(*static_cast<T**>(self))->refcounter;
-}
-
-// --------------------------------------------------------------------------------------------------------------------
-// Store components that we can't delete properly, to be cleaned up on module unload
-
-struct daf_component;
-
-static std::vector<daf_component**> gComponentGarbage;
-
-static uint32_t handleUncleanComponent(daf_component** const componentptr)
-{
-    gComponentGarbage.push_back(componentptr);
-    return 0;
+    return v3_cpp_obj_unref((*static_cast<T**>(self))->owner);
 }
 
 #if DAF_VST3_USES_SEPARATE_CONTROLLER
 // --------------------------------------------------------------------------------------------------------------------
-// Store controllers that we can't delete properly, to be cleaned up on module unload
-
-struct daf_edit_controller;
-
-static std::vector<daf_edit_controller**> gControllerGarbage;
-
-static uint32_t handleUncleanController(daf_edit_controller** const controllerptr)
-{
-    gControllerGarbage.push_back(controllerptr);
-    return 0;
-}
-
-// --------------------------------------------------------------------------------------------------------------------
 // daf_comp2ctrl_connection_point
 
 struct daf_comp2ctrl_connection_point : v3_connection_point_cpp {
-    std::atomic_int refcounter;
+    v3_funknown** const owner;
     ScopedPointer<PluginVst3>& vst3;
     v3_connection_point** other;
 
-    daf_comp2ctrl_connection_point(ScopedPointer<PluginVst3>& v)
-        : refcounter(1),
+    daf_comp2ctrl_connection_point(void* const parent, ScopedPointer<PluginVst3>& v)
+        : owner(static_cast<v3_funknown**>(parent)),
           vst3(v),
           other(nullptr)
     {
-        // v3_funknown, single instance
+        // v3_funknown
         query_interface = query_interface_connection_point;
-        ref = daf_single_instance_ref<daf_comp2ctrl_connection_point>;
-        unref = daf_single_instance_unref<daf_comp2ctrl_connection_point>;
+        ref = daf_child_ref<daf_comp2ctrl_connection_point>;
+        unref = daf_child_unref<daf_comp2ctrl_connection_point>;
 
         // v3_connection_point
         point.connect = connect;
@@ -3945,7 +3921,7 @@ struct daf_comp2ctrl_connection_point : v3_connection_point_cpp {
             v3_tuid_match(iid, v3_connection_point_iid))
         {
             d_debug("daf_comp2ctrl_connection_point => %p %s %p | OK", self, tuid2str(iid), iface);
-            ++point->refcounter;
+            point->ref(self);
             *iface = self;
             return V3_OK;
         }
@@ -4159,7 +4135,11 @@ struct daf_midi_mapping : v3_midi_mapping_cpp {
 // daf_edit_controller
 
 struct daf_edit_controller : v3_edit_controller_cpp {
+   #if DAF_VST3_USES_SEPARATE_CONTROLLER
     std::atomic_int refcounter;
+   #else
+    v3_funknown** const owner;
+   #endif
    #if DAF_PLUGIN_HAS_UI
     ScopedPointer<daf_ctrl2view_connection_point> connectionCtrl2View;
    #endif
@@ -4184,8 +4164,9 @@ struct daf_edit_controller : v3_edit_controller_cpp {
         : refcounter(1),
           vst3(nullptr),
    #else
-    daf_edit_controller(ScopedPointer<PluginVst3>& v, v3_host_application** const hostApp, v3_host_application** const hostComp)
-        : refcounter(1),
+    daf_edit_controller(void* const parent, ScopedPointer<PluginVst3>& v,
+                        v3_host_application** const hostApp, v3_host_application** const hostComp)
+        : owner(static_cast<v3_funknown**>(parent)),
           vst3(v),
           initialized(false),
    #endif
@@ -4199,18 +4180,24 @@ struct daf_edit_controller : v3_edit_controller_cpp {
     {
         d_debug("daf_edit_controller() with hostApplication %p", hostApplicationFromFactory);
 
-        // make sure host application is valid through out this controller lifetime
+        // A standalone controller takes ownership of the factory's query result.
+        // An embedded controller borrows its component's host pointers.
+       #if !DAF_VST3_USES_SEPARATE_CONTROLLER
         if (hostApplicationFromFactory != nullptr)
             v3_cpp_obj_ref(hostApplicationFromFactory);
-       #if !DAF_VST3_USES_SEPARATE_CONTROLLER
         if (hostApplicationFromComponent != nullptr)
             v3_cpp_obj_ref(hostApplicationFromComponent);
        #endif
 
         // v3_funknown, everything custom
         query_interface = query_interface_edit_controller;
+       #if DAF_VST3_USES_SEPARATE_CONTROLLER
         ref = ref_edit_controller;
         unref = unref_edit_controller;
+       #else
+        ref = daf_child_ref<daf_edit_controller>;
+        unref = daf_child_unref<daf_edit_controller>;
+       #endif
 
         // v3_plugin_base
         base.initialize = initialize;
@@ -4263,7 +4250,7 @@ struct daf_edit_controller : v3_edit_controller_cpp {
             v3_tuid_match(iid, v3_edit_controller_iid))
         {
             d_debug("query_interface_edit_controller => %p %s %p | OK", self, tuid2str(iid), iface);
-            ++controller->refcounter;
+            controller->ref(self);
             *iface = self;
             return V3_OK;
         }
@@ -4290,9 +4277,8 @@ struct daf_edit_controller : v3_edit_controller_cpp {
                     self, tuid2str(iid), iface, controller->connectionComp2Ctrl.get());
 
             if (controller->connectionComp2Ctrl == nullptr)
-                controller->connectionComp2Ctrl = new daf_comp2ctrl_connection_point(controller->vst3);
-            else
-                ++controller->connectionComp2Ctrl->refcounter;
+                controller->connectionComp2Ctrl = new daf_comp2ctrl_connection_point(self, controller->vst3);
+            ++controller->refcounter;
             *iface = &controller->connectionComp2Ctrl;
             return V3_OK;
            #else
@@ -4307,6 +4293,7 @@ struct daf_edit_controller : v3_edit_controller_cpp {
         return V3_NO_INTERFACE;
     }
 
+   #if DAF_VST3_USES_SEPARATE_CONTROLLER
     static uint32_t V3_API ref_edit_controller(void* const self)
     {
         daf_edit_controller* const controller = *static_cast<daf_edit_controller**>(self);
@@ -4326,36 +4313,13 @@ struct daf_edit_controller : v3_edit_controller_cpp {
             return refcount;
         }
 
-       #if DAF_VST3_USES_SEPARATE_CONTROLLER
-        /**
-         * Some hosts will have unclean instances of a few of the controller child classes at this point.
-         * We check for those here, going through the whole possible chain to see if it is safe to delete.
-         * If not, we add this controller to the `gControllerGarbage` global which will take care of it during unload.
-         */
-
-        bool unclean = false;
-
-        if (daf_comp2ctrl_connection_point* const point = controller->connectionComp2Ctrl)
-        {
-            if (const int refcount = point->refcounter)
-            {
-                unclean = true;
-                d_stderr("DAF warning: asked to delete controller while component connection point still active (refcount %d)", refcount);
-            }
-        }
-
-        if (unclean)
-            return handleUncleanController(controllerptr);
-
         d_debug("daf_edit_controller::unref => %p | refcount is zero, deleting everything now!", self);
 
         delete controller;
         delete controllerptr;
-       #else
-        d_debug("daf_edit_controller::unref => %p | refcount is zero, deletion will be done by component later", self);
-       #endif
         return 0;
     }
+   #endif
 
     // ----------------------------------------------------------------------------------------------------------------
     // v3_plugin_base
@@ -4627,7 +4591,8 @@ struct daf_edit_controller : v3_edit_controller_cpp {
                                          : controller->hostApplicationFromFactory;
         DAF_SAFE_ASSERT_RETURN(host != nullptr, nullptr);
 
-        v3_plugin_view** const view = daf_plugin_view_create(host,
+        v3_plugin_view** const view = daf_plugin_view_create(static_cast<v3_funknown**>(self),
+                                                             host,
                                                              vst3->getInstancePointer(),
                                                              vst3->getSampleRate());
         DAF_SAFE_ASSERT_RETURN(view != nullptr, nullptr);
@@ -4717,17 +4682,17 @@ struct daf_process_context_requirements : v3_process_context_requirements_cpp {
 // daf_audio_processor
 
 struct daf_audio_processor : v3_audio_processor_cpp {
-    std::atomic_int refcounter;
+    v3_funknown** const owner;
     ScopedPointer<PluginVst3>& vst3;
 
-    daf_audio_processor(ScopedPointer<PluginVst3>& v)
-        : refcounter(1),
+    daf_audio_processor(void* const parent, ScopedPointer<PluginVst3>& v)
+        : owner(static_cast<v3_funknown**>(parent)),
           vst3(v)
     {
-        // v3_funknown, single instance
+        // v3_funknown
         query_interface = query_interface_audio_processor;
-        ref = daf_single_instance_ref<daf_audio_processor>;
-        unref = daf_single_instance_unref<daf_audio_processor>;
+        ref = daf_child_ref<daf_audio_processor>;
+        unref = daf_child_unref<daf_audio_processor>;
 
         // v3_audio_processor
         proc.set_bus_arrangements = set_bus_arrangements;
@@ -4751,7 +4716,7 @@ struct daf_audio_processor : v3_audio_processor_cpp {
             v3_tuid_match(iid, v3_audio_processor_iid))
         {
             d_debug("query_interface_audio_processor => %p %s %p | OK", self, tuid2str(iid), iface);
-            ++processor->refcounter;
+            processor->ref(self);
             *iface = self;
             return V3_OK;
         }
@@ -4892,9 +4857,7 @@ struct daf_component : v3_component_cpp {
     {
         d_debug("daf_component() with hostApplication %p", hostApplicationFromFactory);
 
-        // make sure host application is valid through out this component lifetime
-        if (hostApplicationFromFactory != nullptr)
-            v3_cpp_obj_ref(hostApplicationFromFactory);
+        // The factory transfers the reference returned by query_interface.
 
         // v3_funknown, everything custom
         query_interface = query_interface_component;
@@ -4970,9 +4933,8 @@ struct daf_component : v3_component_cpp {
                     self, tuid2str(iid), iface, component->processor.get());
 
             if (component->processor == nullptr)
-                component->processor = new daf_audio_processor(component->vst3);
-            else
-                ++component->processor->refcounter;
+                component->processor = new daf_audio_processor(self, component->vst3);
+            ++component->refcounter;
             *iface = &component->processor;
             return V3_OK;
         }
@@ -4984,9 +4946,8 @@ struct daf_component : v3_component_cpp {
                     self, tuid2str(iid), iface, component->connectionComp2Ctrl.get());
 
             if (component->connectionComp2Ctrl == nullptr)
-                component->connectionComp2Ctrl = new daf_comp2ctrl_connection_point(component->vst3);
-            else
-                ++component->connectionComp2Ctrl->refcounter;
+                component->connectionComp2Ctrl = new daf_comp2ctrl_connection_point(self, component->vst3);
+            ++component->refcounter;
             *iface = &component->connectionComp2Ctrl;
             return V3_OK;
            #else
@@ -5003,11 +4964,10 @@ struct daf_component : v3_component_cpp {
                     self, tuid2str(iid), iface, component->controller.get());
 
             if (component->controller == nullptr)
-                component->controller = new daf_edit_controller(component->vst3,
+                component->controller = new daf_edit_controller(self, component->vst3,
                                                                 component->hostApplicationFromFactory,
                                                                 component->hostApplicationFromInitialize);
-            else
-                ++component->controller->refcounter;
+            ++component->refcounter;
             *iface = &component->controller;
             return V3_OK;
            #else
@@ -5040,46 +5000,6 @@ struct daf_component : v3_component_cpp {
             d_debug("daf_component::unref => %p | refcount %i", self, refcount);
             return refcount;
         }
-
-        /**
-         * Some hosts will have unclean instances of a few of the component child classes at this point.
-         * We check for those here, going through the whole possible chain to see if it is safe to delete.
-         * If not, we add this component to the `gComponentGarbage` global which will take care of it during unload.
-         */
-
-        bool unclean = false;
-
-        if (daf_audio_processor* const proc = component->processor)
-        {
-            if (const int refcount = proc->refcounter)
-            {
-                unclean = true;
-                d_stderr("DAF warning: asked to delete component while audio processor still active (refcount %d)", refcount);
-            }
-        }
-
-       #if DAF_VST3_USES_SEPARATE_CONTROLLER
-        if (daf_comp2ctrl_connection_point* const point = component->connectionComp2Ctrl)
-        {
-            if (const int refcount = point->refcounter)
-            {
-                unclean = true;
-                d_stderr("DAF warning: asked to delete component while connection point still active (refcount %d)", refcount);
-            }
-        }
-       #else
-        if (daf_edit_controller* const controller = component->controller)
-        {
-            if (const int refcount = controller->refcounter)
-            {
-                unclean = true;
-                d_stderr("DAF warning: asked to delete component while edit controller still active (refcount %d)", refcount);
-            }
-        }
-       #endif
-
-        if (unclean)
-            return handleUncleanComponent(componentptr);
 
         d_debug("daf_component::unref => %p | refcount is zero, deleting everything now!", self);
 
@@ -5455,40 +5375,6 @@ struct daf_factory : v3_plugin_factory_cpp {
         // unref old context if there is one
         if (hostContext != nullptr)
             v3_cpp_obj_unref(hostContext);
-
-       #if DAF_VST3_USES_SEPARATE_CONTROLLER
-        if (gControllerGarbage.size() != 0)
-        {
-            d_debug("DAF notice: cleaning up previously undeleted controllers now");
-
-            for (std::vector<daf_edit_controller**>::iterator it = gControllerGarbage.begin();
-                it != gControllerGarbage.end(); ++it)
-            {
-                daf_edit_controller** const controllerptr = *it;
-                daf_edit_controller* const controller = *controllerptr;
-                delete controller;
-                delete controllerptr;
-            }
-
-            gControllerGarbage.clear();
-        }
-       #endif
-
-        if (gComponentGarbage.size() != 0)
-        {
-            d_debug("DAF notice: cleaning up previously undeleted components now");
-
-            for (std::vector<daf_component**>::iterator it = gComponentGarbage.begin();
-                it != gComponentGarbage.end(); ++it)
-            {
-                daf_component** const componentptr = *it;
-                daf_component* const component = *componentptr;
-                delete component;
-                delete componentptr;
-            }
-
-            gComponentGarbage.clear();
-        }
     }
 
     // ----------------------------------------------------------------------------------------------------------------

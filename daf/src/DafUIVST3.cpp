@@ -1051,6 +1051,7 @@ struct daf_plugin_view : v3_plugin_view_cpp {
    #endif
     ScopedPointer<UIVst3> uivst3;
     // cached values
+    v3_funknown** const controller;
     v3_host_application** const hostApplication;
     void* const instancePointer;
     double sampleRate;
@@ -1059,8 +1060,10 @@ struct daf_plugin_view : v3_plugin_view_cpp {
     uint32_t nextWidth, nextHeight;
     bool sizeRequestedBeforeBeingAttached;
 
-    daf_plugin_view(v3_host_application** const host, void* const instance, const double sr)
+    daf_plugin_view(v3_funknown** const owner, v3_host_application** const host,
+                    void* const instance, const double sr)
         : refcounter(1),
+          controller(owner),
           hostApplication(host),
           instancePointer(instance),
           sampleRate(sr),
@@ -1072,7 +1075,8 @@ struct daf_plugin_view : v3_plugin_view_cpp {
     {
         d_debug("daf_plugin_view() with hostApplication %p", hostApplication);
 
-        // make sure host application is valid through out this view lifetime
+        // unref_view disconnects through the controller even after removed().
+        v3_cpp_obj_ref(controller);
         if (hostApplication != nullptr)
             v3_cpp_obj_ref(hostApplication);
 
@@ -1109,6 +1113,7 @@ struct daf_plugin_view : v3_plugin_view_cpp {
 
         if (hostApplication != nullptr)
             v3_cpp_obj_unref(hostApplication);
+        v3_cpp_obj_unref(controller);
     }
 
     // ----------------------------------------------------------------------------------------------------------------
@@ -1487,14 +1492,16 @@ struct daf_plugin_view : v3_plugin_view_cpp {
 // --------------------------------------------------------------------------------------------------------------------
 // daf_plugin_view_create (called from plugin side)
 
-v3_plugin_view** daf_plugin_view_create(v3_host_application** host, void* instancePointer, double sampleRate);
+v3_plugin_view** daf_plugin_view_create(v3_funknown** controller, v3_host_application** host,
+                                       void* instancePointer, double sampleRate);
 
-v3_plugin_view** daf_plugin_view_create(v3_host_application** const host,
+v3_plugin_view** daf_plugin_view_create(v3_funknown** const controller,
+                                       v3_host_application** const host,
                                         void* const instancePointer,
                                         const double sampleRate)
 {
     daf_plugin_view** const viewptr = new daf_plugin_view*;
-    *viewptr = new daf_plugin_view(host, instancePointer, sampleRate);
+    *viewptr = new daf_plugin_view(controller, host, instancePointer, sampleRate);
     return static_cast<v3_plugin_view**>(static_cast<void*>(viewptr));
 }
 
