@@ -99,8 +99,13 @@
 #define MACRO_NAME2(a, b, c) a ## b ## c
 #define MACRO_NAME(a, b, c) MACRO_NAME2(a, b, c)
 
-#define WEB_VIEW_DELEGATE_CLASS_NAME \
+#ifdef DAF_MACOS_NAMESPACE_TIME
+# define WEB_VIEW_DELEGATE_CLASS_NAME \
+    MACRO_NAME(WebViewDelegate_, WEB_VIEW_NAMESPACE, DAF_MACOS_NAMESPACE_TIME)
+#else
+# define WEB_VIEW_DELEGATE_CLASS_NAME \
     MACRO_NAME(WebViewDelegate_, _, WEB_VIEW_NAMESPACE)
+#endif
 
 @interface WEB_VIEW_DELEGATE_CLASS_NAME : NSObject<WKNavigationDelegate, WKScriptMessageHandler, WKUIDelegate>
 @end

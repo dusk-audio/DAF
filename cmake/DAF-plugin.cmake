@@ -1137,6 +1137,23 @@ function(daf__build_static NAME HAS_UI)
     PREFIX "")
 endfunction()
 
+# Keep the macOS implementation out of the common archive. Even with -ObjC
+# a bundle must link exactly one pugl object. Non-plugin consumers (standalone
+# apps, tests and the AU exporter) share one copy per DGL backend.
+function(daf__add_pugl DGL)
+  if(NOT APPLE)
+    target_sources("${DGL}" PRIVATE "${DAF_ROOT_DIR}/dgl/src/pugl.cpp")
+    return()
+  endif()
+  set(_pugl "${DGL}-pugl")
+  daf__add_static_library("${_pugl}" "${DAF_ROOT_DIR}/dgl/src/pugl.mm")
+  target_include_directories("${_pugl}" PRIVATE "$<TARGET_PROPERTY:${DGL},INCLUDE_DIRECTORIES>")
+  target_compile_definitions("${_pugl}" PRIVATE "$<TARGET_PROPERTY:${DGL},COMPILE_DEFINITIONS>")
+  daf__set_macos_objc_namespace("${_pugl}")
+  target_link_libraries("${DGL}" INTERFACE
+    "$<$<NOT:$<BOOL:$<TARGET_PROPERTY:DAF_MODULE_PUGL>>>:${_pugl}>")
+endfunction()
+
 # daf__set_macos_objc_namespace
 # ------------------------------------------------------------------------------
 #
@@ -1164,12 +1181,8 @@ endfunction()
 # of expansion), and a short hash of the raw name keeps names that sanitise to
 # the same string (Foo-Bar, Foo.Bar) apart.
 #
-# Precondition: one plugin per configure. The dgl targets are created once per
-# build tree and shared by every plugin in it, so plugins configured together
-# share one set of class names. They are then built from the same source, which
-# is the harmless case; Dusk builds each plugin in its own tree. The web view's
-# delegate class is named separately (daf/extra/WebViewImpl.cpp) and is not
-# covered here; no Dusk plugin uses the web view UI.
+# Include the target name to distinguish formats and plugins sharing a build
+# tree. The web view delegate also uses this token when compiled with DGL.
 function(daf__set_macos_objc_namespace TARGET_NAME)
   if(NOT APPLE)
     return()
@@ -1178,10 +1191,11 @@ function(daf__set_macos_objc_namespace TARGET_NAME)
   if(CMAKE_PROJECT_VERSION)
     string(APPEND _daf_raw "_${CMAKE_PROJECT_VERSION}")
   endif()
+  string(APPEND _daf_raw "_${TARGET_NAME}")
   string(MD5 _daf_hash "${_daf_raw}")
   string(SUBSTRING "${_daf_hash}" 0 6 _daf_hash)
   string(REGEX REPLACE "[^A-Za-z0-9_]" "_" _daf_ns "${_daf_raw}")
-  # pugl.cpp compiles these names; nothing else references them.
+  # Both pugl.mm and DafUI_macOS.mm can define Objective-C classes.
   target_compile_definitions("${TARGET_NAME}" PRIVATE "DAF_MACOS_NAMESPACE_TIME=P${_daf_hash}_${_daf_ns}")
 endfunction()
 
@@ -1225,14 +1239,7 @@ function(daf__add_dgl_cairo SHARED_RESOURCES USE_FILE_BROWSER USE_WEB_VIEW)
   else()
     target_compile_definitions(dgl-cairo PUBLIC "DGL_NO_SHARED_RESOURCES")
   endif()
-  if(APPLE)
-    target_sources(dgl-cairo PRIVATE
-      "${DAF_ROOT_DIR}/dgl/src/pugl.mm")
-  else()
-    target_sources(dgl-cairo PRIVATE
-      "${DAF_ROOT_DIR}/dgl/src/pugl.cpp")
-  endif()
-  daf__set_macos_objc_namespace(dgl-cairo)
+  daf__add_pugl(dgl-cairo)
   target_include_directories(dgl-cairo PUBLIC
     "${DAF_ROOT_DIR}/dgl")
   target_include_directories(dgl-cairo PUBLIC
@@ -1301,14 +1308,7 @@ function(daf__add_dgl_external USE_FILE_BROWSER USE_WEB_VIEW)
     "${DAF_ROOT_DIR}/dgl/src/WindowPrivateData.cpp"
     "${DAF_ROOT_DIR}/dgl/src/Stub.cpp")
 
-  if(APPLE)
-    target_sources(dgl-external PRIVATE
-      "${DAF_ROOT_DIR}/dgl/src/pugl.mm")
-  else()
-    target_sources(dgl-external PRIVATE
-      "${DAF_ROOT_DIR}/dgl/src/pugl.cpp")
-  endif()
-  daf__set_macos_objc_namespace(dgl-external)
+  daf__add_pugl(dgl-external)
   target_include_directories(dgl-external PUBLIC
     "${DAF_ROOT_DIR}/dgl")
   target_include_directories(dgl-external PUBLIC
@@ -1387,14 +1387,7 @@ function(daf__add_dgl_gles2 SHARED_RESOURCES USE_FILE_BROWSER USE_WEB_VIEW)
   else()
     target_compile_definitions(dgl-gles2 PUBLIC "DGL_NO_SHARED_RESOURCES")
   endif()
-  if(APPLE)
-    target_sources(dgl-gles2 PRIVATE
-      "${DAF_ROOT_DIR}/dgl/src/pugl.mm")
-  else()
-    target_sources(dgl-gles2 PRIVATE
-      "${DAF_ROOT_DIR}/dgl/src/pugl.cpp")
-  endif()
-  daf__set_macos_objc_namespace(dgl-gles2)
+  daf__add_pugl(dgl-gles2)
   target_include_directories(dgl-gles2 PUBLIC
     "${DAF_ROOT_DIR}/dgl")
   target_include_directories(dgl-gles2 PUBLIC
@@ -1489,14 +1482,7 @@ function(daf__add_dgl_gles3 SHARED_RESOURCES USE_FILE_BROWSER USE_WEB_VIEW)
   else()
     target_compile_definitions(dgl-gles3 PUBLIC "DGL_NO_SHARED_RESOURCES")
   endif()
-  if(APPLE)
-    target_sources(dgl-gles3 PRIVATE
-      "${DAF_ROOT_DIR}/dgl/src/pugl.mm")
-  else()
-    target_sources(dgl-gles3 PRIVATE
-      "${DAF_ROOT_DIR}/dgl/src/pugl.cpp")
-  endif()
-  daf__set_macos_objc_namespace(dgl-gles3)
+  daf__add_pugl(dgl-gles3)
   target_include_directories(dgl-gles3 PUBLIC
     "${DAF_ROOT_DIR}/dgl")
   target_include_directories(dgl-gles3 PUBLIC
@@ -1591,14 +1577,7 @@ function(daf__add_dgl_opengl SHARED_RESOURCES USE_FILE_BROWSER USE_WEB_VIEW)
   else()
     target_compile_definitions(dgl-opengl PUBLIC "DGL_NO_SHARED_RESOURCES")
   endif()
-  if(APPLE)
-    target_sources(dgl-opengl PRIVATE
-      "${DAF_ROOT_DIR}/dgl/src/pugl.mm")
-  else()
-    target_sources(dgl-opengl PRIVATE
-      "${DAF_ROOT_DIR}/dgl/src/pugl.cpp")
-  endif()
-  daf__set_macos_objc_namespace(dgl-opengl)
+  daf__add_pugl(dgl-opengl)
   target_include_directories(dgl-opengl PUBLIC
     "${DAF_ROOT_DIR}/dgl")
   target_include_directories(dgl-opengl PUBLIC
@@ -1690,14 +1669,7 @@ function(daf__add_dgl_opengl3 SHARED_RESOURCES USE_FILE_BROWSER USE_WEB_VIEW)
   else()
     target_compile_definitions(dgl-opengl3 PUBLIC "DGL_NO_SHARED_RESOURCES")
   endif()
-  if(APPLE)
-    target_sources(dgl-opengl3 PRIVATE
-      "${DAF_ROOT_DIR}/dgl/src/pugl.mm")
-  else()
-    target_sources(dgl-opengl3 PRIVATE
-      "${DAF_ROOT_DIR}/dgl/src/pugl.cpp")
-  endif()
-  daf__set_macos_objc_namespace(dgl-opengl3)
+  daf__add_pugl(dgl-opengl3)
   target_include_directories(dgl-opengl3 PUBLIC
     "${DAF_ROOT_DIR}/dgl")
   target_include_directories(dgl-opengl3 PUBLIC
@@ -1779,14 +1751,7 @@ function(daf__add_dgl_vulkan SHARED_RESOURCES USE_FILE_BROWSER USE_WEB_VIEW)
   else()
     target_compile_definitions(dgl-vulkan PUBLIC "DGL_NO_SHARED_RESOURCES")
   endif()
-  if(APPLE)
-    target_sources(dgl-vulkan PRIVATE
-      "${DAF_ROOT_DIR}/dgl/src/pugl.mm")
-  else()
-    target_sources(dgl-vulkan PRIVATE
-      "${DAF_ROOT_DIR}/dgl/src/pugl.cpp")
-  endif()
-  daf__set_macos_objc_namespace(dgl-vulkan)
+  daf__add_pugl(dgl-vulkan)
   target_include_directories(dgl-vulkan PUBLIC
     "${DAF_ROOT_DIR}/dgl")
   target_include_directories(dgl-vulkan PUBLIC
@@ -1832,8 +1797,13 @@ endfunction()
 #
 function(daf__add_plugin_specific_ui_sources NAME USE_WEB_VIEW)
   if(APPLE)
-    target_sources("${NAME}" PRIVATE
-      "${DAF_ROOT_DIR}/daf/DafUI_macOS.mm")
+    get_target_property(_daf_type "${NAME}" TYPE)
+    if(USE_WEB_VIEW AND _daf_type STREQUAL "STATIC_LIBRARY")
+      # The DAF WebKit delegate needs the namespace of the final format too.
+      target_sources("${NAME}" INTERFACE "${DAF_ROOT_DIR}/daf/DafUI_macOS.mm")
+    else()
+      target_sources("${NAME}" PRIVATE "${DAF_ROOT_DIR}/daf/DafUI_macOS.mm")
+    endif()
     if(USE_WEB_VIEW)
       find_library(APPLE_WEBKIT_FRAMEWORK "WebKit")
       target_link_libraries("${NAME}" PRIVATE "${APPLE_WEBKIT_FRAMEWORK}")
@@ -2184,6 +2154,15 @@ function(daf__add_ui_main NAME TARGET HAS_UI)
   if(HAS_UI)
     target_sources("${NAME}" PRIVATE
       "${DAF_ROOT_DIR}/daf/DafUIMain.cpp")
+    if(APPLE)
+      get_target_property(_daf_type "${NAME}" TYPE)
+      if(_daf_type STREQUAL "MODULE_LIBRARY")
+        # The host can load several formats into the same Objective-C runtime.
+        set_property(TARGET "${NAME}" PROPERTY DAF_MODULE_PUGL TRUE)
+        target_sources("${NAME}" PRIVATE "${DAF_ROOT_DIR}/dgl/src/pugl.mm")
+        daf__set_macos_objc_namespace("${NAME}")
+      endif()
+    endif()
     daf__add_plugin_target_definition("${NAME}" "${TARGET}")
   endif()
 endfunction()

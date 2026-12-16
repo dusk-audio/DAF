@@ -37,4 +37,17 @@ if(DAF_EDITOR_TEST_PLUGIN_DIR)
   add_test(NAME plugin-editor-host COMMAND plugin-embed-host embedded
            "vst3=${vst3}" "clap=${DAF_EDITOR_TEST_PLUGIN_DIR}/d_meters.clap")
   set_tests_properties(plugin-editor-host PROPERTIES TIMEOUT 45)
+  if(APPLE)
+    # A successful embed can still leave class lookup dependent on load order.
+    set(duplicate_class "Class (DGL_|WebViewDelegate_)[^ ]+ is implemented in both")
+    set_tests_properties(plugin-editor-host PROPERTIES FAIL_REGULAR_EXPRESSION "${duplicate_class}")
+    # WebMeters also builds the DAF WebKit delegate in DafUI_macOS.mm.
+    if(EXISTS "${DAF_EDITOR_TEST_PLUGIN_DIR}/d_webmeters.vst3"
+       AND EXISTS "${DAF_EDITOR_TEST_PLUGIN_DIR}/d_webmeters.clap")
+      add_test(NAME web-editor-host COMMAND plugin-embed-host embedded
+               "vst3=${DAF_EDITOR_TEST_PLUGIN_DIR}/d_webmeters.vst3"
+               "clap=${DAF_EDITOR_TEST_PLUGIN_DIR}/d_webmeters.clap")
+      set_tests_properties(web-editor-host PROPERTIES TIMEOUT 45 FAIL_REGULAR_EXPRESSION "${duplicate_class}")
+    endif()
+  endif()
 endif()
