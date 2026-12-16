@@ -527,6 +527,8 @@ public:
             for (uint32_t i=0; i<fParameterCount; ++i)
             {
                 fLastParameterValues[i] = fPlugin.getParameterValue(i);
+                if (fPlugin.isParameterOutputOrTrigger(i))
+                    fOutputOrTriggerIndices.push_back(i);
 
                 switch (fPlugin.getParameterDesignation(i))
                 {
@@ -2765,6 +2767,7 @@ private:
     // Caching
     const uint32_t fParameterCount;
     float* fLastParameterValues;
+    std::vector<uint32_t> fOutputOrTriggerIndices;
     uint32_t fBypassParameterIndex;
     uint32_t fResetParameterIndex;
 
@@ -3370,22 +3373,21 @@ private:
         event.mArgument.mParameter.mAudioUnit = fComponent;
         event.mArgument.mParameter.mScope     = kAudioUnitScope_Global;
 
-        for (uint32_t i=0; i<fParameterCount; ++i)
+        // Parameter hints are fixed at construction. Only poll the parameters
+        // that can publish a value from the render callback.
+        for (const uint32_t i : fOutputOrTriggerIndices)
         {
-            if (fPlugin.isParameterOutputOrTrigger(i))
-            {
-                value = fPlugin.getParameterValue(i);
+            value = fPlugin.getParameterValue(i);
 
-                if (d_isEqual(fLastParameterValues[i], value))
-                    continue;
+            if (d_isEqual(fLastParameterValues[i], value))
+                continue;
 
-                fLastParameterValues[i] = value;
+            fLastParameterValues[i] = value;
 
-                // TODO flag param only, notify listeners later on bg thread (sem_post etc)
-                event.mArgument.mParameter.mParameterID = i;
-                AUEventListenerNotify(NULL, NULL, &event);
-                notifyPropertyListeners('DPFp', kAudioUnitScope_Global, i);
-            }
+            // TODO flag param only, notify listeners later on bg thread (sem_post etc)
+            event.mArgument.mParameter.mParameterID = i;
+            AUEventListenerNotify(NULL, NULL, &event);
+            notifyPropertyListeners('DPFp', kAudioUnitScope_Global, i);
         }
     }
 
