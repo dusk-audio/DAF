@@ -31,6 +31,7 @@
  * not the queues after it. */
 
 #define DAF_PLUGIN_TARGET_VST3
+#define DAF_PLUGIN_WANT_LATENCY 1
 #define DAF_PLUGIN_WANT_RESET 1
 #define DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START 1
 #define DAF_WRAPPER_TEST_BYPASS
@@ -280,8 +281,16 @@ static v3_result V3_API queue_get_point(void* const self, const int32_t idx, int
     return V3_OK;
 }
 
-static v3_result V3_API queue_add_point(void*, int32_t, double, int32_t* const idx)
+static double gLatencyPoint = -1.0;
+static bool gRejectLatency = false;
+
+static v3_result V3_API queue_add_point(void* const self, int32_t, double value, int32_t* const idx)
 {
+    if (static_cast<TestParamQueue*>(self)->id == kVst3InternalParameterLatency)
+    {
+        if (gRejectLatency) return V3_INVALID_ARG;
+        gLatencyPoint = value;
+    }
     if (idx != nullptr) *idx = 0;
     return V3_OK;
 }
@@ -652,15 +661,31 @@ int main()
         {
             TestParamChanges noInput = { &gChangesVTable, nullptr, 0 };
             TestParamChanges output = { &gChangesVTable, nullptr, 0 };
+            // The fixture publishes three samples on activation. The first block had no output queue.
+            const v3_param_id latencyId = kVst3InternalParameterLatency;
+            const auto samples = [controller](double value) {
+                return (*controller)->ctrl.normalised_parameter_to_plain(controller, latencyId, value);
+            };
+            const double normalised = (*controller)->ctrl.plain_parameter_to_normalised(controller, latencyId, 1033.0);
+            DAF_ASSERT_SAFE_EQUAL(samples(normalised), 1033.0, "the latency parameter must round-trip in samples");
+            gRejectLatency = true;
             gReportedIds.clear();
             DAF_ASSERT_EQUAL(processBlock(processor, &noInput, &output), V3_OK, "process must succeed");
             DAF_ASSERT_EQUAL(std::find(gReportedIds.begin(), gReportedIds.end(), triggerId) != gReportedIds.end(), true,
                              "a trigger reset made without output changes must be reported in the next block");
 
+            DAF_ASSERT_EQUAL(std::find(gReportedIds.begin(), gReportedIds.end(), latencyId) != gReportedIds.end(), true,
+                             "offer latency to the first available output queue");
+            gRejectLatency = false;
             gReportedIds.clear();
             DAF_ASSERT_EQUAL(processBlock(processor, &noInput, &output), V3_OK, "process must succeed");
             DAF_ASSERT_EQUAL(std::find(gReportedIds.begin(), gReportedIds.end(), triggerId) == gReportedIds.end(), true,
                              "a reported trigger reset must not be reported again");
+            DAF_ASSERT_EQUAL(gLatencyPoint >= 0.0, true, "retry latency after a rejected point");
+            DAF_ASSERT_SAFE_EQUAL(samples(gLatencyPoint), 3.0, "report the current activation latency");
+            gLatencyPoint = -1.0;
+            DAF_ASSERT_EQUAL(processBlock(processor, &noInput, &output) == V3_OK && gLatencyPoint < 0.0, true,
+                             "do not repeat an accepted latency point");
         }
 
         // an unknown parameter ID (kNoParamId) first, then a valid one
@@ -768,8 +793,14 @@ int main()
         DAF_ASSERT_EQUAL(resume(V3_REALTIME, 0) && resume(V3_PREFETCH, 0)
                       && resume(V3_OFFLINE, 1) && resume(V3_OFFLINE, 2), true,
                          "only the first audio block of each offline run resets an opted-in plugin");
+        // After deactivation the same control describes the next activation instead.
+        DAF_ASSERT_EQUAL(processBlock(processor, &mixed, &output) == V3_OK
+                         && (*processor)->proc.get_latency_samples(processor) == 3u, true,
+                         "active latency must follow the running plugin despite the new control value");
         DAF_ASSERT_EQUAL((*processor)->proc.set_processing(processor, false), V3_OK, "set_processing must succeed");
         DAF_ASSERT_EQUAL((*component)->comp.set_active(component, false), V3_OK, "set_active must succeed");
+        DAF_ASSERT_EQUAL((*processor)->proc.get_latency_samples(processor), 8u,
+                         "inactive latency must reflect the upcoming activation");
         v3_cpp_obj_unref(processor);
     }
 

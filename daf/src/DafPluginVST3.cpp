@@ -44,7 +44,7 @@
 
 #define DAF_VST3_MAX_BUFFER_SIZE 32768
 #define DAF_VST3_MAX_SAMPLE_RATE 384000
-#define DAF_VST3_MAX_LATENCY     DAF_VST3_MAX_SAMPLE_RATE * 10
+#define DAF_VST3_MAX_LATENCY     (DAF_VST3_MAX_SAMPLE_RATE * 10)
 
 #if DAF_PLUGIN_HAS_UI
 # include "../extra/RingBuffer.hpp"
@@ -1585,7 +1585,7 @@ public:
     uint32_t getLatencySamples() const noexcept
     {
        #if DAF_PLUGIN_WANT_LATENCY
-        return fPlugin.getLatency();
+        return fPlugin.isActive() ? fPlugin.getLatency() : fPlugin.getLatencyForActivation();
        #else
         return 0;
        #endif
@@ -3525,11 +3525,9 @@ private:
 
         if (fLastKnownLatency != latency && outparamsptr != nullptr)
         {
-            fLastKnownLatency = latency;
-
-            normalized = plainParameterToNormalized(kVst3InternalParameterLatency,
-                                                    fCachedParameterValues[kVst3InternalParameterLatency]);
-            addParameterDataToHostOutputEvents(outparamsptr, kVst3InternalParameterLatency, normalized);
+            normalized = plainParameterToNormalized(kVst3InternalParameterLatency, latency);
+            if (addParameterDataToHostOutputEvents(outparamsptr, kVst3InternalParameterLatency, normalized))
+                fLastKnownLatency = latency;
         }
        #endif
     }
@@ -3545,8 +3543,9 @@ private:
         int32_t index = 0;
         v3_param_value_queue** const queue = v3_cpp_obj(outparamsptr)->add_param_data(outparamsptr,
                                                                                       &paramId, &index);
-        DAF_SAFE_ASSERT_RETURN(queue != nullptr, false);
-        DAF_SAFE_ASSERT_RETURN(v3_cpp_obj(queue)->add_point(queue, 0, normalized, &index) == V3_OK, false);
+        // A full host queue can refuse a point. Return the failure without logging on the audio thread.
+        if (queue == nullptr || v3_cpp_obj(queue)->add_point(queue, 0, normalized, &index) != V3_OK)
+            return false;
 
         /* FLStudio gets confused with this one, skip it for now
         if (offset != 0)

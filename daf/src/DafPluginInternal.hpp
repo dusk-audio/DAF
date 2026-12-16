@@ -689,6 +689,11 @@ public:
         return fData->latency.load(std::memory_order_relaxed);
     }
 
+    uint32_t getLatencyForActivation() const noexcept
+    {
+        return fPlugin->getLatencyForActivation(getLatency());
+    }
+
     bool needsLatencyRestartAfterStateLoad(const uint32_t activeLatency) const noexcept
     {
         return fPlugin->needsLatencyRestartAfterStateLoad(activeLatency);
@@ -1358,7 +1363,8 @@ private:
 
     Plugin* const fPlugin;
     Plugin::PrivateData* const fData;
-    bool fIsActive;
+    // A host latency query can overlap the audio thread's implicit activation.
+    std::atomic<bool> fIsActive;
 
     // -------------------------------------------------------------------
     // Static fallback data, see DafPlugin.cpp

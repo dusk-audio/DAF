@@ -254,9 +254,9 @@ protected:
    #endif
 
    #if DAF_PLUGIN_WANT_LATENCY
-    bool needsLatencyRestartAfterStateLoad(uint32_t activeLatency) const noexcept override
+    uint32_t getLatencyForActivation(uint32_t) const noexcept override
     {
-        return static_cast<uint32_t>(fParameters[kParamLinearLow]) != activeLatency;
+        return static_cast<uint32_t>(fParameters[kParamLinearLow]);
     }
    #endif
 

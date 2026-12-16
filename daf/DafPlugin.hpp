@@ -460,13 +460,24 @@ protected:
 
 #if DAF_PLUGIN_WANT_LATENCY
    /**
+      Return the latency activate() would publish with the current controls.
+      VST3 can ask before activation, including after restoring a project.
+      Read only thread-safe controls and the configured sample rate. Do not
+      modify processing state. The default keeps the last published latency.
+    */
+    virtual uint32_t getLatencyForActivation(uint32_t publishedLatency) const noexcept { return publishedLatency; }
+
+   /**
       After a successful CLAP state load while active, return true if activating
       with the restored controls would change the latency from @a activeLatency.
       Called on the main thread before the next activation, possibly concurrently
       with run(). Read thread-safe controls only. The wrapper requests a restart
       and keeps the active latency fixed. Publish the new value in activate().
     */
-    virtual bool needsLatencyRestartAfterStateLoad(uint32_t /*activeLatency*/) const noexcept { return false; }
+    virtual bool needsLatencyRestartAfterStateLoad(uint32_t activeLatency) const noexcept
+    {
+        return getLatencyForActivation(activeLatency) != activeLatency;
+    }
 #endif
 
    /**
