@@ -446,7 +446,7 @@ static void puglWin32SetIcons(PuglView* const view, const HICON largeIcon, const
 // The standard icon sizes, 32 and 16 pixels at a scale of 1. GetSystemMetrics() only knows the main display's.
 static int puglWin32IconSize(const PuglView* const view, const int size)
 {
-    return static_cast<int>(size * std::max(1.0, view->impl->scaleFactor) + 0.5);
+    return static_cast<int>(size * (std::max)(1.0, view->impl->scaleFactor) + 0.5);
 }
 
 static HICON puglWin32CreateIcon(const DGL_NAMESPACE::WindowIcon& source)
