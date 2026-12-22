@@ -69,6 +69,8 @@ struct Fixture {
     unsigned outputPrepared = 0, outputUnprepared = 0, outputCloses = 0, outputResets = 0;
     unsigned shortOutputAttempts = 0, longOutputAttempts = 0;
     unsigned failInputPrepareAt = 0;
+    bool inputRemoved = false, removeInputInPrepare = false;
+    uint64_t inputStarted = 0;
     unsigned failInputCloses = 0, failOutputCloses = 0;
     bool moveInputOnOpen = false, moveOutputOnOpen = false;
     bool pauseRecycle = false, pauseRecycleAfterQueue = false, recyclePaused = false;
@@ -276,10 +278,15 @@ struct Fixture {
     static MMRESULT WINAPI inputPrepare(HMIDIIN, LPMIDIHDR header, UINT size)
     {
         assert(!inDriverCallback && size == sizeof(*header) && header->lpData && header->dwBufferLength);
+        if (header->dwFlags & MHDR_PREPARED)
+            return MMSYSERR_NOERROR;
+        if (fixture->inputRemoved)
+            return MMSYSERR_NODRIVER;
         ++fixture->inputPrepared;
         if (fixture->inputPrepared == fixture->failInputPrepareAt)
             return MMSYSERR_NOMEM;
         header->dwFlags = MHDR_PREPARED;
+        fixture->inputRemoved = fixture->removeInputInPrepare;
         return MMSYSERR_NOERROR;
     }
     static MMRESULT WINAPI inputAdd(HMIDIIN, LPMIDIHDR header, UINT size)
@@ -306,6 +313,8 @@ struct Fixture {
     {
         assert(!inDriverCallback);
         ++fixture->inputStarts;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        fixture->inputStarted = hostTimeNs();
         return MMSYSERR_NOERROR;
     }
     static MMRESULT WINAPI inputReset(HMIDIIN)
@@ -325,6 +334,8 @@ struct Fixture {
     static MMRESULT WINAPI inputUnprepare(HMIDIIN, LPMIDIHDR header, UINT)
     {
         assert(!inDriverCallback && !(header->dwFlags & MHDR_INQUEUE));
+        if (fixture->inputRemoved)
+            return MMSYSERR_NODRIVER;
         ++fixture->inputUnprepared;
         header->dwFlags = 0;
         return MMSYSERR_NOERROR;
@@ -502,7 +513,6 @@ void inputLifecycle()
     native.outputDevices.emplace_back(L"Added", L"new-output");
     assert(type->pollDeviceChanges(error) && !type->pollDeviceChanges(error));
 
-    const uint64_t before = hostTimeNs();
     auto input = type->openInput(id, error);
     assert(input && error.empty() && native.inputIndex == 2 && native.inputStarts == 1);
     const auto buffers = native.inputBuffers.size();
@@ -511,7 +521,7 @@ void inputLifecycle()
     native.receiveShort(0x403c90, 0);
     const auto note = receive(*input);
     assert((note.bytes == std::vector<uint8_t>{0x90, 60, 64}));
-    assert(note.hostTimeNs >= before && note.hostTimeNs <= hostTimeNs());
+    assert(note.hostTimeNs >= native.inputStarted && note.hostTimeNs <= hostTimeNs());
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     native.capture({0xf0, 1, 2}, 7);
     native.capture({3, 0xf7}, 8);
@@ -534,6 +544,25 @@ void inputLifecycle()
     assert(receive(*input).bytes == fullHeader);
     input.reset();
     assert(native.inputCloses == 1 && native.inputPrepared == native.inputUnprepared);
+}
+
+// Windows MIDI Services removes the device of an open input without closing it.
+void inputRemovedSilently(const bool duringCheck)
+{
+    const auto untilNextCheck = std::chrono::milliseconds(600);
+    Fixture native;
+    const auto type = makeWinMmMidi(native.api());
+    std::string error;
+    const auto input = type->openInput(deviceId(*type, Direction::Input, "Other Keys"), error);
+    assert(input && error.empty() && !input->needsReconnect());
+    native.failInputPrepareAt = native.inputPrepared + 1;
+    std::this_thread::sleep_for(untilNextCheck);
+    assert(!input->needsReconnect());
+    std::this_thread::sleep_for(untilNextCheck);
+    assert(!input->needsReconnect());
+    (duringCheck ? native.removeInputInPrepare : native.inputRemoved) = true;
+    std::this_thread::sleep_for(untilNextCheck);
+    assert(input->needsReconnect() && input->needsReconnect());
 }
 
 void failedInputOpen()
@@ -918,6 +947,8 @@ void outputUnplugWhileWaiting()
 int main()
 {
     inputLifecycle();
+    inputRemovedSilently(false);
+    inputRemovedSilently(true);
     failedInputOpen();
     reindexDuringOpen();
     inputOverflowRecyclesBuffers();

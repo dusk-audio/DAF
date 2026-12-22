@@ -366,7 +366,11 @@ struct CaptureBuffer {
 };
 
 struct CaptureState {
-    explicit CaptureState(const WinMmApi& entryPoints) : api(entryPoints) {}
+    explicit CaptureState(const WinMmApi& entryPoints) : api(entryPoints)
+    {
+        removalCheck.lpData = &removalCheckByte;
+        removalCheck.dwBufferLength = 1;
+    }
 
     bool tryClose() noexcept
     {
@@ -391,6 +395,8 @@ struct CaptureState {
     CallbackQueue queue;
     CaptureHeaders headers;
     std::array<CaptureBuffer, captureBuffers> buffers;
+    MIDIHDR removalCheck{};
+    char removalCheckByte = 0;
     std::atomic<unsigned int> callbacks{0};
     std::atomic<bool> accepting{false};
     std::atomic<bool> disconnected{false};
@@ -489,13 +495,14 @@ public:
                 return false;
             }
         }
-        started_ = hostTimeNs();
         status = state_->api.inputStart(state_->device);
         if (status != MMSYSERR_NOERROR)
         {
             error = errorText("start MIDI input", status);
             return false;
         }
+        // The driver counts from the end of this call, which can take some milliseconds.
+        started_ = hostTimeNs();
         try
         {
             worker_ = std::thread(&WinInput::run, this);
@@ -506,6 +513,25 @@ public:
             return false;
         }
         return true;
+    }
+
+    // Windows MIDI Services, which is behind WinMM in current versions of Windows 11, does not close the
+    // input of a device that is gone. The open handle stays silent, even when the device comes back, and
+    // it takes no more buffers.
+    bool needsReconnect() const noexcept override
+    {
+        const uint64_t now = hostTimeNs();
+        if (!removed_ && now >= nextRemovalCheck_)
+        {
+            nextRemovalCheck_ = now + 500000000;
+            MIDIHDR& header = state_->removalCheck;
+            MMRESULT status = state_->api.inputPrepare(state_->device, &header, sizeof(header));
+            // WinMM does not ask the driver about a header that is still prepared, after a removal between these calls.
+            if (status == MMSYSERR_NOERROR)
+                status = state_->api.inputUnprepare(state_->device, &header, sizeof(header));
+            removed_ = status == MMSYSERR_NODRIVER;
+        }
+        return removed_ || QueuedInput::needsReconnect();
     }
 
 private:
@@ -648,6 +674,9 @@ private:
 
     std::unique_ptr<CaptureState> state_;
     std::thread worker_;
+    // Used by needsReconnect() on the control thread only
+    mutable uint64_t nextRemovalCheck_ = 0;
+    mutable bool removed_ = false;
     uint64_t started_ = 0;
     uint32_t reportedDrops_ = 0;
     CaptureGeneration nativeGeneration_{};

@@ -340,12 +340,65 @@ bool scheduledOutput()
                   "Native output failure is observable by the caller");
 }
 
+bool measureOutput(double& typicallyLate)
+{
+    OutputTrace trace;
+    std::string error;
+    auto output = Midi::detail::makeScheduledOutput(std::unique_ptr<TestPort>(new TestPort(trace)), error);
+    if (!expect(output != nullptr, "Start MIDI output scheduler for timed messages"))
+        return false;
+
+    // Not in step with any timer of the system
+    const std::size_t count = 30;
+    std::vector<uint64_t> due(count, Midi::hostTimeNs() + 20000000U);
+    for (std::size_t i = 1; i < count; ++i)
+        due[i] = due[i - 1] + 25000000U + i * 710000U;
+    Midi::Message message;
+    message.bytes = {0x90, 60, 100};
+    for (const uint64_t time : due)
+    {
+        message.hostTimeNs = time;
+        if (!expect(output->send(message, error), "Schedule a timed message"))
+            return false;
+    }
+    if (!expect(waitFor([&] {
+            const std::lock_guard<std::mutex> lock(trace.mutex);
+            return trace.messages.size() == count;
+        }), "Timed messages reached the port"))
+        return false;
+
+    const std::lock_guard<std::mutex> lock(trace.mutex);
+    std::vector<double> late;
+    for (std::size_t i = 0; i < count; ++i)
+        late.push_back((static_cast<double>(trace.messages[i].hostTimeNs) - static_cast<double>(due[i])) / 1e6);
+    std::sort(late.begin(), late.end());
+    typicallyLate = late[count / 2];
+    std::cout << "Messages left " << typicallyLate << " ms late, " << late.back() << " ms at most\n";
+    return true;
+}
+
+// A musician hears notes that are 10 ms late, as they are when the worker waits with the timer of an ordinary thread
+// on Windows and macOS.
+bool outputOnTime()
+{
+    for (int attempt = 0; attempt < 3; ++attempt)
+    {
+        double typicallyLate = 0.0;
+        if (!measureOutput(typicallyLate))
+            return false;
+        if (typicallyLate < 3.0)
+            return true;
+        // The computer may have been busy.
+    }
+    return expect(false, "Messages leave on time");
+}
+
 } // namespace
 
 int main()
 {
     const bool passed = decodeInput() && inputDiscontinuity() && concurrentInput() &&
-                        deviceChanges() && scheduledOutput();
+                        deviceChanges() && scheduledOutput() && outputOnTime();
     if (passed)
         std::cout << "MIDI decoder, queue, enumeration and scheduling passed\n";
     return passed ? 0 : 1;

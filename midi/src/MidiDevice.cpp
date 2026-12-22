@@ -12,9 +12,24 @@
 #include <deque>
 #include <exception>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <utility>
+
+#if defined(_WIN32)
+# ifndef NOMINMAX
+#  define NOMINMAX
+# endif
+# include <windows.h>
+# ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#  define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+# endif
+#elif defined(__APPLE__)
+# include <mach/mach.h>
+# include <mach/mach_time.h>
+# include <pthread.h>
+#endif
 
 START_NAMESPACE_DAF
 namespace Midi {
@@ -340,6 +355,86 @@ bool QueuedInput::read(Message& message)
 
 namespace {
 
+// Wakes the output worker for a new message or when the next one is due. On Windows, a condition variable only
+// times out with a tick of the system clock, up to 16 ms late.
+class WorkerSignal {
+public:
+#ifdef _WIN32
+    WorkerSignal()
+        : fHandles{CreateEventW(nullptr, FALSE, FALSE, nullptr),
+                   CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)}
+    {
+        // The precise timers came with Windows 10 1803.
+        if (!fHandles[1])
+            fHandles[1] = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        if (fHandles[0] && fHandles[1])
+            return;
+        const std::error_code code(static_cast<int>(GetLastError()), std::system_category());
+        closeHandles();
+        throw std::system_error(code, "MIDI output could not create a timer");
+    }
+
+    ~WorkerSignal() { closeHandles(); }
+
+    WorkerSignal(const WorkerSignal&) = delete;
+    WorkerSignal& operator=(const WorkerSignal&) = delete;
+
+    void notify() noexcept { SetEvent(fHandles[0]); }
+
+    void wait(std::unique_lock<std::mutex>& lock)
+    {
+        lock.unlock();
+        WaitForSingleObject(fHandles[0], INFINITE);
+        lock.lock();
+    }
+
+    void waitFor(std::unique_lock<std::mutex>& lock, std::chrono::nanoseconds time)
+    {
+        LARGE_INTEGER due;
+        due.QuadPart = -(time.count() + 99) / 100;
+        SetWaitableTimer(fHandles[1], &due, 0, nullptr, nullptr, FALSE);
+        lock.unlock();
+        WaitForMultipleObjects(2, fHandles, FALSE, INFINITE);
+        lock.lock();
+    }
+
+private:
+    void closeHandles() noexcept
+    {
+        for (const HANDLE handle : fHandles)
+            if (handle)
+                CloseHandle(handle);
+    }
+
+    HANDLE fHandles[2];
+#else
+    void notify() noexcept { fCondition.notify_one(); }
+    void wait(std::unique_lock<std::mutex>& lock) { fCondition.wait(lock); }
+    void waitFor(std::unique_lock<std::mutex>& lock, std::chrono::nanoseconds time) { fCondition.wait_for(lock, time); }
+
+private:
+    std::condition_variable fCondition;
+#endif
+};
+
+// Messages have to leave on time while the computer is busy as well.
+void raiseWorkerPriority() noexcept
+{
+#if defined(_WIN32)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#elif defined(__APPLE__)
+    // Without this policy, macOS delays the timers of a thread by 10 ms and more to handle several at once.
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    const auto ticks = [&base](const uint64_t microseconds) {
+        return static_cast<uint32_t>(microseconds * 1000 * base.denom / base.numer);
+    };
+    thread_time_constraint_policy_data_t policy = { 0, ticks(500), ticks(1000), true };
+    thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+                      reinterpret_cast<thread_policy_t>(&policy), THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+#endif
+}
+
 class OutputScheduler {
 public:
     explicit OutputScheduler(std::unique_ptr<OutputPort> port) : fPort(std::move(port)) {}
@@ -351,7 +446,7 @@ public:
             fClosing = true;
         }
         fPort->cancelPending();
-        fReady.notify_one();
+        fReady.notify();
         if (!fPort->deferWorkerJoin(worker))
             worker.join();
     }
@@ -382,7 +477,7 @@ public:
         Message queued = message;
         queued.hostTimeNs = when;
         fQueue.insert(where, std::move(queued));
-        fReady.notify_one();
+        fReady.notify();
         error.clear();
         return true;
     }
@@ -395,6 +490,7 @@ public:
     void run()
     {
         using namespace std::chrono;
+        raiseWorkerPriority();
         std::unique_lock<std::mutex> lock(fMutex);
         while (!fClosing)
         {
@@ -409,7 +505,7 @@ public:
             {
                 // Bound the conversion from an arbitrary user deadline to a signed duration.
                 const uint64_t limit = duration_cast<nanoseconds>(hours(24)).count();
-                fReady.wait_for(lock, nanoseconds(std::min(when - now, limit)));
+                fReady.waitFor(lock, nanoseconds(std::min(when - now, limit)));
                 continue;
             }
             Message message = std::move(fQueue.front());
@@ -438,7 +534,7 @@ public:
 private:
     std::unique_ptr<OutputPort> fPort;
     std::mutex fMutex;
-    std::condition_variable fReady;
+    WorkerSignal fReady;
     std::deque<Message> fQueue;
     std::string fError;
     bool fClosing = false;
