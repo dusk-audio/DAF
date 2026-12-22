@@ -400,8 +400,11 @@ static int checkOwnedSubsurface(PuglWorld* const world, PuglView* const parent)
     DAF_ASSERT_EQUAL(puglShow(child.get(), PUGL_SHOW_PASSIVE), PUGL_SUCCESS, "the owned-world child shows");
     DAF_ASSERT_EQUAL(puglObscureView(parent), PUGL_SUCCESS, "the parent renderer commits the child relationship");
     const auto* const native = static_cast<const pugl_wl::PuglView*>(child.get());
-    DAF_ASSERT_EQUAL(pumpUntil(world, [&] { return state.exposed && native->impl->frameCallbackWorks; }), true,
-                     "the child of a DAF-owned parent is presented");
+    DAF_ASSERT_EQUAL(pumpUntil(world, [&] {
+        // for Weston 9, see checkSubsurfaceRendering()
+        wl_surface_commit(reinterpret_cast<wl_surface*>(puglGetNativeView(parent)));
+        return state.exposed && native->impl->frameCallbackWorks;
+    }), true, "the child of a DAF-owned parent is presented");
     DAF_ASSERT_EQUAL(state.contextCurrent && state.drewColour, true, "the owned-world child draws its pixels");
     return 0;
 }
@@ -535,7 +538,7 @@ static int checkSubsurfaceRendering()
     DAF_ASSERT_NOT_EQUAL(world.get(), nullptr, "the embedded renderer borrows the host display");
     State states[2];
     ViewOwner views[] = {makeGlView(world.get(), false), makeGlView(world.get(), false)};
-    const auto presented = [&](const unsigned index) {
+    const auto presented = [&](const unsigned index, const bool justMapped = false) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         const auto* const view = static_cast<const pugl_wl::PuglView*>(views[index].get());
         while (!states[index].exposed || !view->impl->frameCallbackWorks)
@@ -543,6 +546,9 @@ static int checkSubsurfaceRendering()
             if (std::chrono::steady_clock::now() >= deadline || wl_display_roundtrip(host.connection) < 0)
                 return false;
             if (puglUpdate(world.get(), 0.0) != PUGL_SUCCESS) return false;
+            // Weston 9 only repaints for a child that was just mapped when its parent commits as well.
+            if (justMapped)
+                wl_surface_commit(host.nativeSurface);
         }
         return states[index].contextCurrent && states[index].drewColour;
     };
@@ -559,7 +565,7 @@ static int checkSubsurfaceRendering()
                          "the embedded view is positioned in its parent");
         DAF_ASSERT_EQUAL(puglShow(views[i].get(), PUGL_SHOW_PASSIVE), PUGL_SUCCESS, "the embedded view shows");
         wl_surface_commit(host.nativeSurface);
-        DAF_ASSERT_EQUAL(presented(i), true, "the compositor presents the embedded child's pixels");
+        DAF_ASSERT_EQUAL(presented(i, true), true, "the compositor presents the embedded child's pixels");
         if (const char* const scale = std::getenv("DAF_TEST_WAYLAND_SCALE"))
             DAF_ASSERT_SAFE_EQUAL(puglGetScaleFactor(views[i].get()), std::atof(scale),
                                   "the embedded child follows the compositor's scale");
@@ -576,7 +582,7 @@ static int checkSubsurfaceRendering()
     states[0].exposed = false;
     first->impl->frameCallbackWorks = false;
     DAF_ASSERT_EQUAL(puglShow(views[0].get(), PUGL_SHOW_PASSIVE), PUGL_SUCCESS, "the child remaps without xdg negotiation");
-    DAF_ASSERT_EQUAL(presented(0), true, "the remapped child presents a new frame");
+    DAF_ASSERT_EQUAL(presented(0, true), true, "the remapped child presents a new frame");
 
     puglSetViewHint(views[0].get(), PUGL_RESIZABLE, PUGL_FALSE);
     DAF_ASSERT_EQUAL(puglWaylandSetEmbeddedGeometry(views[0].get(), -12, 21, 125, 50), PUGL_SUCCESS,
@@ -613,7 +619,7 @@ static int checkSubsurfaceRendering()
     DAF_ASSERT_EQUAL(puglShow(views[0].get(), PUGL_SHOW_PASSIVE), PUGL_SUCCESS, "the logically sized child remaps");
     states[0].exposed = false;
     first->impl->frameCallbackWorks = false;
-    DAF_ASSERT_EQUAL(presented(0), true, "logical geometry survives a remap");
+    DAF_ASSERT_EQUAL(presented(0, true), true, "logical geometry survives a remap");
     DAF_ASSERT_EQUAL(first->impl->logicalSize.width, 125u, "remapping preserves the requested logical width");
     views[0].reset();
     states[1].exposed = false;

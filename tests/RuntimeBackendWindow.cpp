@@ -32,6 +32,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <thread>
 
 #define DAF_TEST_POINT_CPP
 #define DAF_TEST_WINDOW_CPP
@@ -238,6 +239,9 @@ static int checkEmbeddedGeometry(DGL_NAMESPACE::Application& hostApp, DAF_NAMESP
     {
         hostApp.idle();
         app.idle();
+        // Weston 9 only repaints for a child that was just mapped when its parent commits as well.
+        wl_surface_commit(reinterpret_cast<wl_surface*>(host.getNativeWindowHandle()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     DAF_ASSERT_EQUAL(child.hasPresentedFrameForTest(), true, "initial compositor scale arrives before synthetic updates");
     DAF_ASSERT_EQUAL(child.followsPuglScaleFactor(), true, "logical geometry replaces an explicit pixel scale");
@@ -556,6 +560,21 @@ int main()
         const std::vector<StandInFileChooser::Request> hostRequests = portal.takeRequests();
         DAF_ASSERT_EQUAL(hostRequests.size() == 1 && hostRequests[0].parentWindow == "wayland:host", true,
                          "the portal is given the parent that the caller chose");
+
+        // only a top-level window can be a parent, so an embedded one gives the window around it
+        if (expected == kX11)
+        {
+            DAF_NAMESPACE::PluginWindow child(app, win.getNativeWindowHandle());
+            for (const char* const handle : { static_cast<const char*>(nullptr), child.getPortalParentHandle() })
+            {
+                portal.answer({ {}, -1 });
+                fileBrowserOptions.parentHandle = handle;
+                DAF_ASSERT_EQUAL(child.openFileBrowser(fileBrowserOptions), true, "an embedded window opens a dialog");
+                const std::vector<StandInFileChooser::Request> childRequests = portal.takeRequests();
+                DAF_ASSERT_EQUAL(childRequests.size() == 1 && childRequests[0].parentWindow == requests[0].parentWindow,
+                                 true, "the dialog of an embedded window belongs to the top-level one");
+            }
+        }
 
         d_stdout("RuntimeBackendWindow: the file chosen in the portal reached the %s window", backendName(expected));
     }
