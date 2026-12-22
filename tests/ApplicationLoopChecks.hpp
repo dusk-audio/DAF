@@ -91,8 +91,7 @@ inline void checkApplicationEventLoop(
         Application app(true);
         const milliseconds interval(80);
         std::vector<milliseconds> lateness;
-        const auto start = steady_clock::now();
-        auto returned = start;
+        steady_clock::time_point start, returned;
         const auto timer = app.addTimer(static_cast<uint>(interval.count()), [&] {
             const auto due = start + interval * ((returned - start) / interval + 1);
             lateness.push_back(duration_cast<milliseconds>(steady_clock::now() - due));
@@ -102,6 +101,7 @@ inline void checkApplicationEventLoop(
             returned = steady_clock::now();
         });
         assert(timer);
+        start = returned = steady_clock::now();
         app.exec();
         std::sort(lateness.begin(), lateness.end());
         const milliseconds typical = lateness[lateness.size() / 2];
