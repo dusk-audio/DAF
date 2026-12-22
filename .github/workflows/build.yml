@@ -142,17 +142,18 @@ jobs:
         make -C tests ../build/tests/FileDrop ../build/tests/FileDropCocoa USE_WEB_VIEW=false -j5
         ./build/tests/FileDrop
         ./build/tests/FileDropCocoa
-    - name: AU wrapper, sidechain-on-mono-main, latency-notification, reconfiguration-while-rendering, host-reset, MIDI and missing-parameter restore regressions
+    - name: AU wrapper, sidechain-on-mono-main, latency- and parameter-notification, reconfiguration-while-rendering, host-reset, MIDI and missing-parameter restore regressions
       if: ${{ runner.os == 'macOS' }}
       env:
         CFLAGS: -Werror
         CXXFLAGS: -Werror
       run: |
-        make -C tests ../build/tests/AUWrapper ../build/tests/AUSidechainLayout ../build/tests/AULatency ../build/tests/AULatencyWatch ../build/tests/AUIoRender ../build/tests/AUMidiSilent ../build/tests/AUMidiOnly ../build/tests/AUReset ../build/tests/AUMidiOffsets ../build/tests/AUMidiOutput ../build/tests/AUSilentOutput ../build/tests/AUSysEx ../build/tests/AUSysExEffect ../build/tests/AUMidiInputQueue ../build/tests/AUMidiPacketList ../build/tests/AUMissingParameters ../build/tests/AUMissingParametersLegacy USE_WEB_VIEW=false -j5
+        make -C tests ../build/tests/AUWrapper ../build/tests/AUSidechainLayout ../build/tests/AULatency ../build/tests/AULatencyWatch ../build/tests/AUNotifications ../build/tests/AUIoRender ../build/tests/AUMidiSilent ../build/tests/AUMidiOnly ../build/tests/AUReset ../build/tests/AUMidiOffsets ../build/tests/AUMidiOutput ../build/tests/AUSilentOutput ../build/tests/AUSysEx ../build/tests/AUSysExEffect ../build/tests/AUMidiInputQueue ../build/tests/AUMidiPacketList ../build/tests/AUMissingParameters ../build/tests/AUMissingParametersLegacy USE_WEB_VIEW=false -j5
         ./build/tests/AUWrapper
         ./build/tests/AUSidechainLayout
         ./build/tests/AULatency
         ./build/tests/AULatencyWatch
+        ./build/tests/AUNotifications
         ./build/tests/AUIoRender
         ./build/tests/AUMidiSilent
         ./build/tests/AUMidiOnly
@@ -186,18 +187,20 @@ jobs:
         ./build/tests/AUSysExEffect
         ./build/tests/AUMidiInputQueue
         ./build/tests/AUMidiPacketList
-    # A latency watch that reads a disposed unit passes the tests above and is a use after free here.
-    - name: AU latency watch under AddressSanitizer
+    # A listener watch that reads a disposed unit, or tells a listener the host has removed, can pass the tests above
+    # and is a use after free here.
+    - name: AU latency watch and notifications under AddressSanitizer
       if: ${{ runner.os == 'macOS' }}
       env:
         CFLAGS: -Werror -fsanitize=address -fno-omit-frame-pointer
         CXXFLAGS: -Werror -fsanitize=address -fno-omit-frame-pointer
         LDFLAGS: -fsanitize=address
       run: |
-        rm -f build/tests/AULatency build/tests/AULatency.cpp.o build/tests/AULatencyWatch build/tests/AULatencyWatch.cpp.o
-        make -C tests ../build/tests/AULatency ../build/tests/AULatencyWatch USE_WEB_VIEW=false -j5
+        for test in AULatency AULatencyWatch AUNotifications; do rm -f build/tests/$test build/tests/$test.cpp.o; done
+        make -C tests ../build/tests/AULatency ../build/tests/AULatencyWatch ../build/tests/AUNotifications USE_WEB_VIEW=false -j5
         ./build/tests/AULatency
         ./build/tests/AULatencyWatch
+        ./build/tests/AUNotifications
     # A host keeping an AU's view past its unit, on a real bundle loaded by its path. USE_WEB_VIEW=true matches the DGL
     # library the first step built, which the bundle links. A failure's last lines also go into an annotation, which the
     # run's summary shows without the log.

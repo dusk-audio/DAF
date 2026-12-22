@@ -114,6 +114,11 @@ WRAPPER_TESTS += AULatency
 WRAPPER_TESTS += AULatencyWatch
 ../build/tests/AULatencyWatch.cpp.o: BUILD_CXX_FLAGS += -Iau-latency -I../daf
 ../build/tests/AULatencyWatch$(APP_EXT): LINK_FLAGS += -framework AudioToolbox -framework CoreFoundation
+# what the AU wrapper tells its property listeners, and on which thread, on a plugin without latency (see
+# au-notifications/)
+WRAPPER_TESTS += AUNotifications
+../build/tests/AUNotifications.cpp.o: BUILD_CXX_FLAGS += -Iau-notifications -I../daf
+../build/tests/AUNotifications$(APP_EXT): LINK_FLAGS += -framework AudioToolbox -framework CoreFoundation
 # MIDI against the AU wrapper's reconfigurations: a block that plays silence (see au-midi/), and a plugin without
 # audio, which runs from the host's renders (see au-midi-only/)
 WRAPPER_TESTS += AUMidiSilent AUMidiOnly

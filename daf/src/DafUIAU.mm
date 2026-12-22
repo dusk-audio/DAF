@@ -354,8 +354,13 @@ private:
         if (fLink != nullptr)
             guard = std::unique_lock<std::recursive_mutex>(fLink->lock());
 
-        if (fComponent.load() == nullptr)
+        const AudioUnit component = fComponent.load();
+        if (component == nullptr)
             return;
+
+        // what render left for the listeners since the last tick, this UI's meters first of all
+        const uint16_t magic = 1337;
+        AudioUnitSetProperty(component, 'DPFt', kAudioUnitScope_Global, 0, &magic, sizeof(uint16_t));
 
         fUI.idleFromNativeIdle();
     }

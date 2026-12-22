@@ -1,0 +1,415 @@
+/*
+ * Dusk Audio Framework (DAF)
+ * Copyright (C) 2026 Dusk Audio
+ *
+ * Permission to use, copy, modify, and/or distribute this software for any purpose with
+ * or without fee is hereby granted, provided that the above copyright notice and this
+ * permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD
+ * TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN
+ * NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL
+ * DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER
+ * IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
+ * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+
+
+// What the AU wrapper tells the listeners of its properties, and on which thread, with main() as the host and as the
+// editor ('DPFp' is the property an editor listens to for its parameters).
+//
+// - A parameter that render moves, or that the host sets off the main thread, reaches the listeners on the main
+//   thread only. They were called from the render thread: an editor's listener reads an object that its closing
+//   window frees on the main thread.
+// - A listener that is removed is not running when the removal returns, and is not called again, while another thread
+//   renders and automates (run under AddressSanitizer as well, in CI: what the listener reads is freed at once).
+// - A parameter set on the main thread is told at once; an editor asks for what is left for it with 'DPFt'.
+// - Bypass set as a parameter is told to the listeners of the host's own bypass property, and the other way round.
+// - An uninitialized unit is told as well, and so is a render error.
+#define DAF_PLUGIN_TARGET_AU
+#define DAF_TEST_NO_DGL
+#include "tests.hpp"
+#include "daf/DafPlugin.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <pthread.h>
+#include <thread>
+
+START_NAMESPACE_DAF
+
+enum { kGain, kBypass, kMeter, kParameterCount };
+
+class NotificationsPlugin : public Plugin
+{
+public:
+    NotificationsPlugin() : Plugin(kParameterCount, 2, 1) {}
+
+protected:
+    const char* getLabel() const override { return "NotificationsTest"; }
+    const char* getMaker() const override { return "DAF"; }
+    const char* getLicense() const override { return "ISC"; }
+    uint32_t getVersion() const override { return d_version(1, 0, 0); }
+
+    void initParameter(const uint32_t index, Parameter& parameter) override
+    {
+        if (index == kBypass)
+        {
+            parameter.initDesignation(kParameterDesignationBypass);
+            return;
+        }
+        parameter.hints = index == kMeter ? kParameterIsOutput : kParameterIsAutomatable;
+        parameter.name = index == kMeter ? "Meter" : "Gain";
+        parameter.symbol = index == kMeter ? "meter" : "gain";
+        parameter.ranges.min = 0.0f;
+        parameter.ranges.max = 1.0f;
+        parameter.ranges.def = 0.0f;
+    }
+
+    void initProgramName(const uint32_t index, String& name) override { name = index == 0 ? "Quiet" : "Loud"; }
+    void loadProgram(const uint32_t index) override { fValues[kGain] = programGain(index); }
+
+    int32_t getCurrentProgram() const override
+    {
+        for (int32_t program = 0; program < 2; ++program)
+            if (d_isEqual(fValues[kGain].load(), programGain(static_cast<uint32_t>(program))))
+                return program;
+        return -1;
+    }
+
+    // the parameter snapshot: the gain, as text
+    void initState(const uint32_t, State& state) override
+    {
+        state.key = "snapshot";
+        state.label = "Snapshot";
+        state.defaultValue = "0";
+        state.hints = kStateIsHostReadable | kStateIsParameterSnapshot;
+    }
+
+    String getState(const char*) const override
+    {
+        char text[32];
+        std::snprintf(text, sizeof(text), "%.9g", static_cast<double>(fValues[kGain].load()));
+        return String(text);
+    }
+
+    void setState(const char*, const char* const value) override
+    {
+        fValues[kGain] = static_cast<float>(std::atof(value));
+    }
+
+    float getParameterValue(const uint32_t index) const override { return fValues[index].load(); }
+    void setParameterValue(const uint32_t index, const float value) override { fValues[index].store(value); }
+
+    // the meter moves on every block
+    void run(const float** const inputs, float** const outputs, const uint32_t frames) override
+    {
+        std::memcpy(outputs[0], inputs[0], sizeof(float) * frames);
+        fBlock = (fBlock + 1) % 64;
+        fValues[kMeter].store(static_cast<float>(fBlock) / 64.0f);
+    }
+
+private:
+    std::atomic<float> fValues[kParameterCount] = {};
+    uint32_t fBlock = 0;
+
+    static float programGain(const uint32_t index) { return index == 0 ? 0.25f : 0.75f; }
+};
+
+Plugin* createPlugin()
+{
+    return new NotificationsPlugin();
+}
+
+END_NAMESPACE_DAF
+
+#include "daf/DafPluginMain.cpp"
+USE_NAMESPACE_DAF
+
+// DAF_ASSERT_EQUAL returns from main(); the scenarios below are functions of their own.
+#define REQUIRE_EQUAL(v1, v2, msg) \
+    do { if ((v1) != (v2)) { d_stderr2("Test condition failed: %s; file:%s line:%i", msg, __FILE__, __LINE__); \
+                             std::exit(1); } } while (false)
+
+namespace
+{
+typedef std::chrono::steady_clock Clock;
+
+AudioComponent gComponent = nullptr;
+
+OSStatus feed(void*, AudioUnitRenderActionFlags*, const AudioTimeStamp*, UInt32, const UInt32 frames,
+              AudioBufferList* const data)
+{
+    for (UInt32 ch = 0; ch < data->mNumberBuffers; ++ch)
+        std::memset(data->mBuffers[ch].mData, 0, sizeof(float) * frames);
+    return noErr;
+}
+
+// what the listeners of one property heard; `alive` until the host takes the listener away
+struct Heard {
+    std::atomic<int> calls{0}, offMain{0}, element{-1};
+    std::atomic<bool> alive{true};
+};
+
+void hear(void* const user, AudioUnit, AudioUnitPropertyID, const AudioUnitScope scope, const AudioUnitElement element)
+{
+    Heard& heard(*static_cast<Heard*>(user));
+    REQUIRE_EQUAL(heard.alive.load(), true, "a removed listener must not be called");
+    REQUIRE_EQUAL(scope, static_cast<AudioUnitScope>(kAudioUnitScope_Global), "a listener must hear the global scope");
+    if (pthread_main_np() == 0)
+        heard.offMain.fetch_add(1);
+    heard.element.store(static_cast<int>(element));
+    heard.calls.fetch_add(1);
+}
+
+struct Host {
+    AudioUnit unit = nullptr;
+
+    Host()
+    {
+        REQUIRE_EQUAL(AudioComponentInstanceNew(gComponent, &unit), noErr, "test AU must instantiate");
+        const AURenderCallbackStruct callback = {feed, nullptr};
+        REQUIRE_EQUAL(AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
+                                           &callback, sizeof(callback)), noErr, "the input must connect");
+    }
+
+    ~Host()
+    {
+        AudioUnitUninitialize(unit);
+        AudioComponentInstanceDispose(unit);
+    }
+
+    void initialize() { REQUIRE_EQUAL(AudioUnitInitialize(unit), noErr, "the unit must initialize"); }
+
+    void listen(const AudioUnitPropertyID property, Heard& heard)
+    {
+        REQUIRE_EQUAL(AudioUnitAddPropertyListener(unit, property, hear, &heard), noErr, "a listener must register");
+    }
+
+    void stopListening(const AudioUnitPropertyID property, Heard& heard)
+    {
+        REQUIRE_EQUAL(AudioUnitRemovePropertyListenerWithUserData(unit, property, hear, &heard), noErr,
+                      "a listener must come off");
+    }
+
+    void set(const uint32_t index, const float value)
+    {
+        REQUIRE_EQUAL(AudioUnitSetParameter(unit, index, kAudioUnitScope_Global, 0, value, 0), noErr,
+                      "a parameter must set");
+    }
+
+    float get(const uint32_t index)
+    {
+        AudioUnitParameterValue value = -1.0f;
+        REQUIRE_EQUAL(AudioUnitGetParameter(unit, index, kAudioUnitScope_Global, 0, &value), noErr,
+                      "a parameter must read");
+        return value;
+    }
+
+    OSStatus render(const UInt32 frames = 16)
+    {
+        std::vector<float> samples(frames);
+        AudioBufferList output = {1, {{1, static_cast<UInt32>(sizeof(float)) * frames, samples.data()}}};
+        AudioTimeStamp timestamp = {};
+        timestamp.mFlags = kAudioTimeStampSampleTimeValid;
+        AudioUnitRenderActionFlags flags = 0;
+        return AudioUnitRender(unit, &flags, &timestamp, 0, frames, &output);
+    }
+};
+
+template <class Function>
+void onAnotherThread(const Function& function)
+{
+    std::thread(function).join();
+}
+
+// Runs the main run loop until `heard` has had a call or `seconds` have gone by.
+bool spinUntilHeard(const Heard& heard, const double seconds)
+{
+    const Clock::time_point start = Clock::now();
+    while (heard.calls.load() == 0 && std::chrono::duration<double>(Clock::now() - start).count() < seconds)
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+    return heard.calls.load() != 0;
+}
+
+// -------------------------------------------------------------------------------------------------------------------
+
+void parameterSetOffTheMainThread(const bool initialized)
+{
+    Host host;
+    if (initialized)
+        host.initialize();
+    Heard heard, bypass;
+    host.listen('DPFp', heard);
+    host.listen(kAudioUnitProperty_BypassEffect, bypass);
+
+    onAnotherThread([&host] { host.set(kGain, 0.5f); host.set(kGain, 0.6f); });
+    REQUIRE_EQUAL(heard.offMain.load(), 0, "a parameter set off the main thread must not call a listener there");
+    REQUIRE_EQUAL(host.get(kGain), 0.6f, "a parameter set off the main thread must reach the plugin at once");
+    REQUIRE_EQUAL(spinUntilHeard(heard, 5.0), true,
+                  initialized ? "a parameter set off the main thread must be told on it"
+                              : "a parameter of an uninitialized unit set off the main thread must be told on it");
+    REQUIRE_EQUAL(heard.calls.load(), 1, "a parameter set twice between two ticks must be told once");
+    REQUIRE_EQUAL(heard.element.load(), static_cast<int>(kGain), "the listener must hear which parameter it is");
+    REQUIRE_EQUAL(bypass.calls.load(), 0, "another parameter must not be told as bypass");
+
+    onAnotherThread([&host] { host.set(kBypass, 1.0f); });
+    REQUIRE_EQUAL(spinUntilHeard(bypass, 5.0), true, "bypass set as a parameter must reach the bypass property's listeners");
+    REQUIRE_EQUAL(heard.element.load(), static_cast<int>(kBypass), "bypass set as a parameter must reach an editor");
+    REQUIRE_EQUAL(heard.offMain.load() + bypass.offMain.load(), 0, "no listener may be called off the main thread");
+}
+
+void parameterSetOnTheMainThread()
+{
+    Host host;
+    host.initialize();
+    Heard heard, bypass;
+    host.listen('DPFp', heard);
+    host.listen(kAudioUnitProperty_BypassEffect, bypass);
+
+    host.set(kGain, 0.5f);
+    REQUIRE_EQUAL(heard.calls.load(), 1, "a parameter set on the main thread must be told at once");
+    host.set(kGain, 0.5f);
+    REQUIRE_EQUAL(heard.calls.load(), 1, "a parameter set to the value it has must not be told");
+    host.set(kBypass, 1.0f);
+    REQUIRE_EQUAL(heard.element.load(), static_cast<int>(kBypass), "bypass set as a parameter must reach an editor");
+    REQUIRE_EQUAL(bypass.calls.load(), 1, "bypass set as a parameter must reach the bypass property's listeners");
+
+    const UInt32 off = 0;
+    REQUIRE_EQUAL(AudioUnitSetProperty(host.unit, kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0, &off,
+                                       sizeof(off)), noErr, "the bypass property must set");
+    REQUIRE_EQUAL(host.get(kBypass), 0.0f, "the bypass property must set the parameter");
+    REQUIRE_EQUAL(bypass.calls.load(), 2, "bypass set as a property must reach the property's listeners");
+    REQUIRE_EQUAL(heard.calls.load(), 3, "bypass set as a property must reach an editor");
+    REQUIRE_EQUAL(heard.element.load(), static_cast<int>(kBypass), "an editor must hear that it is the bypass");
+}
+
+// The host's own parameter listeners (AUEventListener) hear of bypass set as a property.
+void parameterEvent(void* const user, void*, const AudioUnitEvent* const event, UInt64, AudioUnitParameterValue)
+{
+    Heard& heard(*static_cast<Heard*>(user));
+    heard.element.store(static_cast<int>(event->mArgument.mParameter.mParameterID));
+    heard.calls.fetch_add(1);
+}
+
+void bypassPropertyIsAParameterEvent()
+{
+    Host host;
+    Heard heard;
+    AUEventListenerRef listener = nullptr;
+    REQUIRE_EQUAL(AUEventListenerCreate(parameterEvent, &heard, CFRunLoopGetMain(), kCFRunLoopDefaultMode, 0.01f, 0.01f,
+                                        &listener), noErr, "a parameter event listener must create");
+    AudioUnitEvent event = {};
+    event.mEventType = kAudioUnitEvent_ParameterValueChange;
+    event.mArgument.mParameter.mAudioUnit = host.unit;
+    event.mArgument.mParameter.mParameterID = kBypass;
+    event.mArgument.mParameter.mScope = kAudioUnitScope_Global;
+    REQUIRE_EQUAL(AUEventListenerAddEventType(listener, &heard, &event), noErr, "a parameter event must register");
+    const UInt32 on = 1;
+    REQUIRE_EQUAL(AudioUnitSetProperty(host.unit, kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0, &on,
+                                       sizeof(on)), noErr, "the bypass property must set");
+    REQUIRE_EQUAL(spinUntilHeard(heard, 5.0), true, "bypass set as a property must be a parameter event for the host");
+    REQUIRE_EQUAL(heard.element.load(), static_cast<int>(kBypass), "the event must name the bypass parameter");
+    AUListenerDispose(listener);
+}
+
+void meterMovedByRender()
+{
+    Host host;
+    host.initialize();
+    Heard heard;
+    host.listen('DPFp', heard);
+    onAnotherThread([&host] { REQUIRE_EQUAL(host.render(), noErr, "the unit must render"); });
+    REQUIRE_EQUAL(heard.calls.load(), 0, "render must not call a listener");
+    const uint16_t magic = 1337;
+    REQUIRE_EQUAL(AudioUnitSetProperty(host.unit, 'DPFt', kAudioUnitScope_Global, 0, &magic, sizeof(magic)), noErr,
+                  "an editor must be able to ask for what render left");
+    REQUIRE_EQUAL(heard.calls.load(), 1, "an editor that asks must hear at once of the meter render moved");
+    REQUIRE_EQUAL(heard.element.load(), static_cast<int>(kMeter), "the listener must hear that it is the meter");
+
+    heard.calls.store(0);
+    onAnotherThread([&host] { REQUIRE_EQUAL(host.render(), noErr, "the unit must render"); });
+    REQUIRE_EQUAL(spinUntilHeard(heard, 5.0), true, "a meter render moved must be told without an editor's asking too");
+    REQUIRE_EQUAL(heard.offMain.load(), 0, "a meter render moved must be told on the main thread");
+}
+
+void renderErrorIsTold()
+{
+    Host host;
+    host.initialize();
+    Heard heard;
+    host.listen(kAudioUnitProperty_LastRenderError, heard);
+    onAnotherThread([&host] {
+        REQUIRE_EQUAL(host.render(100000) != noErr, true, "a render past the maximum frames must fail");
+    });
+    REQUIRE_EQUAL(heard.offMain.load(), 0, "a render error must not call a listener from render");
+    REQUIRE_EQUAL(spinUntilHeard(heard, 5.0), true, "a render error must be told");
+    OSStatus error = noErr;
+    UInt32 size = sizeof(error);
+    REQUIRE_EQUAL(AudioUnitGetProperty(host.unit, kAudioUnitProperty_LastRenderError, kAudioUnitScope_Global, 0, &error,
+                                       &size), noErr, "the render error must read");
+    REQUIRE_EQUAL(error, static_cast<OSStatus>(kAudioUnitErr_TooManyFramesToProcess), "the error must be render's");
+}
+
+// An editor opening and closing while the host renders and automates: each round's listener reads an object that is
+// freed as soon as the listener is off.
+void listenersComeAndGoWhileRendering()
+{
+    Host host;
+    host.initialize();
+    std::atomic<bool> stop(false);
+    std::thread audio([&host, &stop] {
+        float value = 0.0f;
+        while (! stop.load())
+        {
+            value = value < 0.9f ? value + 0.01f : 0.0f;
+            host.set(kGain, value);
+            REQUIRE_EQUAL(host.render(), noErr, "the unit must render");
+        }
+    });
+    int calls = 0;
+    const Clock::time_point start = Clock::now();
+    for (int round = 0; std::chrono::duration<double>(Clock::now() - start).count() < 1.0; ++round)
+    {
+        const std::unique_ptr<Heard> heard(new Heard());
+        host.listen('DPFp', *heard);
+        // most rounds close at once; some wait for the watch, or ask as an editor does
+        if (round % 8 == 0)
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, false);
+        else if (round % 8 == 4)
+        {
+            const uint16_t magic = 1337;
+            AudioUnitSetProperty(host.unit, 'DPFt', kAudioUnitScope_Global, 0, &magic, sizeof(magic));
+        }
+        host.stopListening('DPFp', *heard);
+        REQUIRE_EQUAL(heard->offMain.load(), 0, "no listener may be called off the main thread");
+        calls += heard->calls.load();
+        heard->alive.store(false);
+    }
+    stop.store(true);
+    audio.join();
+    REQUIRE_EQUAL(calls > 0, true, "the listeners must have heard of the automation");
+}
+}
+
+int main()
+{
+    AudioComponentDescription description = {kType, kSubType, kManufacturer, 0, 0};
+    const auto factory = [](const AudioComponentDescription* desc) -> AudioComponentPlugInInterface* {
+        return static_cast<AudioComponentPlugInInterface*>(PluginAUFactory(desc));
+    };
+    gComponent = AudioComponentRegister(&description, CFSTR("DAF AU Notifications Test"), 0x10000, factory);
+    DAF_ASSERT_NOT_EQUAL(gComponent, nullptr, "test AU must register");
+
+    parameterSetOffTheMainThread(true);
+    parameterSetOffTheMainThread(false);
+    parameterSetOnTheMainThread();
+    bypassPropertyIsAParameterEvent();
+    meterMovedByRender();
+    renderErrorIsTold();
+    listenersComeAndGoWhileRendering();
+    return 0;
+}
