@@ -153,6 +153,9 @@ struct Window::PrivateData : IdleCallback {
 
     /** Last content rectangle reported while the top-level window was in its normal state. */
     Rectangle<int> restoredBounds;
+
+    /** The same, leaving out the steps of a live resize that is still in progress. */
+    Rectangle<int> settledBounds;
     bool hasReportedPosition = false;
 
     /** Pugl geometry constraints access. */

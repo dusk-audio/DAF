@@ -93,6 +93,13 @@ struct PuglWorldInternalsImpl {
   struct PuglX11DropWorld* drop;
 };
 
+/// What paces a view's frame callbacks
+typedef enum {
+  PUGL_X11_FRAME_TIMER,       ///< The display's refresh rate, without a counter to follow
+  PUGL_X11_FRAME_VIDEO_SYNC,  ///< GLX_SGI_video_sync's vertical retrace counter
+  PUGL_X11_FRAME_SYNC_CONTROL ///< GLX_OML_sync_control's media stream counter
+} PuglX11FrameClock;
+
 struct PuglInternalsImpl {
   XVisualInfo*     vi;
   Window           win;
@@ -108,13 +115,16 @@ struct PuglInternalsImpl {
   PuglCursor       cursor;
   bool             mapped;
   bool             iconified;
+  PuglX11FrameClock frameClock;
   bool             frameRequested;
   bool             frameObscured;
+  bool             frameViewable;
   bool             frameSequenceKnown;
+  unsigned         frameFailures;
   int64_t          frameSequence;
   double           frameRate;
   double           frameProbeTime;
-  double           frameRateProbeTime;
+  double           frameDisplayProbeTime;
   unsigned long    iconifySerial;
   unsigned long    restoreSerial;
   struct PuglX11DropTarget* drop;

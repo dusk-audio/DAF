@@ -1946,7 +1946,11 @@ puglMacRegisterProgram(PuglWorldInternals* const impl)
   if (!puglMacApplicationDelegate && ![impl->app delegate]) {
     puglMacApplicationDelegate = [PuglApplicationDelegate new];
     [impl->app setDelegate:puglMacApplicationDelegate];
-    [impl->app setActivationPolicy:NSApplicationActivationPolicyRegular];
+    // Without a bundle a program starts with no place in the Dock. One that is an accessory already
+    // chose to stay out of it, as a helper process of a bundled application does.
+    if ([impl->app activationPolicy] == NSApplicationActivationPolicyProhibited) {
+      [impl->app setActivationPolicy:NSApplicationActivationPolicyRegular];
+    }
     [puglMacApplicationDelegate installMenu:impl->app];
   }
 }
@@ -2079,6 +2083,13 @@ puglMacCollectStartupFiles(PuglWorld* const world, const int argc, char* argv[])
   }
 
   @autoreleasepool {
+    // AppKit opens the files of the process's command line as well when it finishes launching.
+    if (!puglMacFinishedLaunching && puglMacApplicationDelegate &&
+        [world->impl->app delegate] == puglMacApplicationDelegate) {
+      [[NSUserDefaults standardUserDefaults]
+        registerDefaults:@{@"NSTreatUnknownArgumentsAsOpen" : @"NO"}];
+    }
+
     NSMutableArray<NSURL*>* const urls = [NSMutableArray array];
     NSFileManager* const manager = [NSFileManager defaultManager];
     bool positionalOnly = false;
