@@ -443,6 +443,14 @@ int main()
         draw(ImGuiMouseCursor_Grabbing, ImGuiMouseCursor_TextInput);
         check(calls == 3 && applied == DGL::kMouseCursorCaret, "hover did not regain cursor after drag");
 
+        // The left sibling is raised over the pointer, which does not move.
+        click.press = true;
+        check(cursor.mouse(&left, click, true) && !cursor.mouse(&right, click, true),
+              "the press did not reach a sibling raised over the hovered one");
+        click.press = false;
+        check(cursor.mouse(&left, click, true) && !cursor.mouse(&right, click, true),
+              "the release did not follow the press to the raised sibling");
+
         motion(80, true, true);
         draw(ImGuiMouseCursor_Grab, ImGuiMouseCursor_TextInput);
         check(calls == 3 && applied == DGL::kMouseCursorCaret, "back sibling overrode front sibling");
