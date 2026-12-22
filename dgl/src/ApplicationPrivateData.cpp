@@ -426,8 +426,9 @@ void Application::PrivateData::exec(const double maximumWait)
 
        #ifdef DAF_OS_WINDOWS
         // This is the only loop of the thread, so that the windows of plug-ins depend on it. What their
-        // messages do can concern any application here.
-        if (puglWin32DispatchThread())
+        // messages do can concern any application here. One that another thread sends is not in the queue,
+        // and can end this loop all the same.
+        if (puglWin32DispatchThread() || !*running || isQuitting)
             continue;
        #endif
 

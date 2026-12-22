@@ -380,6 +380,22 @@ void checkPlugInMessages(const Application::WindowSystem system)
         assert(app.removeTimer(watchdog));
     }
 
+    // One that another thread sends is never in the queue. The second application has the loop wait on.
+    {
+        Application app(true, Application::kTypeAuto, system), other(true, Application::kTypeAuto, system);
+        loop = &app;
+        arrived = {};
+        other.addTimer(5000, [] {});
+        std::thread worker([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            SendMessageW(window, WM_APP, 0, 0);
+        });
+        app.exec();
+        const auto returned = std::chrono::steady_clock::now();
+        worker.join();
+        assert(arrived != std::chrono::steady_clock::time_point() && returned - arrived < std::chrono::seconds(1));
+    }
+
     assert(DestroyWindow(window) && UnregisterClassW(type.lpszClassName, type.hInstance));
 }
 #endif

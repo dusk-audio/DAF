@@ -198,6 +198,7 @@ public:
       It needs no display. A window that cannot open counts as closed once it is shown, so that a program
       without any other window ends.
       On Windows and macOS it serves every window of its thread, those of plug-ins included.
+      On Windows, a message posted to the thread rather than to a window only reaches message hooks.
       @note This function is meant for standalones only, *never* call this from plugins.
     */
     void exec();

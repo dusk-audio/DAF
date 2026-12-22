@@ -51,8 +51,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <utility>
@@ -94,8 +96,6 @@
 #  include <EGL/egl.h>
 # endif
 #elif defined(DAF_OS_WINDOWS)
-# include <condition_variable>
-# include <mutex>
 # include <system_error>
 # include <thread>
 # include <wctype.h>
@@ -429,6 +429,10 @@ struct PuglWaker
     CFRunLoopSourceRef source;
    #elif defined(DAF_OS_WINDOWS)
     HANDLE event;
+   #else
+    mutable std::mutex mutex;
+    mutable std::condition_variable changed;
+    mutable bool woken = false;
    #endif
 };
 
@@ -487,7 +491,9 @@ bool puglWake(const PuglWaker* const waker) noexcept
    #elif defined(DAF_OS_WINDOWS)
     return SetEvent(waker->event) != FALSE;
    #else
-    (void)waker;
+    const std::lock_guard<std::mutex> lock(waker->mutex);
+    waker->woken = true;
+    waker->changed.notify_one();
     return true;
    #endif
 }
@@ -527,11 +533,19 @@ void puglWaitForWorlds(PuglWorld* const* const worlds, const size_t count, PuglW
     puglPlatformWait(waker != nullptr ? waker->event : nullptr, timeout);
    #else
     // These backends do not expose a shared native wait.
-    const double seconds = timeout < 0.0 ? 0.03 : timeout;
     if (count != 0)
-        puglUpdate(worlds[0], seconds);
+    {
+        puglUpdate(worlds[0], timeout < 0.0 ? 0.03 : timeout);
+        return;
+    }
+
+    std::unique_lock<std::mutex> lock(waker->mutex);
+    const auto woken = [waker] { return waker->woken; };
+    if (timeout < 0.0)
+        waker->changed.wait(lock, woken);
     else
-        d_msleep(static_cast<uint>(std::ceil(std::min(seconds, 0.03) * 1000.0)));
+        waker->changed.wait_for(lock, std::chrono::duration<double>(timeout), woken);
+    waker->woken = false;
    #endif
 }
 

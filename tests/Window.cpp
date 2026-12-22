@@ -277,6 +277,7 @@ public:
     void setAutoScale(const double factor) { pData->autoScaling = factor != 1.0; pData->autoScaleFactor = factor; }
     void setWaitingForClipboard(const bool waiting) { pData->waitingForClipboardEvents = waiting; }
     void setModalChild(const bool modal) { pData->modal.child = modal ? pData : nullptr; }
+    bool hasModalChild() const { return pData->modal.child != nullptr; }
 
     enum GeometryState { kNormal, kLiveResize, kMaximized, kFullscreen };
 
@@ -461,6 +462,19 @@ int main()
         DAF_NAMESPACE::PluginWindow recovered(app, 160, 160, 1.0);
         DAF_ASSERT_NOT_EQUAL(recovered.getNativeWindowHandle(), 0u, "another window can open after failure");
         DAF_ASSERT_EQUAL(survivor.registeredViews(), 2u, "only the two healthy views remain");
+    }
+
+    {
+        Application app(true);
+        DAF_NAMESPACE::PluginWindow parent(app, 160, 160, 1.0);
+        {
+            DGL_NAMESPACE::forceRealizeFailure = true;
+            Window dialog(app, parent);
+            dialog.runAsModal(false);
+            DAF_ASSERT_EQUAL(parent.hasModalChild(), false, "a dialog that cannot open leaves its parent the input");
+        }
+        DAF_ASSERT_EQUAL(parent.isVisible(), true, "the parent shows without its dialog");
+        parent.close();
     }
 
     // A host cover holds presses and scrolling back from the widgets, and counts the presses.

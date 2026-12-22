@@ -945,12 +945,16 @@ void Window::PrivateData::startModal()
     DGL_DBG("Window modal loop starting...");
     DAF_SAFE_ASSERT_RETURN(modal.parent != nullptr, show());
 
-    // activate modal mode for this window
-    modal.enabled = true;
+    // Without a view nothing would open, nor end the modal mode again.
+    if (view != nullptr)
+    {
+        // activate modal mode for this window
+        modal.enabled = true;
 
-    // make parent give focus to us
-    modal.parent->stopTextInput();
-    modal.parent->modal.child = this;
+        // make parent give focus to us
+        modal.parent->stopTextInput();
+        modal.parent->modal.child = this;
+    }
 
     // make sure both parent and ourselves are visible
     modal.parent->show();
