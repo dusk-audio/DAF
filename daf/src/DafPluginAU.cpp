@@ -1906,15 +1906,13 @@ private:
 
                 if (presetNumber >= 0)
                 {
-                    if (fCurrentProgram != presetNumber)
-                    {
-                        fCurrentProgram = presetNumber;
-                        fLastFactoryProgram = presetNumber;
-                        fPlugin.loadProgram(fLastFactoryProgram);
-                        for (uint32_t i=0; i<fParameterCount; ++i)
-                            fLastParameterValues[i] = fPlugin.getParameterValue(i);
-                        notifyPropertyListeners('DPFo', kAudioUnitScope_Global, 0);
-                    }
+                    // Every pick loads, the current one's too: that is the way back to a preset after an edit.
+                    fCurrentProgram = presetNumber;
+                    fLastFactoryProgram = presetNumber;
+                    fPlugin.loadProgram(fLastFactoryProgram);
+                    for (uint32_t i=0; i<fParameterCount; ++i)
+                        fLastParameterValues[i] = fPlugin.getParameterValue(i);
+                    notifyPropertyListeners('DPFo', kAudioUnitScope_Global, 0);
                 }
                 else
                 {
@@ -3906,12 +3904,10 @@ private:
     void syncParameterSnapshot()
     {
        #if DAF_PLUGIN_WANT_PROGRAMS
+        // The program these values are, or a preset of the user's own: the unit no longer has the one it had.
         const int32_t program = fPlugin.getCurrentProgram();
-        if (program >= 0 && static_cast<uint32_t>(program) < fPlugin.getProgramCount())
-        {
-            fCurrentProgram = program;
-            notifyPropertyListeners(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
-        }
+        fCurrentProgram = program >= 0 && static_cast<uint32_t>(program) < fProgramCount ? program : -1;
+        notifyPropertyListeners(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
        #endif
         for (uint32_t i=0; i<fParameterCount; ++i)
         {

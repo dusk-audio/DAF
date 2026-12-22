@@ -26,6 +26,8 @@
 // - A parameter set on the main thread is told at once; an editor asks for what is left for it with 'DPFt'.
 // - Bypass set as a parameter is told to the listeners of the host's own bypass property, and the other way round.
 // - An uninitialized unit is told as well, and so is a render error.
+// - A factory preset picked again after an edit loads again. A parameter snapshot restored over a preset leaves the
+//   unit with the preset the snapshot is, or with none. It kept showing the old one, and picking that one did nothing.
 #define DAF_PLUGIN_TARGET_AU
 #define DAF_TEST_NO_DGL
 #include "tests.hpp"
@@ -354,6 +356,61 @@ void renderErrorIsTold()
     REQUIRE_EQUAL(error, static_cast<OSStatus>(kAudioUnitErr_TooManyFramesToProcess), "the error must be render's");
 }
 
+void pickPreset(Host& host, const SInt32 number)
+{
+    const AUPreset preset = {number, nullptr};
+    REQUIRE_EQUAL(AudioUnitSetProperty(host.unit, kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, &preset,
+                                       sizeof(preset)), noErr, "a factory preset must load");
+}
+
+SInt32 presentPreset(Host& host)
+{
+    AUPreset preset = {-2, nullptr};
+    UInt32 size = sizeof(preset);
+    REQUIRE_EQUAL(AudioUnitGetProperty(host.unit, kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, &preset,
+                                       &size), noErr, "the present preset must read");
+    return preset.presetNumber;
+}
+
+void presetPickedAgainLoadsAgain()
+{
+    Host host;
+    Heard editor;
+    host.listen('DPFo', editor);
+    pickPreset(host, 1);
+    REQUIRE_EQUAL(host.get(kGain), 0.75f, "a factory preset must set its values");
+    host.set(kGain, 0.1f);
+    pickPreset(host, 1);
+    REQUIRE_EQUAL(host.get(kGain), 0.75f, "the current factory preset picked again after an edit must load again");
+    REQUIRE_EQUAL(editor.calls.load(), 2, "an editor must hear of each preset the host loads");
+    REQUIRE_EQUAL(presentPreset(host), 1, "the unit must have the preset picked");
+}
+
+// A state saved from a unit with `gain`, restored into one that has the second preset.
+void stateRestoredOverAPreset(const float gain, const SInt32 presetAfter)
+{
+    CFPropertyListRef state = nullptr;
+    {
+        Host saved;
+        saved.set(kGain, gain);
+        UInt32 size = sizeof(state);
+        REQUIRE_EQUAL(AudioUnitGetProperty(saved.unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &state,
+                                           &size), noErr, "a state must save");
+    }
+    Host host;
+    Heard heard;
+    pickPreset(host, 1);
+    host.listen(kAudioUnitProperty_PresentPreset, heard);
+    REQUIRE_EQUAL(AudioUnitSetProperty(host.unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &state,
+                                       sizeof(state)), noErr, "a state must restore");
+    CFRelease(state);
+    REQUIRE_EQUAL(host.get(kGain), gain, "a restored state must set its values");
+    REQUIRE_EQUAL(presentPreset(host), presetAfter, "a restored state must leave the unit with the preset it is");
+    REQUIRE_EQUAL(heard.calls.load(), 1, "a restored state must tell the host which preset the unit has");
+    pickPreset(host, 1);
+    REQUIRE_EQUAL(host.get(kGain), 0.75f, "a factory preset picked after a restored state must load");
+}
+
 // An editor opening and closing while the host renders and automates: each round's listener reads an object that is
 // freed as soon as the listener is off.
 void listenersComeAndGoWhileRendering()
@@ -410,6 +467,9 @@ int main()
     bypassPropertyIsAParameterEvent();
     meterMovedByRender();
     renderErrorIsTold();
+    presetPickedAgainLoadsAgain();
+    stateRestoredOverAPreset(0.4f, -1);
+    stateRestoredOverAPreset(0.25f, 0);
     listenersComeAndGoWhileRendering();
     return 0;
 }
