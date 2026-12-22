@@ -94,6 +94,7 @@ END_NAMESPACE_DGL
 #undef webViewDestroy
 #undef webViewIdle
 #undef webViewResize
+#include "FrameClockChecks.hpp"
 
 #ifdef DGL_OPENGL
 // ScopedGraphicsContext creates the renderer's drawing state, which lives with the renderers this test does
@@ -273,12 +274,18 @@ public:
     void setWaitingForClipboard(const bool waiting) { pData->waitingForClipboardEvents = waiting; }
     void setModalChild(const bool modal) { pData->modal.child = modal ? pData : nullptr; }
 
-    void reportFullscreenGeometry()
+    enum GeometryState { kNormal, kLiveResize, kMaximized, kFullscreen };
+
+    // hand the Window a pugl configure event as a backend would
+    void reportGeometry(const GeometryState state, const uint width, const uint height)
     {
         USE_NAMESPACE_DGL;
+        static const PuglViewStyleFlags styles[] = {
+            0, PUGL_VIEW_STYLE_RESIZING, PUGL_VIEW_STYLE_TALL | PUGL_VIEW_STYLE_WIDE, PUGL_VIEW_STYLE_FULLSCREEN
+        };
         PuglEvent event = {};
-        event.configure = {PUGL_CONFIGURE, 0, 0, 0, 1024, 768,
-                           PUGL_VIEW_STYLE_MAPPED | PUGL_VIEW_STYLE_FULLSCREEN};
+        event.configure = {PUGL_CONFIGURE, 0, 0, 0, static_cast<PuglSpan>(width), static_cast<PuglSpan>(height),
+                           PUGL_VIEW_STYLE_MAPPED | styles[state]};
         Window::PrivateData::puglEventCallback(pData->view, &event);
     }
 
@@ -291,7 +298,7 @@ public:
     {
         USE_NAMESPACE_DGL;
         const PuglArea max = puglGetSizeHint(pData->view, PUGL_MAX_SIZE);
-        return Size<uint>(max.width, max.height);
+        return DGL_NAMESPACE::Size<uint>(max.width, max.height);
     }
 
     bool followsPuglScaleFactor() const
@@ -528,7 +535,7 @@ int main()
         DAF_ASSERT_EQUAL(bounds.getWidth(), hasDesktopPosition ? static_cast<int>(normalSize.getWidth()) : 1,
                          "bounds carry the normal width when available");
 
-        win.reportFullscreenGeometry();
+        win.reportGeometry(DAF_NAMESPACE::PluginWindow::kFullscreen, 1024, 768);
         Size<uint> restoredSize;
         DAF_ASSERT_EQUAL(win.getRestoredSize(restoredSize), true, "normal size is available while fullscreen");
         DAF_ASSERT_EQUAL(restoredSize == normalSize, true, "fullscreen geometry leaves the normal size intact");
@@ -538,6 +545,25 @@ int main()
             DAF_ASSERT_EQUAL(win.getRestoredBounds(restoredBounds), true, "normal bounds are available while fullscreen");
             DAF_ASSERT_EQUAL(restoredBounds == bounds, true, "fullscreen geometry leaves the normal bounds intact");
         }
+
+        // Zooming on macOS is animated: a live resize that ends in the maximized state. A Wayland window can get there
+        // from a resize by the user as well, without having heard of its end.
+        win.reportGeometry(DAF_NAMESPACE::PluginWindow::kNormal, 300, 200);
+        win.reportGeometry(DAF_NAMESPACE::PluginWindow::kLiveResize, 304, 202);
+        DAF_ASSERT_EQUAL(win.getRestoredSize(restoredSize), true, "the normal size is available during a live resize");
+        DAF_ASSERT_EQUAL(restoredSize == Size<uint>(304, 202), true, "the normal size follows a live resize");
+        win.reportGeometry(DAF_NAMESPACE::PluginWindow::kMaximized, 1024, 768);
+        DAF_ASSERT_EQUAL(win.getRestoredSize(restoredSize), true, "the normal size is available while maximized");
+       #ifdef DAF_OS_MAC
+        DAF_ASSERT_EQUAL(restoredSize == Size<uint>(300, 200), true, "steps of an animated zoom are not restored");
+       #else
+        DAF_ASSERT_EQUAL(restoredSize == Size<uint>(304, 202), true, "the last normal size before maximizing is restored");
+       #endif
+        win.reportGeometry(DAF_NAMESPACE::PluginWindow::kLiveResize, 320, 220);
+        win.reportGeometry(DAF_NAMESPACE::PluginWindow::kNormal, 320, 220);
+        win.reportGeometry(DAF_NAMESPACE::PluginWindow::kMaximized, 1024, 768);
+        DAF_ASSERT_EQUAL(win.getRestoredSize(restoredSize), true, "the normal size is available after a live resize");
+        DAF_ASSERT_EQUAL(restoredSize == Size<uint>(320, 220), true, "a finished live resize is restored");
         win.close();
     }
 
@@ -924,6 +950,11 @@ int main()
         }
     }
    #endif
+
+    {
+        Application app(true);
+        checkFrameCallbacks(app);
+    }
 
     // TODO
 

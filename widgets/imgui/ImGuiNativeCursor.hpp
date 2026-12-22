@@ -112,7 +112,8 @@ public:
 
         if (inside)
         {
-            if (!hovered)
+            // Stacking can change without pointer motion: a new press goes to the first widget it is offered to.
+            if (!hovered || (event.press && !dragging && !mouseRecipient))
                 hovered = widget;
             if (!mouseRecipient && hovered == widget)
             {

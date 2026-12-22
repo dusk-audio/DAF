@@ -10,6 +10,7 @@
 #include "dgl/Display.hpp"
 #include "ApplicationLoopChecks.hpp"
 #include "ApplicationQuitChecks.hpp"
+#include "FrameClockChecks.hpp"
 
 #include <cassert>
 
@@ -25,4 +26,5 @@ int main()
         assert(display.bounds.getWidth() > 0 && display.bounds.getHeight() > 0);
         assert(display.scaleFactor > 0.0);
     }
+    checkFrameCallbacks(app);
 }

@@ -6,6 +6,7 @@
 
 #include "dgl/Application.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -85,6 +86,31 @@ inline void checkApplicationEventLoop(
         assert(app.removeTimer(later));
     }
 
+    {
+        // A timer keeps its schedule, however long its callback takes, and only misses the ticks during it.
+        Application app(true);
+        const milliseconds interval(80);
+        std::vector<milliseconds> lateness;
+        const auto start = steady_clock::now();
+        auto returned = start;
+        const auto timer = app.addTimer(static_cast<uint>(interval.count()), [&] {
+            const auto due = start + interval * ((returned - start) / interval + 1);
+            lateness.push_back(duration_cast<milliseconds>(steady_clock::now() - due));
+            std::this_thread::sleep_for(milliseconds(30));
+            if (lateness.size() == 12)
+                app.quit();
+            returned = steady_clock::now();
+        });
+        assert(timer);
+        app.exec();
+        std::sort(lateness.begin(), lateness.end());
+        const milliseconds typical = lateness[lateness.size() / 2];
+        if (typical >= interval / 4)
+            std::fprintf(stderr, "A timer was typically %d ms late, and %d ms at most\n",
+                         static_cast<int>(typical.count()), static_cast<int>(lateness.back().count()));
+        assert(typical < interval / 4);
+        assert(app.removeTimer(timer));
+    }
 }
 
 #endif
