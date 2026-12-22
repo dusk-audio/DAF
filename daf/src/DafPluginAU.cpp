@@ -1932,6 +1932,7 @@ private:
                 {
                     // Every pick loads, the current one's too: that is the way back to a preset after an edit.
                     fCurrentProgram = presetNumber;
+                    setUserPreset(-1, nullptr);
                     fLastFactoryProgram = presetNumber;
                     fPlugin.loadProgram(fLastFactoryProgram);
                     for (uint32_t i=0; i<fParameterCount; ++i)
@@ -1941,25 +1942,11 @@ private:
                 else
                 {
                     fCurrentProgram = presetNumber;
-                    const CFStringRef presetName =
-                        static_cast<const AUPreset*>(inData)->presetName;
-                    if (presetName != nullptr)
-                        CFRetain(presetName);
-                    CFRelease(fUserPresetData.presetName);
-                    fUserPresetData.presetNumber = presetNumber;
-                    fUserPresetData.presetName =
-                        presetName != nullptr ? presetName : CFSTR("");
+                    setUserPreset(presetNumber, static_cast<const AUPreset*>(inData)->presetName);
                 }
                #else
                 DAF_SAFE_ASSERT_INT_RETURN(presetNumber < 0, presetNumber, kAudioUnitErr_InvalidPropertyValue);
-                const CFStringRef presetName =
-                    static_cast<const AUPreset*>(inData)->presetName;
-                if (presetName != nullptr)
-                    CFRetain(presetName);
-                CFRelease(fUserPresetData.presetName);
-                fUserPresetData.presetNumber = presetNumber;
-                fUserPresetData.presetName =
-                    presetName != nullptr ? presetName : CFSTR("");
+                setUserPreset(presetNumber, static_cast<const AUPreset*>(inData)->presetName);
                #endif
             }
             return noErr;
@@ -3648,6 +3635,17 @@ private:
         return strings;
     }
 
+    // What the unit has when it has no factory preset. `name` is the one the host or a restored state has for it: of any
+    // type, or null for none.
+    void setUserPreset(const SInt32 number, const CFTypeRef name)
+    {
+        const CFStringRef presetName = name != nullptr && CFGetTypeID(name) == CFStringGetTypeID()
+                                     ? static_cast<CFStringRef>(CFRetain(name)) : CFSTR("");
+        CFRelease(fUserPresetData.presetName);
+        fUserPresetData.presetNumber = number;
+        fUserPresetData.presetName = presetName;
+    }
+
     CFMutableDictionaryRef retrieveClassInfo()
     {
         CFMutableDictionaryRef clsInfo = CFDictionaryCreateMutable(nullptr,
@@ -3867,6 +3865,9 @@ private:
         })) return false;
        #endif
 
+        // the user's preset the unit has now, unless the state turns out to be one of the factory's
+        setUserPreset(-1, CFDictionaryGetValue(clsInfo, CFSTR(kAUPresetNameKey)));
+
        #if DAF_PLUGIN_WANT_PROGRAMS
         CFNumberRef programRef = nullptr;
         if (!parameterSnapshot && CFDictionaryGetValueIfPresent(data, CFSTR("program"), reinterpret_cast<const void**>(&programRef))
@@ -3882,6 +3883,7 @@ private:
 
                 if (program >= 0)
                 {
+                    setUserPreset(-1, nullptr);
                     fLastFactoryProgram = program;
                     fPlugin.loadProgram(fLastFactoryProgram);
                     for (uint32_t i=0; i<fParameterCount; ++i)
