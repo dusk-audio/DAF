@@ -541,7 +541,7 @@ void puglMacRunLoopOnce()
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true);
 
     NSApplication* const app = puglMacExistingApplication();
-    while (NSEvent* const event = [app nextEventMatchingMask:NSAnyEventMask
+    while (NSEvent* const event = [app nextEventMatchingMask:NSEventMaskAny
                                                    untilDate:[NSDate distantPast]
                                                       inMode:NSDefaultRunLoopMode
                                                      dequeue:YES])
