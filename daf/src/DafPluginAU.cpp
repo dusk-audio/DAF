@@ -3672,6 +3672,28 @@ private:
         fUserPresetData.presetName = presetName;
     }
 
+    // The name that a state has for a preset of the user's. One saved with a factory preset in the unit has that preset's
+    // name, whatever was edited since: it is no name for what the user made of it, unless the host has put another there.
+    CFTypeRef getUserPresetName(const CFDictionaryRef clsInfo, const CFDictionaryRef data) const
+    {
+        const CFTypeRef name = CFDictionaryGetValue(clsInfo, CFSTR(kAUPresetNameKey));
+
+       #if DAF_PLUGIN_WANT_PROGRAMS
+        const CFTypeRef programRef = CFDictionaryGetValue(data, CFSTR("program"));
+        SInt32 program = -1;
+        if (name != nullptr && programRef != nullptr && CFGetTypeID(programRef) == CFNumberGetTypeID()
+            && CFNumberGetValue(static_cast<CFNumberRef>(programRef), kCFNumberSInt32Type, &program)
+            && program >= 0 && program < static_cast<SInt32>(fProgramCount)
+            && CFEqual(name, fFactoryPresetsData[program].presetName))
+            return nullptr;
+       #else
+        // unused
+        (void)data;
+       #endif
+
+        return name;
+    }
+
     CFMutableDictionaryRef retrieveClassInfo()
     {
         CFMutableDictionaryRef clsInfo = CFDictionaryCreateMutable(nullptr,
@@ -3892,7 +3914,7 @@ private:
        #endif
 
         // the user's preset the unit has now, unless the state turns out to be one of the factory's
-        setUserPreset(-1, CFDictionaryGetValue(clsInfo, CFSTR(kAUPresetNameKey)));
+        setUserPreset(-1, getUserPresetName(clsInfo, data));
 
        #if DAF_PLUGIN_WANT_PROGRAMS
         CFNumberRef programRef = nullptr;

@@ -29,7 +29,7 @@
 // - An uninitialized unit is told as well, and so is a render error.
 // - A factory preset picked again after an edit loads again. A parameter snapshot restored over a preset leaves the
 //   unit with the preset the snapshot is, or with the user's own that the state names. It kept showing the old one, and
-//   picking that one did nothing.
+//   picking that one did nothing. An edited factory preset comes back as the user's, without the factory's name.
 #define DAF_PLUGIN_TARGET_AU
 #define DAF_TEST_NO_DGL
 #include "tests.hpp"
@@ -425,15 +425,18 @@ void presetPickedAgainLoadsAgain()
     REQUIRE_EQUAL(std::strcmp(name, "Loud"), 0, "the unit must name the preset picked");
 }
 
-// The user's preset "Kept", saved from a unit with `gain`, restored into one that has the second preset, and had another
-// of the user's before.
-void stateRestoredOverAPreset(const float gain, const SInt32 presetAfter, const char* const nameAfter)
+// A state saved from a unit with `gain`, as the user's preset "Kept" or as an edit of the first factory preset, restored
+// into one that has the second preset, and had another of the user's before.
+void stateRestoredOverAPreset(const bool named, const float gain, const SInt32 presetAfter, const char* const nameAfter)
 {
     CFPropertyListRef state = nullptr;
     {
         Host saved;
+        if (! named)
+            pickPreset(saved, 0);
         saved.set(kGain, gain);
-        nameUserPreset(saved, CFSTR("Kept"));
+        if (named)
+            nameUserPreset(saved, CFSTR("Kept"));
         UInt32 size = sizeof(state);
         REQUIRE_EQUAL(AudioUnitGetProperty(saved.unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &state,
                                            &size), noErr, "a state must save");
@@ -513,8 +516,10 @@ int main()
     editorAsksForItsOwnOnly();
     renderErrorIsTold();
     presetPickedAgainLoadsAgain();
-    stateRestoredOverAPreset(0.4f, -1, "Kept");
-    stateRestoredOverAPreset(0.25f, 0, "Quiet");
+    stateRestoredOverAPreset(true, 0.4f, -1, "Kept");
+    stateRestoredOverAPreset(true, 0.25f, 0, "Quiet");
+    stateRestoredOverAPreset(false, 0.4f, -1, "");
+    stateRestoredOverAPreset(false, 0.25f, 0, "Quiet");
     listenersComeAndGoWhileRendering();
     return 0;
 }
