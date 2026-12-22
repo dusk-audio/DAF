@@ -99,7 +99,7 @@ jobs:
       run: |
         cmake -S tests/imgui-focus -B build/imgui-focus -DCMAKE_CXX_STANDARD=11
         cmake --build build/imgui-focus -j6
-        xvfb-run -a ctest --test-dir build/imgui-focus --output-on-failure
+        xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --test-dir build/imgui-focus --output-on-failure
     - name: Cocoa retired-view regression
       if: ${{ runner.os == 'macOS' }}
       env:
@@ -113,7 +113,7 @@ jobs:
       run: |
         cmake -S tests/displays -B build-displays -DCMAKE_BUILD_TYPE=Release
         cmake --build build-displays -j ${{ env.JOBS }}
-        ctest --test-dir build-displays --output-on-failure --no-tests=error
+        ctest --test-dir build-displays -V --no-tests=error
     - name: Cocoa application menu and staged quit
       if: ${{ runner.os == 'macOS' }}
       env:
