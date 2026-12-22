@@ -99,11 +99,11 @@ ifeq ($(LINUX),true)
 ../build/tests/VST3MissingParameters$(APP_EXT): LINK_FLAGS += -ldl
 ../build/tests/VST3MissingParametersLegacy$(APP_EXT): LINK_FLAGS += -ldl
 endif
-# a program change that a host hands to process() and to the edit controller, on the same plugin
-WRAPPER_TESTS += VST3ProgramChange
-../build/tests/VST3ProgramChange.cpp.o: BUILD_CXX_FLAGS += -Iplugin-programs -I../daf
+# changes that a host hands to process() and to the edit controller, on the same plugin
+WRAPPER_TESTS += VST3ControllerChanges
+../build/tests/VST3ControllerChanges.cpp.o: BUILD_CXX_FLAGS += -Iplugin-programs -I../daf
 ifeq ($(LINUX),true)
-../build/tests/VST3ProgramChange$(APP_EXT): LINK_FLAGS += -ldl
+../build/tests/VST3ControllerChanges$(APP_EXT): LINK_FLAGS += -ldl
 endif
 # what a host shows for a parameter's value and reads from its user, through the CLAP and VST3 wrappers (AU below), on a
 # plugin with lists and numbers (see plugin-text/)

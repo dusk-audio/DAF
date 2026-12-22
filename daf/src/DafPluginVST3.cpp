@@ -796,6 +796,8 @@ public:
           fParameterValuesChangedDuringProcessing(nullptr)
        #if DAF_VST3_USES_SEPARATE_CONTROLLER
         , fIsComponent(isComponent)
+       #else
+        , fHostPlaying(false)
        #endif
        #if DAF_PLUGIN_HAS_UI
         , fParameterValueChangesForUI(nullptr)
@@ -1156,9 +1158,16 @@ public:
         fFirstAudioBlock = false;
        #endif
         if (active)
+        {
             fPlugin.activate();
+        }
         else
+        {
+           #if !DAF_VST3_USES_SEPARATE_CONTROLLER
+            fHostPlaying = false;
+           #endif
             fPlugin.deactivateIfNeeded();
+        }
 
        #if DAF_PLUGIN_WANT_STATE && ! DAF_PLUGIN_HAS_UI
         // activate() is a common place for Plugin::updateStateValue(). With a UI, its idle takes the updates
@@ -1650,6 +1659,11 @@ public:
         if (processing && ! fPlugin.isActive())
             fPlugin.activate();
 
+       #if !DAF_VST3_USES_SEPARATE_CONTROLLER
+        if (! processing)
+            fHostPlaying = false;
+       #endif
+
        #if DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START
         fFirstAudioBlock = processing;
        #endif
@@ -1664,6 +1678,10 @@ public:
         // activate plugin if not done yet
         if (! fPlugin.isActive())
             fPlugin.activate();
+
+       #if !DAF_VST3_USES_SEPARATE_CONTROLLER
+        fHostPlaying = data->ctx != nullptr && (data->ctx->state & V3_PROCESS_CTX_PLAYING) != 0;
+       #endif
 
        #if DAF_PLUGIN_WANT_TIMEPOS
         fTimePosition.bpmValid = false;
@@ -2490,15 +2508,21 @@ public:
 
         DAF_SAFE_ASSERT_UINT2_RETURN(rindex >= kVst3InternalParameterCount, rindex, kVst3InternalParameterCount, V3_INVALID_ARG);
 
-       #if DAF_VST3_USES_SEPARATE_CONTROLLER
         const uint32_t index = static_cast<uint32_t>(rindex - kVst3InternalParameterCount);
         DAF_SAFE_ASSERT_UINT2_RETURN(index < fParameterCount, index, fParameterCount, V3_INVALID_ARG);
 
+       #if DAF_VST3_USES_SEPARATE_CONTROLLER
         if (fIsComponent) {
             DAF_SAFE_ASSERT_RETURN(!fPlugin.isParameterOutputOrTrigger(index), V3_INVALID_ARG);
         }
 
         _setNormalizedPluginParameterValue(index, normalized);
+       #else
+        // The host gives the same change to process() too, but with no audio running that can be long after it reads
+        // the value back, saves the state or closes the project, so the plugin takes it here.
+        // During playback these calls only show the automation that process() has already had, and stay out.
+        if (! fHostPlaying && ! fPlugin.isParameterOutputOrTrigger(index))
+            _setNormalizedPluginParameterValue(index, normalized);
        #endif
 
         return V3_OK;
@@ -2991,6 +3015,8 @@ private:
    #endif
    #if DAF_VST3_USES_SEPARATE_CONTROLLER
     const bool fIsComponent;
+   #else
+    std::atomic<bool> fHostPlaying; // the transport, as of the last process()
    #endif
    #if DAF_PLUGIN_HAS_UI
     std::atomic<bool>* fParameterValueChangesForUI; // basic offset + real
@@ -4674,16 +4700,17 @@ struct daf_process_context_requirements : v3_process_context_requirements_cpp {
 
     static uint32_t V3_API get_process_context_requirements(void*)
     {
-       #if DAF_PLUGIN_WANT_TIMEPOS
         return 0x0
-            | V3_PROCESS_CTX_NEED_CONTINUOUS_TIME  // V3_PROCESS_CTX_CONT_TIME_VALID
-            | V3_PROCESS_CTX_NEED_PROJECT_TIME     // V3_PROCESS_CTX_PROJECT_TIME_VALID
-            | V3_PROCESS_CTX_NEED_TEMPO            // V3_PROCESS_CTX_TEMPO_VALID
-            | V3_PROCESS_CTX_NEED_TIME_SIG         // V3_PROCESS_CTX_TIME_SIG_VALID
-            | V3_PROCESS_CTX_NEED_TRANSPORT_STATE; // V3_PROCESS_CTX_PLAYING
-       #else
-        return 0x0;
-       #endif
+           #if DAF_PLUGIN_WANT_TIMEPOS
+            | V3_PROCESS_CTX_NEED_CONTINUOUS_TIME // V3_PROCESS_CTX_CONT_TIME_VALID
+            | V3_PROCESS_CTX_NEED_PROJECT_TIME    // V3_PROCESS_CTX_PROJECT_TIME_VALID
+            | V3_PROCESS_CTX_NEED_TEMPO           // V3_PROCESS_CTX_TEMPO_VALID
+            | V3_PROCESS_CTX_NEED_TIME_SIG        // V3_PROCESS_CTX_TIME_SIG_VALID
+           #endif
+           #if DAF_PLUGIN_WANT_TIMEPOS || !DAF_VST3_USES_SEPARATE_CONTROLLER
+            | V3_PROCESS_CTX_NEED_TRANSPORT_STATE // V3_PROCESS_CTX_PLAYING, see fHostPlaying
+           #endif
+            ;
     }
 
     DAF_PREVENT_HEAP_ALLOCATION

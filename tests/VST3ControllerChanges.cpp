@@ -14,12 +14,18 @@
  * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
-/* Program changes through the VST3 wrapper compiled into this test, with main() as the host, on the plugin with
- * programs of the *MissingParameters tests (see plugin-programs/).
+/* Changes that a host tells the edit controller of, through the VST3 wrapper compiled into this test, with main() as the
+ * host, on the plugin with programs of the *MissingParameters tests (see plugin-programs/).
  *
- * A host hands one program change to the component's process() and to the edit controller, which here are one object
- * around one plugin, and it may do so in either order. Automation of other parameters that came with the change or
- * after it must survive the controller's call, and a program that only the controller is told of must load each time. */
+ * A host hands one change to the component's process() and to the edit controller, which here are one object around one
+ * plugin, and it may do so in either order.
+ *
+ * Program changes: automation of other parameters that came with the change or after it must survive the controller's
+ * call, and a program that only the controller is told of must load each time.
+ *
+ * Parameter changes: with no audio running, process() has them late or not at all before the state is saved, so the
+ * plugin must take the controller's. During playback the controller is only shown the automation that process() has
+ * already played, which must not reach the plugin again. */
 
 #define DAF_PLUGIN_TARGET_VST3
 #define DAF_TEST_NO_DGL
@@ -189,8 +195,9 @@ struct Host {
         (*controller)->ctrl.set_parameter_normalised(controller, id, normalized(id, plain));
     }
 
-    // a block with these changes
-    void process(const std::vector<std::pair<v3_param_id, double>>& changes)
+    // a block with these changes, with the transport stopped or running; some hosts give no context at all
+    void process(const std::vector<std::pair<v3_param_id, double>>& changes, const bool playing = false,
+                 const bool withContext = true)
     {
         ParamChanges input = { &gChangesVTable, {} };
         for (const auto& change : changes)
@@ -212,7 +219,23 @@ struct Host {
         data.inputs = &inputs;
         data.outputs = &outputs;
         data.input_params = reinterpret_cast<v3_param_changes**>(&input);
+        v3_process_context context = {};
+        context.state = playing ? V3_PROCESS_CTX_PLAYING : 0;
+        data.ctx = withContext ? &context : nullptr;
         (*processor)->proc.process(processor, &data);
+    }
+
+    bool save()
+    {
+        gSavedState.clear();
+        gSavedStateOffset = 0;
+        return (*component)->comp.get_state(component, (v3_bstream**)&gStreamPtr) == V3_OK;
+    }
+
+    bool load()
+    {
+        gSavedStateOffset = 0;
+        return (*component)->comp.set_state(component, (v3_bstream**)&gStreamPtr) == V3_OK;
     }
 
     // whether both the plugin and what the host reads from the controller hold this value
@@ -227,30 +250,11 @@ struct Host {
     }
 };
 
-int main()
+// 0 on success, as the assertion macros return
+static int testProgramChanges(Host& host)
 {
-    USE_NAMESPACE_DAF;
-
-   #if defined(DAF_OS_WINDOWS)
-    DAF_ASSERT_EQUAL(InitDll(), true, "InitDll must succeed");
-   #elif defined(DAF_OS_MAC)
-    DAF_ASSERT_EQUAL(bundleEntry(nullptr), true, "bundleEntry must succeed");
-   #else
-    DAF_ASSERT_EQUAL(ModuleEntry(nullptr), true, "ModuleEntry must succeed");
-   #endif
-
-    initTestObjects();
-
-    v3_plugin_factory_cpp** const factory = (v3_plugin_factory_cpp**)GetPluginFactory();
-    DAF_ASSERT_NOT_EQUAL(factory, nullptr, "GetPluginFactory must return the factory");
-    v3_class_info info = {};
-    DAF_ASSERT_EQUAL((*factory)->v1.get_class_info(factory, 0, &info), V3_OK, "get_class_info must succeed");
-
     const double first = kProgramsTestPrograms[0].old, second = kProgramsTestPrograms[1].old;
     const v3_param_id program = Host::kProgram, old = Host::kOld;
-
-    Host host;
-    DAF_ASSERT_EQUAL(host.create(factory, info.class_id), true, "the plugin must instantiate and activate");
 
     // automation of the program and of a parameter in one block, which the host then shows on the controller
     host.process({ { program, 1 }, { old, 2.0 } });
@@ -287,15 +291,104 @@ int main()
     host.tellController(program, 1);
     DAF_ASSERT_EQUAL(host.holds(second), true, "another program must load");
     host.process({ { program, 0 } });
-    DAF_ASSERT_EQUAL((*host.component)->comp.get_state(host.component, (v3_bstream**)&gStreamPtr), V3_OK, "get_state must succeed");
+    DAF_ASSERT_EQUAL(host.save(), true, "get_state must succeed");
     host.process({ { program, 0 }, { old, 9.0 } });
-    DAF_ASSERT_EQUAL((*host.component)->comp.set_state(host.component, (v3_bstream**)&gStreamPtr), V3_OK, "set_state must succeed");
+    DAF_ASSERT_EQUAL(host.load(), true, "set_state must succeed");
     DAF_ASSERT_EQUAL(host.holds(first), true, "the state must restore");
     host.process({ { old, 9.0 } });
     host.tellController(program, 0);
     DAF_ASSERT_EQUAL(host.holds(first), true, "a pick after a restored state must load");
+    return 0;
+}
 
-    host.destroy();
+static int testParameterChanges(Host& host)
+{
+    const v3_param_id old = Host::kOld, trigger = kVst3InternalParameterCount + kParamTrigger;
+    const v3_param_id output = kVst3InternalParameterCount + kParamOutput;
+
+    // no block has run yet: the host reads its change back and saves the project with it
+    host.tellController(old, 2.5);
+    DAF_ASSERT_EQUAL(host.holds(2.5), true, "a change before the first block must reach the plugin");
+    DAF_ASSERT_EQUAL(host.save(), true, "get_state must succeed");
+    host.tellController(old, 9.0);
+    DAF_ASSERT_EQUAL(host.load(), true, "set_state must succeed");
+    DAF_ASSERT_EQUAL(host.holds(2.5), true, "a state saved before the first block must hold the change");
+
+    // the same change comes to process() later, and a new one while blocks run with the transport stopped
+    host.process({ { old, 2.5 } });
+    DAF_ASSERT_EQUAL(host.holds(2.5), true, "the same change must stay");
+    host.tellController(old, 3.5);
+    DAF_ASSERT_EQUAL(host.holds(3.5), true, "a change with the transport stopped must reach the plugin");
+    host.process({}, false, false);
+    host.tellController(old, 4.5);
+    DAF_ASSERT_EQUAL(host.holds(4.5), true, "and with a host that gives no context");
+
+    // automation: the controller is shown, late, what has been played
+    host.process({ { old, 5.0 } }, true);
+    host.process({ { old, 5.5 } }, true);
+    host.tellController(old, 5.0);
+    DAF_ASSERT_EQUAL(host.holds(5.5), true, "an earlier point of the automation must not come back");
+
+    // the transport stops, with a block and without one
+    host.process({}, false);
+    host.tellController(old, 6.0);
+    DAF_ASSERT_EQUAL(host.holds(6.0), true, "a change after playback must reach the plugin");
+    host.process({ { old, 6.5 } }, true);
+    (*host.processor)->proc.set_processing(host.processor, false);
+    host.tellController(old, 7.0);
+    DAF_ASSERT_EQUAL(host.holds(7.0), true, "a change after processing ended must reach the plugin");
+    (*host.processor)->proc.set_processing(host.processor, true);
+    host.process({ { old, 7.5 } }, true);
+    (*host.component)->comp.set_active(host.component, false);
+    host.tellController(old, 8.0);
+    DAF_ASSERT_EQUAL(host.holds(8.0), true, "a change to an inactive plugin must reach it");
+    (*host.component)->comp.set_active(host.component, true);
+
+    // a press has its place in a block, and an output is the plugin's own
+    host.process({});
+    const uint32_t triggerWrites = gTriggerWrites, outputWrites = gOutputWrites;
+    host.tellController(trigger, 1.0);
+    host.tellController(output, 1.0);
+    DAF_ASSERT_EQUAL(gTriggerWrites, triggerWrites, "the controller must not press a trigger");
+    DAF_ASSERT_EQUAL(gOutputWrites, outputWrites, "the controller must not set an output");
+
+    // the wrapper has to ask for the transport, or a host may leave it out
+    v3_process_context_requirements_cpp** requirements = nullptr;
+    DAF_ASSERT_EQUAL(v3_cpp_obj_query_interface(host.processor, v3_process_context_requirements_iid, &requirements),
+                     V3_OK, "the processor must state what it needs of the context");
+    DAF_ASSERT_NOT_EQUAL((*requirements)->req.get_process_context_requirements(requirements)
+                         & V3_PROCESS_CTX_NEED_TRANSPORT_STATE, 0u, "the transport state must be asked for");
+    return 0;
+}
+
+int main()
+{
+    USE_NAMESPACE_DAF;
+
+   #if defined(DAF_OS_WINDOWS)
+    DAF_ASSERT_EQUAL(InitDll(), true, "InitDll must succeed");
+   #elif defined(DAF_OS_MAC)
+    DAF_ASSERT_EQUAL(bundleEntry(nullptr), true, "bundleEntry must succeed");
+   #else
+    DAF_ASSERT_EQUAL(ModuleEntry(nullptr), true, "ModuleEntry must succeed");
+   #endif
+
+    initTestObjects();
+
+    v3_plugin_factory_cpp** const factory = (v3_plugin_factory_cpp**)GetPluginFactory();
+    DAF_ASSERT_NOT_EQUAL(factory, nullptr, "GetPluginFactory must return the factory");
+    v3_class_info info = {};
+    DAF_ASSERT_EQUAL((*factory)->v1.get_class_info(factory, 0, &info), V3_OK, "get_class_info must succeed");
+
+    for (int (*const test)(Host&) : { testProgramChanges, testParameterChanges })
+    {
+        Host host;
+        DAF_ASSERT_EQUAL(host.create(factory, info.class_id), true, "the plugin must instantiate and activate");
+        if (const int result = test(host))
+            return result;
+        host.destroy();
+    }
+
     (*factory)->unref(factory);
 
    #if defined(DAF_OS_WINDOWS)
@@ -306,6 +399,6 @@ int main()
     ModuleExit();
    #endif
 
-    d_stdout("VST3 program change tests passed");
+    d_stdout("VST3 controller change tests passed");
     return 0;
 }
