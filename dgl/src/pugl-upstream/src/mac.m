@@ -2276,11 +2276,19 @@ puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
   return true;
 }
 
+/// Get the application for a thread without a world, where asking for it as usual would make one.
+/// Other code in the process can have made it. Its events belong to the main thread.
+static NSApplication*
+puglMacExistingApplication(void)
+{
+  return [NSThread isMainThread] ? NSApp : nil;
+}
+
 static void
 puglPlatformWait(PuglWorld* const* const worlds, const size_t count, const double timeout)
 {
   @autoreleasepool {
-    NSApplication* const app = worlds[0]->impl->app;
+    NSApplication* const app = count ? worlds[0]->impl->app : puglMacExistingApplication();
     // A peer's update or the AppKit event peek can dispatch our wake source. Give all worlds
     // another pass before blocking, even if the source did not put an event in AppKit's queue.
     if (!puglMacWakeDispatched &&
@@ -2293,7 +2301,6 @@ puglPlatformWait(PuglWorld* const* const worlds, const size_t count, const doubl
     }
     puglMacWakeDispatched = false;
   }
-  (void)count;
 }
 
 /// Send the release of a key to the view that has the focus, if the application is not going to

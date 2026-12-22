@@ -42,6 +42,7 @@ typedef pthread_t d_ThreadHandle;
 
 #ifdef DAF_OS_MAC
 typedef struct PuglWorldImpl PuglWorld;
+struct PuglWaker;
 #endif
 
 START_NAMESPACE_DGL
@@ -50,13 +51,17 @@ class Window;
 
 #ifndef DAF_OS_MAC
 typedef struct PuglWorldImpl PuglWorld;
+struct PuglWaker;
 #endif
 
 // --------------------------------------------------------------------------------------------------------------------
 
 struct Application::PrivateData : IdleCallback {
-    /** Pugl world instance. */
+    /** Pugl world instance, null without a display. */
     PuglWorld* const world;
+
+    /** Wakes exec() in place of a world. The standalone applications of a thread that have no world share it. */
+    std::shared_ptr<PuglWaker> waker;
 
     /** Whether the applicating uses modern backend, otherwise classic. */
     const bool isModern;
@@ -107,6 +112,7 @@ struct Application::PrivateData : IdleCallback {
     std::shared_ptr<std::function<void()>> quitRequestCallback;
 
     typedef std::chrono::steady_clock Clock;
+    const Clock::time_point startTime = Clock::now();
     struct Timer {
         uint64_t id;
         std::chrono::milliseconds interval;
@@ -143,6 +149,9 @@ struct Application::PrivateData : IdleCallback {
     /** Run Pugl world update for @a timeoutInMs, and then each idle callback in order of registration. */
     void idle(uint timeoutInMs);
     void exec(double maximumWait);
+
+    /** Wake a blocked exec(), from any thread. False if this application has no loop to wake. */
+    bool wake() const noexcept;
     void dispatchPostedWork();
     void dispatchTimers();
     double nextDeadline() const;
@@ -164,7 +173,7 @@ struct Application::PrivateData : IdleCallback {
     void dispatchQuitRequest();
     void updateNativeQuitRequestHandler();
 
-    /** Get time via pugl */
+    /** Get time via pugl, or since construction without a world */
     double getTime() const;
 
     /** Set pugl world class name. */

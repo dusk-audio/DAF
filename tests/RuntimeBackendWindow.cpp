@@ -636,9 +636,9 @@ static int checkRequestedWindowSystems()
     using DGL_NAMESPACE::Application;
 
     const Application::WindowSystem x11 = isSet("DISPLAY") ? Application::kWindowSystemX11
-                                                           : Application::kWindowSystemAuto;
+                                                           : Application::kWindowSystemNone;
     const Application::WindowSystem wayland = waylandUsable() ? Application::kWindowSystemWayland
-                                                              : Application::kWindowSystemAuto;
+                                                              : Application::kWindowSystemNone;
 
     {
         const Application app(true, Application::kTypeAuto, Application::kWindowSystemX11);
@@ -647,7 +647,7 @@ static int checkRequestedWindowSystems()
     {
         Application app(true, Application::kTypeAuto, Application::kWindowSystemWayland);
         DAF_ASSERT_EQUAL(app.getWindowSystem(), wayland, "a program that asks for Wayland gets it, or nothing");
-        if (wayland == Application::kWindowSystemAuto)
+        if (wayland == Application::kWindowSystemNone)
         {
             DGL_NAMESPACE::Window window(app);
             window.focusWithActivationToken("no-compositor");

@@ -1,0 +1,3 @@
+This text and the picture next to it are files that were built into the program.
+
+The picture is also the icon of the application, in the file manager, in the dock or taskbar and on its windows.

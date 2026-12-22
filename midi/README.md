@@ -22,6 +22,8 @@ enumerated and opened reliably.
 Call `pollDeviceChanges()` on the control thread to compare the current list with the last successful
 scan. Check the error string to distinguish a failed scan from an unchanged list. Re-enumerate and
 reopen a disconnected port. An endpoint can outlive the `DeviceType` that opened it.
+`needsReconnect()` of a WinMM input asks the driver, at most twice a second, because Windows MIDI
+Services does not close the input of a device that is gone.
 
 `Input::read()` drains complete messages on a single consumer thread. Native input copies into a
 bounded queue. The reader does the decoding and can allocate, so run it on a consumer thread outside
@@ -33,11 +35,14 @@ The loss count includes observed drops only.
 The decoder expands running status and supplies the end byte for an implicitly terminated SysEx.
 
 `Output::send()` queues one complete wire message with a status byte. Supply a host time in
-nanoseconds to schedule it, or zero to send it as soon as possible. Output uses a worker and is
-scheduled with the host's thread and timer precision. A native send failure sets `needsReconnect()`
-and is reported on the next `send()`. An output close discards queued messages. If a WinMM driver
-is sending synchronously, the library retains the port in the background until that call returns.
-WinMM retries a busy send for two seconds plus the MIDI wire time of outstanding SysEx buffers.
+nanoseconds to schedule it, or zero to send it as soon as possible. A worker sends each message, usually
+within a millisecond or two of its time. Ordinary threads often wake up 10 ms late on Windows and macOS,
+so the worker has a high-resolution timer on Windows and a real-time policy on macOS. Windows has such
+timers since Windows 10 version 1803, and older versions remain up to 16 ms late. A native send failure
+sets `needsReconnect()` and is reported on the next `send()`. An output close discards queued messages.
+If a WinMM driver is sending synchronously, the library retains the port in the background until that
+call returns. WinMM retries a busy send for two seconds plus the MIDI wire time of outstanding SysEx
+buffers.
 
 Both directions support SysEx messages up to 65,536 bytes including the start and end bytes.
 For ALSA input this limit applies to the reassembled message. Individual variable-length events
@@ -55,10 +60,12 @@ ctest --test-dir build/midi-tests -C Release --output-on-failure
 The shared tests cover decoding, queue loss, scheduling and error propagation. Linux and macOS
 also exercise virtual endpoints. On Linux, `ctest --test-dir build/midi-tests -C Release -N`
 should list `midi-alsa-virtual` when the ALSA development dependency was found. That test requires
-access to `/dev/snd/seq` and skips when the ALSA sequencer is unavailable. The Windows test injects
-a WinMM driver.
+access to `/dev/snd/seq` and skips when the ALSA sequencer is unavailable. On Windows,
+`midi-winmm-injected` replaces the WinMM driver. `midi-winmm-loopback` has Windows MIDI Services make a
+pair of loopback endpoints, sends notes, a scheduled note and SysEx messages of up to 65,536 bytes
+through them, removes and recreates them, and reopens them by saved ID. It skips on a version of
+Windows without that service.
 
-For Windows loopback sign-off, connect a virtual output to an input, verify a note and a fragmented
-SysEx message, then remove and recreate the endpoint and reopen by saved ID. For hardware sign-off,
-repeat with a physical MIDI connection and unplug the device during input and output. Record those
-results separately from the injected driver tests.
+For hardware sign-off, connect a MIDI output to an input with a cable, repeat the checks of the loopback
+test, and unplug the device during input and output. Record the result separately from the automated
+tests.

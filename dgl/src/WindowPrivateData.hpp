@@ -182,6 +182,14 @@ struct Window::PrivateData : IdleCallback {
     bool hostCoverBlocksInput = false;
     uint32_t hostCoverPresses = 0;
 
+    /** The icon for windows without one of their own, see Window::setDefaultIcon. The sizes point into pixels. */
+    struct DefaultIcon {
+        std::vector<WindowIcon> sizes;
+        std::vector<uchar> pixels;
+    };
+    static DefaultIcon& getDefaultIcon();
+    void applyDefaultIcon();
+
     /** Whether this Window receives files dragged onto it, see Window::setAcceptingFileDrops. */
     bool acceptingFileDrops;
 

@@ -94,6 +94,7 @@ Used when advertised, degraded gracefully when not:
   wp_viewporter        + wp_fractional_scale_v1: exact fractional scaling
   zxdg_decoration_manager_v1   negotiates server-side decorations when available
   zxdg_exporter_v2             an xdg-foreign handle another process can parent a dialog to
+  xdg_toplevel_icon_manager_v1 the picture of `Window::setIcon()`, with wl_shm
 
 Deliberately not used: cursor-shape-v1 (drags in tablet-v2 for no real gain over wl_cursor themes),
 primary selection, text-input, DnD, Vulkan, and the importer half of xdg-foreign.
@@ -250,6 +251,10 @@ Known limitations
   xdg-activation when available, with a launcher token or a token requested from input. Success
   means the request was submitted, not that the compositor granted focus. Selecting a child in
   host-managed input mode changes logical focus within its parent without activating a toplevel.
+
+* **Not every compositor shows a window's own icon.** Mutter has no xdg-toplevel-icon-v1, and there
+  `Window::setIcon()` returns false. It takes the icon from the application's `.desktop` file, which it
+  finds by the class name of the application.
 
 * **puglSetViewStyle is partial.** Fullscreen, maximise and minimise map onto xdg_toplevel;
   MODAL / ABOVE / BELOW / DEMANDING have no equivalent and are ignored.

@@ -236,7 +236,7 @@ struct EmbeddedView
             const double remaining = deadline - puglGetTime(world);
             if (remaining <= 0.0)
                 return false;
-            puglWaitForWorlds(&world, 1, remaining);
+            puglWaitForWorlds(&world, 1, nullptr, remaining);
             puglUpdate(world, 0.0);
 
             double time = 0.0;

@@ -3885,6 +3885,22 @@ puglWaylandShmFormat(void* const          PUGL_UNUSED(data),
 static const struct wl_shm_listener puglWaylandShmListener = {
   puglWaylandShmFormat};
 
+/* The application hands over the sizes it has, so the ones the compositor would like are not used.
+   The listener is there for the same reason as the one above. */
+static void
+puglWaylandIconSize(void* const                                PUGL_UNUSED(data),
+                    struct xdg_toplevel_icon_manager_v1* const PUGL_UNUSED(manager),
+                    const int32_t                              PUGL_UNUSED(size))
+{}
+
+static void
+puglWaylandIconSizesDone(void* const                                PUGL_UNUSED(data),
+                         struct xdg_toplevel_icon_manager_v1* const PUGL_UNUSED(manager))
+{}
+
+static const struct xdg_toplevel_icon_manager_v1_listener puglWaylandIconManagerListener = {
+  puglWaylandIconSize, puglWaylandIconSizesDone};
+
 static void
 puglWaylandRegistryGlobal(void* const               data,
                           struct wl_registry* const registry,
@@ -3997,6 +4013,14 @@ puglWaylandRegistryGlobal(void* const               data,
   } else if (!strcmp(interface, zxdg_exporter_v2_interface.name)) {
     impl->exporter = (struct zxdg_exporter_v2*)wl_registry_bind(
       registry, name, &zxdg_exporter_v2_interface, 1U);
+
+  } else if (!strcmp(interface, xdg_toplevel_icon_manager_v1_interface.name)) {
+    impl->iconManager = (struct xdg_toplevel_icon_manager_v1*)wl_registry_bind(
+      registry, name, &xdg_toplevel_icon_manager_v1_interface, 1U);
+    if (impl->iconManager) {
+      xdg_toplevel_icon_manager_v1_add_listener(
+        impl->iconManager, &puglWaylandIconManagerListener, NULL);
+    }
   }
 }
 
@@ -4178,6 +4202,9 @@ puglWaylandDestroyWorldInternals(PuglWorldInternals* const impl)
   }
   if (impl->exporter) {
     zxdg_exporter_v2_destroy(impl->exporter);
+  }
+  if (impl->iconManager) {
+    xdg_toplevel_icon_manager_v1_destroy(impl->iconManager);
   }
   if (impl->decorationManager) {
     zxdg_decoration_manager_v1_destroy(impl->decorationManager);
@@ -4446,8 +4473,8 @@ puglWaylandApplyTransientParent(PuglView* const view)
   }
 }
 
-/* Title, app id and transient parent, as the application last set them.  Realize applies them to
-   a new toplevel, and puglShow() again after puglHide(): xdg-shell discards a toplevel's
+/* Title, app id, transient parent and icon, as the application last set them.  Realize applies them
+   to a new toplevel, and puglShow() again after puglHide(): xdg-shell discards a toplevel's
    attributes when it is unmapped, so a window shown again would otherwise come back untitled,
    unparented and without its size limits (puglUpdateSizeHints() re-sends those). */
 static void
@@ -4471,6 +4498,29 @@ puglWaylandApplyToplevelAttributes(PuglView* const view)
   }
 
   puglWaylandApplyTransientParent(view);
+
+  if (impl->icon) {
+    xdg_toplevel_icon_manager_v1_set_icon(
+      view->world->impl->iconManager, impl->xdgToplevel, impl->icon);
+  }
+}
+
+/// Destroy the icon object and its buffers; a toplevel that has the icon keeps it
+static void
+puglWaylandForgetIcon(PuglInternals* const impl)
+{
+  if (impl->icon) {
+    xdg_toplevel_icon_v1_destroy(impl->icon);
+    impl->icon = NULL;
+  }
+
+  for (size_t i = 0; i < impl->numIconBuffers; ++i) {
+    wl_buffer_destroy(impl->iconBuffers[i]);
+  }
+
+  free(impl->iconBuffers);
+  impl->iconBuffers    = NULL;
+  impl->numIconBuffers = 0U;
 }
 
 /**
@@ -4866,6 +4916,7 @@ puglFreeViewInternals(PuglView* const view)
 
     free(view->impl->clipboard.formatStrings);
     free(view->impl->clipboard.data.data);
+    puglWaylandForgetIcon(view->impl);
     free(view->impl->appId);
     free(view->impl);
   }
@@ -6082,6 +6133,117 @@ puglWaylandSetAppId(PuglView* const view, const char* const appId)
   if (view->impl->xdgToplevel) {
     xdg_toplevel_set_app_id(view->impl->xdgToplevel, appId);
   }
+}
+
+/// The icon for puglSetIcon(), which checks the sizes; no sizes go back to the compositor's default
+static PuglStatus
+puglWaylandSetIcon(PuglView* const                         view,
+                   const DGL_NAMESPACE::WindowIcon* const sizes,
+                   const size_t                            count)
+{
+  PuglInternals* const      impl  = view->impl;
+  PuglWorldInternals* const wimpl = view->world->impl;
+
+  if (!wimpl->iconManager || !wimpl->shm) {
+    return PUGL_UNSUPPORTED;
+  }
+  if (!impl->xdgToplevel) {
+    return PUGL_FAILURE;
+  }
+
+  struct xdg_toplevel_icon_v1* icon    = NULL;
+  struct wl_buffer**           buffers = NULL;
+
+  if (count) {
+    size_t length = 0U;
+    for (size_t i = 0; i < count; ++i) {
+      length += (size_t)sizes[i].width * sizes[i].height * sizeof(uint32_t);
+    }
+
+    buffers = (struct wl_buffer**)calloc(count, sizeof(struct wl_buffer*));
+    if (!buffers || length > INT32_MAX) {
+      free(buffers);
+      return PUGL_NO_MEMORY;
+    }
+
+    const int   fd   = puglWaylandCreateShmFile(length);
+    void* const data = fd >= 0 ? mmap(NULL, length, PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    if (data == MAP_FAILED) {
+      if (fd >= 0) {
+        close(fd);
+      }
+      free(buffers);
+      return PUGL_FAILURE;
+    }
+
+    // wl_shm wants the colors multiplied by alpha
+    uint32_t* target = (uint32_t*)data;
+    for (size_t i = 0; i < count; ++i) {
+      const uint8_t* source = sizes[i].pixels;
+      for (size_t p = (size_t)sizes[i].width * sizes[i].height; p > 0; --p, source += 4) {
+        const uint32_t alpha = source[3];
+        const uint32_t red   = (source[0] * alpha + 127U) / 255U;
+        const uint32_t green = (source[1] * alpha + 127U) / 255U;
+        const uint32_t blue  = (source[2] * alpha + 127U) / 255U;
+        *target++ = (alpha << 24U) | (red << 16U) | (green << 8U) | blue;
+      }
+    }
+    munmap(data, length);
+
+    struct wl_shm_pool* const pool = wl_shm_create_pool(wimpl->shm, fd, (int32_t)length);
+    close(fd);
+
+    icon = pool ? xdg_toplevel_icon_manager_v1_create_icon(wimpl->iconManager) : NULL;
+    if (!icon) {
+      if (pool) {
+        wl_shm_pool_destroy(pool);
+      }
+      free(buffers);
+      return PUGL_NO_MEMORY;
+    }
+
+    int32_t offset   = 0;
+    bool    complete = true;
+    for (size_t i = 0; complete && i < count; ++i) {
+      const int32_t width  = (int32_t)sizes[i].width;
+      const int32_t height = (int32_t)sizes[i].height;
+      const int32_t stride = width * (int32_t)sizeof(uint32_t);
+
+      buffers[i] = wl_shm_pool_create_buffer(
+        pool, offset, width, height, stride, WL_SHM_FORMAT_ARGB8888);
+      complete = buffers[i] != NULL;
+      if (complete) {
+        xdg_toplevel_icon_v1_add_buffer(icon, buffers[i], 1);
+        offset += stride * height;
+      }
+    }
+    wl_shm_pool_destroy(pool);
+
+    if (!complete) {
+      xdg_toplevel_icon_v1_destroy(icon);
+      for (size_t i = 0; buffers[i]; ++i) {
+        wl_buffer_destroy(buffers[i]);
+      }
+      free(buffers);
+      return PUGL_NO_MEMORY;
+    }
+  }
+
+  xdg_toplevel_icon_manager_v1_set_icon(wimpl->iconManager, impl->xdgToplevel, icon);
+
+  puglWaylandForgetIcon(impl);
+  impl->icon           = icon;
+  impl->iconBuffers    = buffers;
+  impl->numIconBuffers = count;
+
+  /* The icon takes effect with the next commit.  A window with nothing new to draw would keep the
+     old one until then.  One that is about to draw in a new size commits that size with its buffer. */
+  if (impl->hasPresented && !impl->geometryDirty) {
+    wl_surface_commit(impl->wlSurface);
+    wl_display_flush(wimpl->display);
+  }
+
+  return PUGL_SUCCESS;
 }
 
 const char*

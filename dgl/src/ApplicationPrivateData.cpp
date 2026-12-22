@@ -60,12 +60,12 @@ bool Application::isMainThread() const noexcept
 
 bool Application::post(std::function<void()> callback)
 {
-    if (!callback || pData->world == nullptr)
+    if (!callback)
         return false;
 
     const std::lock_guard<std::mutex> lock(pData->postMutex);
     pData->posts.push_back(std::move(callback));
-    if (pData->isStandalone && !puglWakeWorld(pData->world))
+    if (pData->isStandalone && !pData->wake())
     {
         pData->posts.pop_back();
         return false;
@@ -104,7 +104,7 @@ uint64_t Application::addTimer(const uint intervalInMs, std::function<void()> ca
         PrivateData::Timer{id, interval, PrivateData::Clock::now() + interval,
                            std::move(callback), true, false}));
     if (pData->isStandalone)
-        puglWakeWorld(pData->world);
+        pData->wake();
     return id;
 }
 
@@ -182,7 +182,7 @@ bool Application::activateWaylandSurface(void* const surface, const char* const 
 Application::WindowSystem Application::getWindowSystem() const noexcept
 {
     if (pData->world == nullptr)
-        return kWindowSystemAuto;
+        return kWindowSystemNone;
 
    #if defined(DGL_RUNTIME_BACKEND)
     return puglWorldIsX11(pData->world) ? kWindowSystemX11 : kWindowSystemWayland;
@@ -200,6 +200,9 @@ Application::WindowSystem Application::getWindowSystem() const noexcept
 // A world on the windowing system the application asked for, see Application::WindowSystem
 static PuglWorld* newWorld(const bool standalone, const Application::WindowSystem windowSystem)
 {
+    if (windowSystem == Application::kWindowSystemNone)
+        return nullptr;
+
     const PuglWorldType type = standalone ? PUGL_PROGRAM : PUGL_MODULE;
     const PuglWorldFlags flags = standalone ? PUGL_WORLD_THREADS : 0;
 
@@ -223,7 +226,13 @@ static PuglWorld* newWorld(const bool standalone, const Application::WindowSyste
     (void)windowSystem;
    #endif
 
-    return puglNewWorld(type, flags);
+    PuglWorld* const world = puglNewWorld(type, flags);
+   #ifndef DGL_RUNTIME_BACKEND
+    // puglNewWorld says so itself where it has two systems to try
+    if (world == nullptr)
+        d_stderr2("DGL: no display to open a window on");
+   #endif
+    return world;
 }
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -247,13 +256,21 @@ Application::PrivateData::PrivateData(PuglWorld* const nativeWorld, const bool s
       windows(),
       idleCallbacks()
 {
-    DAF_SAFE_ASSERT_RETURN(world != nullptr,);
-
-   #ifdef __EMSCRIPTEN__
-    puglSetWorldString(world, PUGL_CLASS_NAME, "canvas");
-   #else
-    puglSetWorldString(world, PUGL_CLASS_NAME, DAF_MACRO_AS_STRING(DGL_NAMESPACE));
-   #endif
+    if (world != nullptr)
+    {
+       #ifdef __EMSCRIPTEN__
+        puglSetWorldString(world, PUGL_CLASS_NAME, "canvas");
+       #else
+        puglSetWorldString(world, PUGL_CLASS_NAME, DAF_MACRO_AS_STRING(DGL_NAMESPACE));
+       #endif
+    }
+    else if (isStandalone)
+    {
+        for (PrivateData* entry = standaloneWorlds; entry && !waker; entry = entry->nextStandalone)
+            waker = entry->waker;
+        if (!waker)
+            waker.reset(puglNewWaker(), puglFreeWaker);
+    }
 
     if (isStandalone)
     {
@@ -274,8 +291,7 @@ Application::PrivateData::~PrivateData()
     if (isStandalone)
     {
        #if defined(DAF_OS_LINUX) || defined(DAF_OS_MAC)
-        if (world != nullptr)
-            applicationSignals().detach(this);
+        applicationSignals().detach(this);
        #endif
         if (world != nullptr)
             puglSetNativeQuitRequestHandler(world, nullptr, nullptr, false);
@@ -329,6 +345,11 @@ void Application::PrivateData::oneWindowClosed() noexcept
 
 void Application::PrivateData::idle(const uint timeoutInMs)
 {
+   #ifdef DAF_OS_MAC
+    // The callbacks may call Cocoa, and nothing else drains what that leaves on a standalone's thread.
+    const PuglMacPool pool;
+   #endif
+
     const auto running = alive;
     needsTimedIdle = false;
     if (isQuittingInNextCycle.exchange(false))
@@ -346,6 +367,10 @@ void Application::PrivateData::idle(const uint timeoutInMs)
 
         puglUpdate(world, timeoutInSeconds);
     }
+   #ifdef DAF_OS_MAC
+    else if (isStandalone)
+        puglMacRunLoopOnce();
+   #endif
 
     if (*running)
         dispatchQuitRequest();
@@ -353,9 +378,14 @@ void Application::PrivateData::idle(const uint timeoutInMs)
         triggerIdleCallbacks();
 }
 
+bool Application::PrivateData::wake() const noexcept
+{
+    return world != nullptr ? puglWakeWorld(world) : waker != nullptr && puglWake(waker.get());
+}
+
 void Application::PrivateData::exec(const double maximumWait)
 {
-    if (world == nullptr)
+    if (world == nullptr && waker == nullptr)
         return;
 
     static thread_local bool dispatching = false;
@@ -394,19 +424,31 @@ void Application::PrivateData::exec(const double maximumWait)
         if (standaloneWorlds != previousHead)
             continue;
 
+       #ifdef DAF_OS_WINDOWS
+        // This is the only loop of the thread, so that the windows of plug-ins depend on it. What their
+        // messages do can concern any application here. One that another thread sends is not in the queue,
+        // and can end this loop all the same.
+        if (puglWin32DispatchThread() || !*running || isQuitting)
+            continue;
+       #endif
+
         double timeout = maximumWait;
+        PuglWaker* threadWaker = nullptr;
         worlds.clear();
         for (PrivateData* entry = standaloneWorlds; entry; entry = entry->nextStandalone)
         {
             if (entry->isQuitting)
                 continue;
 
-            worlds.push_back(entry->world);
+            if (entry->world != nullptr)
+                worlds.push_back(entry->world);
+            else if (entry->waker != nullptr)
+                threadWaker = entry->waker.get();
             const double next = entry->nextDeadline();
             if (next >= 0.0 && (timeout < 0.0 || next < timeout))
                 timeout = next;
         }
-        puglWaitForWorlds(worlds.data(), worlds.size(), timeout);
+        puglWaitForWorlds(worlds.data(), worlds.size(), threadWaker, timeout);
     }
 }
 
@@ -555,7 +597,7 @@ bool Application::PrivateData::requestQuit()
 
     QuitRequestState state = QuitRequestState::Idle;
     if (quitRequestState.compare_exchange_strong(state, QuitRequestState::Queued) && isStandalone)
-        puglWakeWorld(world);
+        wake();
     return !isQuitting && !isQuittingInNextCycle;
 }
 
@@ -589,7 +631,7 @@ void Application::PrivateData::quit()
     if (! isThisTheMainThread(mainThreadHandle))
     {
         if (!isQuittingInNextCycle.exchange(true))
-            puglWakeWorld(world);
+            wake();
         return;
     }
 
@@ -614,7 +656,8 @@ void Application::PrivateData::quit()
 
 double Application::PrivateData::getTime() const
 {
-    return world != nullptr ? puglGetTime(world) : 0.0;
+    return world != nullptr ? puglGetTime(world)
+                            : std::chrono::duration<double>(Clock::now() - startTime).count();
 }
 
 void Application::PrivateData::setClassName(const char* const name)

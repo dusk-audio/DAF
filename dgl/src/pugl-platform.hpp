@@ -427,6 +427,203 @@ PuglStatus puglSetEmbeddedStacking(PuglView* const view, const bool top)
 }
 
 // --------------------------------------------------------------------------------------------------------------------
+// DGL specific, set the icon of a realized view, given in square sizes of 1 to 1024 pixels, or none to clear it
+
+#ifdef DAF_OS_WINDOWS
+// The window does not own the icons it was given, so the view keeps them until it has others.
+static void puglWin32SetIcons(PuglView* const view, const HICON largeIcon, const HICON smallIcon)
+{
+    PuglInternals* const impl = view->impl;
+
+    SendMessageW(impl->hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(largeIcon));
+    SendMessageW(impl->hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
+
+    puglWinForgetIcons(impl);
+    impl->largeIcon = largeIcon;
+    impl->smallIcon = smallIcon;
+}
+
+// The standard icon sizes, 32 and 16 pixels at a scale of 1. GetSystemMetrics() only knows the main display's.
+static int puglWin32IconSize(const PuglView* const view, const int size)
+{
+    return static_cast<int>(size * (std::max)(1.0, view->impl->scaleFactor) + 0.5);
+}
+
+static HICON puglWin32CreateIcon(const DGL_NAMESPACE::WindowIcon& source)
+{
+    const int width  = static_cast<int>(source.width);
+    const int height = static_cast<int>(source.height);
+
+    BITMAPV5HEADER header = {};
+    header.bV5Size        = sizeof(header);
+    header.bV5Width       = width;
+    header.bV5Height      = -height; // the first row is the top one
+    header.bV5Planes      = 1;
+    header.bV5BitCount    = 32;
+    header.bV5Compression = BI_BITFIELDS;
+    header.bV5RedMask     = 0x00FF0000;
+    header.bV5GreenMask   = 0x0000FF00;
+    header.bV5BlueMask    = 0x000000FF;
+    header.bV5AlphaMask   = 0xFF000000;
+
+    void* bits = nullptr;
+    const HBITMAP color = CreateDIBSection(nullptr, reinterpret_cast<const BITMAPINFO*>(&header), DIB_RGB_COLORS,
+                                           &bits, nullptr, 0);
+    if (color == nullptr)
+        return nullptr;
+
+    uint32_t* target = static_cast<uint32_t*>(bits);
+    const uchar* pixel = source.pixels;
+    for (size_t i = static_cast<size_t>(source.width) * source.height; i > 0; --i, pixel += 4)
+        *target++ = static_cast<uint32_t>(pixel[3]) << 24 | static_cast<uint32_t>(pixel[0]) << 16
+                  | static_cast<uint32_t>(pixel[1]) << 8 | pixel[2];
+
+    // Not everything that draws an icon looks at its alpha channel, so it also has a mask, with a bit for each pixel
+    // that is transparent. The rows are padded to 16 bits.
+    const size_t maskRow = (source.width + 15) / 16 * 2;
+    std::vector<uchar> maskBits(maskRow * source.height, 0);
+    for (size_t y = 0; y < source.height; ++y)
+    {
+        for (size_t x = 0; x < source.width; ++x)
+        {
+            uchar& group = maskBits[y * maskRow + x / 8];
+            if (source.pixels[(y * source.width + x) * 4 + 3] == 0)
+                group = static_cast<uchar>(group | 0x80 >> (x % 8));
+        }
+    }
+    const HBITMAP mask = CreateBitmap(width, height, 1, 1, maskBits.data());
+
+    ICONINFO info = {};
+    info.fIcon    = TRUE;
+    info.hbmMask  = mask;
+    info.hbmColor = color;
+    const HICON icon = mask != nullptr ? CreateIconIndirect(&info) : nullptr;
+
+    if (mask != nullptr)
+        DeleteObject(mask);
+    DeleteObject(color);
+    return icon;
+}
+
+// The smallest size that is not smaller than wanted, or else the largest one. Windows scales it.
+static const DGL_NAMESPACE::WindowIcon& puglWin32PickIcon(const DGL_NAMESPACE::WindowIcon* const sizes,
+                                                         const size_t count, const int wanted)
+{
+    size_t best = 0;
+    for (size_t i = 1; i < count; ++i)
+    {
+        const bool bestFits = static_cast<int>(sizes[best].width) >= wanted;
+        const bool thisFits = static_cast<int>(sizes[i].width) >= wanted;
+        if (bestFits != thisFits ? thisFits
+                                 : thisFits ? sizes[i].width < sizes[best].width
+                                            : sizes[i].width > sizes[best].width)
+            best = i;
+    }
+    return sizes[best];
+}
+
+PuglStatus puglWin32SetIconFromExecutable(PuglView* const view, const uint id)
+{
+    if (view->parent)
+        return PUGL_UNSUPPORTED;
+    if (!view->impl->hwnd)
+        return PUGL_FAILURE;
+
+    const HINSTANCE module = GetModuleHandleW(nullptr);
+    const int largeSize = puglWin32IconSize(view, 32);
+    const int smallSize = puglWin32IconSize(view, 16);
+    const HICON largeIcon = static_cast<HICON>(LoadImageW(module, MAKEINTRESOURCEW(id), IMAGE_ICON,
+                                                          largeSize, largeSize, LR_DEFAULTCOLOR));
+    const HICON smallIcon = static_cast<HICON>(LoadImageW(module, MAKEINTRESOURCEW(id), IMAGE_ICON,
+                                                          smallSize, smallSize, LR_DEFAULTCOLOR));
+    if (largeIcon == nullptr && smallIcon == nullptr)
+        return PUGL_FAILURE;
+
+    puglWin32SetIcons(view, largeIcon, smallIcon);
+    return PUGL_SUCCESS;
+}
+#endif
+
+PuglStatus puglSetIcon(PuglView* const view, const DGL_NAMESPACE::WindowIcon* const sizes, const size_t count)
+{
+    if (view->parent)
+        return PUGL_UNSUPPORTED;
+
+   #if defined(DAF_OS_WINDOWS)
+    if (!view->impl->hwnd)
+        return PUGL_FAILURE;
+
+    HICON largeIcon = nullptr;
+    HICON smallIcon = nullptr;
+    if (count != 0)
+    {
+        largeIcon = puglWin32CreateIcon(puglWin32PickIcon(sizes, count, puglWin32IconSize(view, 32)));
+        smallIcon = puglWin32CreateIcon(puglWin32PickIcon(sizes, count, puglWin32IconSize(view, 16)));
+        if (largeIcon == nullptr || smallIcon == nullptr)
+        {
+            if (largeIcon != nullptr)
+                DestroyIcon(largeIcon);
+            if (smallIcon != nullptr)
+                DestroyIcon(smallIcon);
+            return PUGL_FAILURE;
+        }
+    }
+    puglWin32SetIcons(view, largeIcon, smallIcon);
+    return PUGL_SUCCESS;
+   #elif defined(DGL_PUGL_X11)
+    if (!view->impl->win)
+        return PUGL_FAILURE;
+
+    Display* const display = view->world->impl->display;
+    const Atom property = XInternAtom(display, "_NET_WM_ICON", False);
+
+    // A property has to fit in one request, or the server answers with an error. Every server takes one
+    // of 256 KiB, nearly all of them 16 MiB. The largest sizes are the ones to leave out.
+    std::vector<const DGL_NAMESPACE::WindowIcon*> order;
+    for (size_t i = 0; i < count; ++i)
+        order.push_back(&sizes[i]);
+    std::sort(order.begin(), order.end(),
+              [](const DGL_NAMESPACE::WindowIcon* const a, const DGL_NAMESPACE::WindowIcon* const b) {
+                  return a->width < b->width;
+              });
+
+    const long extendedLimit = XExtendedMaxRequestSize(display);
+    const size_t limit = static_cast<size_t>(extendedLimit != 0 ? extendedLimit : XMaxRequestSize(display)) - 16;
+
+    // Xlib takes 32 bit items as longs, whatever the size of a long is
+    std::vector<ulong> data;
+    for (size_t i = 0; i < order.size(); ++i)
+    {
+        const size_t pixels = static_cast<size_t>(order[i]->width) * order[i]->height;
+        if (data.size() + 2 + pixels > limit)
+            break;
+
+        data.push_back(order[i]->width);
+        data.push_back(order[i]->height);
+        const uchar* pixel = order[i]->pixels;
+        for (size_t p = 0; p < pixels; ++p, pixel += 4)
+            data.push_back(static_cast<ulong>(pixel[3]) << 24 | static_cast<ulong>(pixel[0]) << 16
+                           | static_cast<ulong>(pixel[1]) << 8 | pixel[2]);
+    }
+
+    if (data.empty())
+        XDeleteProperty(display, view->impl->win, property);
+    else
+        XChangeProperty(display, view->impl->win, property, XA_CARDINAL, 32, PropModeReplace,
+                        reinterpret_cast<const uchar*>(data.data()), static_cast<int>(data.size()));
+    XFlush(display);
+    return data.empty() && count != 0 ? PUGL_FAILURE : PUGL_SUCCESS;
+   #elif defined(DGL_PUGL_WAYLAND)
+    return puglWaylandSetIcon(view, sizes, count);
+   #else
+    // macOS shows the icon of the application, and the other systems have none
+    (void)sizes;
+    (void)count;
+    return PUGL_UNSUPPORTED;
+   #endif
+}
+
+// --------------------------------------------------------------------------------------------------------------------
 // Apply the minimum, maximum and fixed aspect together
 
 PuglStatus puglSetGeometryConstraints(PuglView* const view, const uint width, const uint height, const bool aspect,
@@ -843,27 +1040,32 @@ void puglX11ForwardKeyToParent(const PuglView* const view,
 }
 
 // --------------------------------------------------------------------------------------------------------------------
+// X11 specific, set the icon that DGL was built with
+
+void puglX11SetBuildIcon(const PuglView* const view)
+{
+   #if defined(DGL_X11_WINDOW_ICON_NAME) && defined(DGL_X11_WINDOW_ICON_SIZE)
+    Display* const display = view->world->impl->display;
+    XChangeProperty(display,
+                    view->impl->win,
+                    XInternAtom(display, "_NET_WM_ICON", False),
+                    XA_CARDINAL,
+                    32,
+                    PropModeReplace,
+                    reinterpret_cast<const uchar*>(DGL_X11_WINDOW_ICON_NAME),
+                    DGL_X11_WINDOW_ICON_SIZE);
+   #else
+    (void)view;
+   #endif
+}
+
+// --------------------------------------------------------------------------------------------------------------------
 // X11 specific, set dialog window type
 
 void puglX11SetWindowType(const PuglView* const view, const bool isStandalone)
 {
     const PuglInternals* const impl    = view->impl;
     Display*             const display = view->world->impl->display;
-
-   #if defined(DGL_X11_WINDOW_ICON_NAME) && defined(DGL_X11_WINDOW_ICON_SIZE)
-    if (isStandalone)
-    {
-        const Atom NET_WM_ICON = XInternAtom(display, "_NET_WM_ICON", False);
-        XChangeProperty(display,
-                        impl->win,
-                        NET_WM_ICON,
-                        XA_CARDINAL,
-                        32,
-                        PropModeReplace,
-                        reinterpret_cast<const uchar*>(DGL_X11_WINDOW_ICON_NAME),
-                        DGL_X11_WINDOW_ICON_SIZE);
-    }
-   #endif
 
     const Atom NET_WM_WINDOW_TYPE = XInternAtom(display, "_NET_WM_WINDOW_TYPE", False);
 

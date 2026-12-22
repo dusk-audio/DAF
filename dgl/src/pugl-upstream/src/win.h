@@ -46,6 +46,8 @@ struct PuglInternalsImpl {
   PuglSurface*    surface;
   PuglWinDropTarget* drop; // DGL: null until the view first accepts file drops
   PuglWinFrameClock* frameClock;
+  HICON           largeIcon; // DGL: the icons set on the window, which does not own them
+  HICON           smallIcon;
   double          scaleFactor;
   wchar_t         highSurrogate;
   bool            imeComposing;

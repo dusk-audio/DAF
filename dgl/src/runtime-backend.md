@@ -140,8 +140,9 @@ names the other one. The request is final: where that backend cannot be used, no
 message says why, as for a forced `DAF_WINDOW_BACKEND`. A Wayland request with neither `WAYLAND_DISPLAY`
 nor `WAYLAND_SOCKET` set lets libwayland try `wayland-0`, as a forced Wayland does. A single-backend
 build refuses a request for the backend it does not have; `Application::getWindowSystem` reports where
-the windows open, `kWindowSystemAuto` when nowhere. A standalone web view UI asks for X11 this way, see
-below. Otherwise:
+the windows open, `kWindowSystemNone` when nowhere. A standalone web view UI asks for X11 this way, see
+below. An application that asks for `kWindowSystemNone` gets no world at all, only an event loop.
+Otherwise:
 
 1. For a program, `DAF_WINDOW_BACKEND=x11` or `DAF_WINDOW_BACKEND=wayland` forces that backend. If
    it cannot be used, world creation fails with a message saying so. Any other value is reported and
@@ -164,7 +165,7 @@ below. Otherwise:
    above), and `create()` makes sure that works first, failing where it does not so that the host
    can pick X11 instead.
 4. With nothing left, `puglNewWorld` prints the `WAYLAND_DISPLAY`, `WAYLAND_SOCKET` and `DISPLAY` it
-   saw and returns null.
+   saw and returns null. The application still has its event loop, as if it had asked for none.
 
 `WAYLAND_SOCKET` hands the process one connection, and libwayland takes it over on the first
 connect, unsetting the variable. So the first world that tries Wayland owns that connection, and

@@ -19,6 +19,7 @@
 
 #include "../Base.hpp"
 #include "../WaylandInput.hpp"
+#include "../WindowIcon.hpp"
 #include "PuglDisplayInfo.hpp"
 
 // we will include all header files used in pugl.h in their C++ friendly form, then pugl stuff in custom namespace
@@ -65,7 +66,15 @@ START_NAMESPACE_DGL
 std::vector<DGL_NAMESPACE::PuglDisplayInfo> puglGetDisplays(const PuglWorld* world);
 uint64_t puglGetDisplayRevision(const PuglWorld* world) noexcept;
 bool puglWakeWorld(const PuglWorld* world) noexcept;
-void puglWaitForWorlds(PuglWorld* const* worlds, size_t count, double timeout);
+
+// Wakes puglWaitForWorlds on the thread that made it, for applications without a world.
+struct PuglWaker;
+PuglWaker* puglNewWaker();
+void puglFreeWaker(PuglWaker* waker);
+bool puglWake(const PuglWaker* waker) noexcept;
+
+// Either the worlds or the waker can be missing.
+void puglWaitForWorlds(PuglWorld* const* worlds, size_t count, PuglWaker* waker, double timeout);
 bool puglSetFrameCallbackEnabled(PuglView* view, bool enabled);
 bool puglTakeFrame(PuglView* view, double& time, double& refreshRate);
 void puglSetTextInput(PuglView* view, bool enabled, PuglRect cursor);
@@ -132,6 +141,10 @@ void puglRaiseWindow(PuglView* view);
 // its own world made on the same parent, and the order takes effect when the parent is next committed.
 PuglStatus puglSetEmbeddedStacking(PuglView* view, bool top);
 
+// DGL specific, set the icon of a realized view, given in square sizes of 1 to 1024 pixels, or none to clear it
+// PUGL_UNSUPPORTED for an embedded view, and wherever a window has no icon of its own.
+PuglStatus puglSetIcon(PuglView* view, const DGL_NAMESPACE::WindowIcon* sizes, size_t count);
+
 // Apply the minimum, maximum and fixed aspect together, with a zero maximum clearing the limit.
 PuglStatus puglSetGeometryConstraints(PuglView* view, uint width, uint height, bool aspect,
                                       uint maximumWidth, uint maximumHeight, bool scaleWithOutput);
@@ -166,6 +179,22 @@ PuglStatus puglMacOSRemoveChildWindow(PuglView* view, PuglView* child);
 // macOS specific, center view based on parent coordinates (if there is one)
 void puglMacOSShowCentered(PuglView* view);
 
+// macOS specific, serve what is ready on this thread's run loop, as puglUpdate does where there is a world
+void puglMacRunLoopOnce();
+
+// macOS specific, an autorelease pool for as long as it lives
+class PuglMacPool
+{
+public:
+    PuglMacPool();
+    ~PuglMacPool();
+
+private:
+    void* const pool;
+    PuglMacPool(const PuglMacPool&) = delete;
+    PuglMacPool& operator=(const PuglMacPool&) = delete;
+};
+
 #elif defined(DAF_OS_WASM)
 
 // nothing here yet
@@ -175,8 +204,16 @@ void puglMacOSShowCentered(PuglView* view);
 // win32 specific, call ShowWindow with SW_RESTORE
 void puglWin32RestoreWindow(PuglView* view);
 
+// win32 specific, set the icon of a realized view from an icon resource of this process's executable
+PuglStatus puglWin32SetIconFromExecutable(PuglView* view, uint id);
+
 // win32 specific, center view based on parent coordinates (if there is one)
 void puglWin32ShowCentered(PuglView* view);
+
+// win32 specific, dispatch what is queued for this thread, whichever window it is for, and return whether
+// there was anything
+// For the loop of a program. The thread of a module belongs to its host.
+bool puglWin32DispatchThread();
 
 // win32 specific, whether this thread is sending a key some view declined on to its host right now
 // A host that hands such a key back through the plugin format (IPlugView::onKeyDown, effEditKeyDown)
@@ -257,6 +294,9 @@ PuglWorld* puglNewWorldOnSystem(PuglWorldType type, PuglWorldFlags flags, bool x
 
 // X11 specific, update world without triggering exposure events
 PuglStatus puglX11UpdateWithoutExposures(PuglWorld* world);
+
+// X11 specific, set the icon that DGL was built with, see X11_WINDOW_ICON_NAME in Makefile.base.mk
+void puglX11SetBuildIcon(const PuglView* view);
 
 // X11 specific, set dialog window type
 void puglX11SetWindowType(const PuglView* view, bool isStandalone);

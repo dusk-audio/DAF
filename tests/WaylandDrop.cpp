@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Dusk Audio
 // SPDX-License-Identifier: ISC
 
-// File drops and activation against a stand-in compositor on a socket pair supplied through
+// File drops, activation and window icons against a stand-in compositor on a socket pair supplied through
 // WAYLAND_SOCKET. It speaks the wire protocol, including file descriptors and delayed token replies,
 // so the test needs no compositor and links no Wayland library in a DGL_BACKEND=both build.
 
@@ -21,6 +21,7 @@
 
 #include <dirent.h>
 #include <poll.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -63,6 +64,13 @@ public:
     bool withOutput = false;
     bool withActivation = false;
     bool withInput = false;
+    bool withIcons = false;
+
+    // a size of an icon, as the pixels are found in shared memory: premultiplied ARGB
+    struct Picture {
+        int width, height;
+        std::vector<uint32_t> pixels;
+    };
 
     bool start()
     {
@@ -89,6 +97,32 @@ public:
         for (size_t i = 0; i < requests.size(); ++i)
             if (requests[i].fd >= 0)
                 close(requests[i].fd);
+        for (std::map<uint32_t, int>::const_iterator it = pools.begin(); it != pools.end(); ++it)
+            close(it->second);
+    }
+
+    // the icon the surface's toplevel shows, as of its last commit
+    std::vector<Picture> iconOf(const uint32_t surfaceId)
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        return shownIcons[surfaceId];
+    }
+
+    // icons and buffers the client has not destroyed
+    size_t iconObjects()
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        size_t count = 0;
+        for (std::map<uint32_t, std::string>::const_iterator it = objects.begin(); it != objects.end(); ++it)
+            count += it->second == "xdg_toplevel_icon_v1" || it->second == "wl_buffer" || it->second == "wl_shm_pool";
+        return count;
+    }
+
+    // what a compositor would have ended the connection for
+    std::string iconError()
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        return error;
     }
 
     uint32_t surface(const size_t index)
@@ -244,6 +278,24 @@ private:
     std::vector<uint32_t> tokens;
     uint32_t dataDevice = 0;
     uint32_t output = 0;
+
+    struct Buffer {
+        uint32_t pool;
+        int offset, width, height, stride;
+        uint32_t format;
+    };
+    struct Icon {
+        std::vector<uint32_t> buffers;
+        bool assigned;
+    };
+    std::map<uint32_t, int> pools; // shared memory, by wl_shm_pool
+    std::map<uint32_t, Buffer> buffers;
+    std::map<uint32_t, Icon> icons;
+    std::map<uint32_t, uint32_t> surfaceOf; // xdg_surface and xdg_toplevel to wl_surface
+    std::map<uint32_t, std::vector<Picture> > pendingIcons, shownIcons; // by wl_surface
+    std::map<uint32_t, bool> unmapping, unmapped; // surfaces with a null buffer attached, and then committed
+    std::string error;
+
     uint32_t nextOffer = 0xff000000U;
     uint32_t nextSerial = 100;
 
@@ -376,6 +428,11 @@ private:
                     global(first, 5, "wl_output", 2);
                 if (withActivation)
                     global(first, 6, "xdg_activation_v1", 1);
+                if (withIcons)
+                {
+                    global(first, 7, "wl_shm", 1);
+                    global(first, 8, "xdg_toplevel_icon_manager_v1", 1);
+                }
             }
         }
         else if (interface == "wl_registry" && opcode == 0)
@@ -394,6 +451,11 @@ private:
             else if (name == "xdg_activation_v1")
             {
                 activation = id;
+            }
+            else if (name == "xdg_toplevel_icon_manager_v1")
+            {
+                post(id, 0, { 48 }); // icon_size
+                post(id, 1, {});     // done
             }
             else if (name == "wl_output")
             {
@@ -441,22 +503,46 @@ private:
             if (opcode == 0)
                 surfaces.push_back(first);
         }
+        else if (interface == "wl_surface" && opcode == 1)
+        {
+            unmapping[object] = first == 0;
+        }
         else if (interface == "wl_surface" && opcode == 3)
         {
             objects[first] = "wl_callback"; // a frame callback, never answered
         }
+        else if (interface == "wl_surface" && opcode == 6)
+        {
+            // xdg-shell takes a toplevel's attributes away when its surface is unmapped, and configures it
+            // again at the next commit
+            if (unmapping[object])
+                pendingIcons[object].clear();
+            else if (unmapped[object] && withIcons)
+                configure(object);
+            unmapped[object] = unmapping[object];
+            unmapping[object] = false;
+            shownIcons[object] = pendingIcons[object];
+        }
+        else if (interface == "wl_shm" || interface == "wl_shm_pool" || interface == "wl_buffer"
+                 || interface == "xdg_toplevel_icon_manager_v1" || interface == "xdg_toplevel_icon_v1")
+        {
+            handleIcon(interface, object, opcode, args);
+        }
         else if (interface == "xdg_wm_base")
         {
             if (opcode == 2)
+            {
                 objects[first] = "xdg_surface";
+                surfaceOf[first] = args.size() > 1 ? args[1] : 0;
+            }
             else if (opcode == 1)
                 objects[first] = "xdg_positioner";
         }
         else if (interface == "xdg_surface" && opcode == 1)
         {
             objects[first] = "xdg_toplevel";
-            post(first, 0, { 0, 0, 0 });       // xdg_toplevel.configure: any size, no states
-            post(object, 0, { nextSerial++ }); // xdg_surface.configure
+            surfaceOf[first] = surfaceOf[object];
+            configure(surfaceOf[object]);
         }
         else if (interface == "wl_data_device_manager")
         {
@@ -495,6 +581,104 @@ private:
 
             requests.push_back(request);
         }
+    }
+
+    void configure(const uint32_t surfaceId)
+    {
+        uint32_t shell = 0, toplevel = 0;
+        for (std::map<uint32_t, uint32_t>::const_iterator it = surfaceOf.begin(); it != surfaceOf.end(); ++it)
+            if (it->second == surfaceId)
+                (objects[it->first] == "xdg_toplevel" ? toplevel : shell) = it->first;
+
+        post(toplevel, 0, { 0, 0, 0 });   // xdg_toplevel.configure: any size, no states
+        post(shell, 0, { nextSerial++ }); // xdg_surface.configure
+    }
+
+    void handleIcon(const std::string& interface, const uint32_t object, const uint16_t opcode,
+                    const std::vector<uint32_t>& args)
+    {
+        const uint32_t first = args.empty() ? 0 : args[0];
+
+        if (interface == "wl_shm" && opcode == 0 && ! fds.empty())
+        {
+            objects[first] = "wl_shm_pool";
+            pools[first] = fds.front();
+            fds.erase(fds.begin());
+        }
+        else if (interface == "wl_shm_pool" && opcode == 0 && args.size() == 6)
+        {
+            objects[first] = "wl_buffer";
+            const Buffer buffer = { object, static_cast<int>(args[1]), static_cast<int>(args[2]),
+                                    static_cast<int>(args[3]), static_cast<int>(args[4]), args[5] };
+            buffers[first] = buffer;
+        }
+        else if (interface == "wl_shm_pool" && opcode == 1)
+        {
+            objects.erase(object); // its memory lives on with the buffers
+        }
+        else if (interface == "wl_buffer" && opcode == 0)
+        {
+            for (std::map<uint32_t, Icon>::const_iterator it = icons.begin(); it != icons.end(); ++it)
+                for (size_t i = 0; i < it->second.buffers.size(); ++i)
+                    if (it->second.buffers[i] == object)
+                        error = "a buffer was destroyed before its icon";
+            objects.erase(object);
+        }
+        else if (interface == "xdg_toplevel_icon_manager_v1" && opcode == 1)
+        {
+            objects[first] = "xdg_toplevel_icon_v1";
+            icons[first].assigned = false;
+        }
+        else if (interface == "xdg_toplevel_icon_manager_v1" && opcode == 2 && args.size() == 2)
+        {
+            std::vector<Picture>& pictures(pendingIcons[surfaceOf[first]]);
+            pictures.clear();
+            if (args[1] == 0)
+                return;
+
+            Icon& icon(icons[args[1]]);
+            icon.assigned = true;
+            for (size_t i = 0; i < icon.buffers.size(); ++i)
+                pictures.push_back(picture(buffers[icon.buffers[i]]));
+        }
+        else if (interface == "xdg_toplevel_icon_v1" && opcode == 0)
+        {
+            icons.erase(object);
+            objects.erase(object);
+        }
+        else if (interface == "xdg_toplevel_icon_v1" && opcode == 2 && args.size() == 2)
+        {
+            const Buffer& buffer(buffers[first]);
+            if (icons[object].assigned)
+                error = "an icon was changed after it was assigned";
+            if (buffer.width != buffer.height || buffer.format != 0 || args[1] != 1)
+                error = "a buffer cannot be an icon";
+            icons[object].buffers.push_back(first);
+        }
+    }
+
+    Picture picture(const Buffer& buffer)
+    {
+        Picture result = { buffer.width, buffer.height, {} };
+        const size_t length = static_cast<size_t>(buffer.offset) + static_cast<size_t>(buffer.stride) * buffer.height;
+        void* const memory = mmap(nullptr, length, PROT_READ, MAP_SHARED, pools[buffer.pool], 0);
+        if (memory == MAP_FAILED)
+        {
+            error = "the shared memory cannot be mapped";
+            return result;
+        }
+        for (int y = 0; y < buffer.height; ++y)
+        {
+            const uint8_t* const row = static_cast<const uint8_t*>(memory) + buffer.offset + y * buffer.stride;
+            for (int x = 0; x < buffer.width; ++x)
+            {
+                uint32_t pixel;
+                std::memcpy(&pixel, row + x * 4, sizeof(pixel));
+                result.pixels.push_back(pixel);
+            }
+        }
+        munmap(memory, length);
+        return result;
     }
 };
 
@@ -1199,6 +1383,147 @@ static void testActivationAvailability(const bool module)
     unsetenv("XDG_ACTIVATION_TOKEN");
 }
 
+// --------------------------------------------------------------------------------------------------------------------
+// window icons
+
+static std::vector<uchar> iconPixels(const uint size, const uchar red)
+{
+    std::vector<uchar> pixels(size * size * 4);
+    for (uint i = 0; i < size * size; ++i)
+    {
+        pixels[i * 4 + 0] = red;
+        pixels[i * 4 + 1] = static_cast<uchar>(i % size);
+        pixels[i * 4 + 2] = static_cast<uchar>(i / size);
+        pixels[i * 4 + 3] = static_cast<uchar>(i % 256);
+    }
+    return pixels;
+}
+
+static bool isPicture(const StandIn::Picture& found, const uint size, const std::vector<uchar>& pixels)
+{
+    if (found.width != static_cast<int>(size) || found.height != static_cast<int>(size)
+        || found.pixels.size() * 4 != pixels.size())
+        return false;
+    for (uint i = 0; i < size * size; ++i)
+    {
+        const double alpha = pixels[i * 4 + 3];
+        const uint32_t expected = static_cast<uint32_t>(alpha) << 24
+                                | static_cast<uint32_t>(std::lround(pixels[i * 4 + 0] * alpha / 255.0)) << 16
+                                | static_cast<uint32_t>(std::lround(pixels[i * 4 + 1] * alpha / 255.0)) << 8
+                                | static_cast<uint32_t>(std::lround(pixels[i * 4 + 2] * alpha / 255.0));
+        if (found.pixels[i] != expected)
+            return false;
+    }
+    return true;
+}
+
+// The end of a frame, as in a backend that draws. The stub backend in this test commits nothing.
+static void commitFrame(PuglView* const view)
+{
+   #ifdef DGL_RUNTIME_BACKEND
+    pugl_wl::puglWaylandApplyGeometry(asWayland(view));
+   #else
+    puglWaylandApplyGeometry(view);
+   #endif
+    wl_surface_commit(reinterpret_cast<wl_surface*>(puglGetNativeView(view)));
+}
+
+static void testIcon()
+{
+    StandIn compositor;
+    compositor.withIcons = true;
+    check(compositor.start(), "the stand-in with icons starts");
+
+    PuglWorld* const world = openWorld(compositor);
+    check(world != nullptr, "a world opens on it");
+    if (world == nullptr)
+        return compositor.stop();
+
+    PuglView* const view = makeView(world, false);
+    PuglView* const other = makeView(world, false);
+    check(view != nullptr && other != nullptr, "two views");
+    check(pump(world, [&] { return compositor.surface(1) != 0; }), "both have surfaces");
+    const uint32_t surface = compositor.surface(0), otherSurface = compositor.surface(1);
+
+    const std::vector<uchar> small(iconPixels(16, 200)), large(iconPixels(40, 90));
+    const WindowIcon sizes[] = { { 16, 16, small.data() }, { 40, 40, large.data() } };
+
+    // before the window is shown
+    check(puglSetIcon(view, sizes, 2) == PUGL_SUCCESS, "a window takes an icon before it is shown");
+    puglShow(view, PUGL_SHOW_PASSIVE);
+    puglShow(other, PUGL_SHOW_PASSIVE);
+    settle(world);
+    check(compositor.iconOf(surface).empty(), "which waits for the first frame");
+    commitFrame(view);
+    commitFrame(other);
+    check(pump(world, [&] { return compositor.iconOf(surface).size() == 2; }), "and is shown with both sizes");
+    std::vector<StandIn::Picture> shown(compositor.iconOf(surface));
+    check(shown.size() == 2 && isPicture(shown[0], 16, small) && isPicture(shown[1], 40, large),
+          "with the colours multiplied by alpha");
+    check(compositor.iconOf(otherSurface).empty(), "the other window has none");
+    settle(world);
+
+    // a window that draws nothing new shows a changed icon all the same
+    check(puglSetIcon(view, sizes + 1, 1) == PUGL_SUCCESS, "the icon changes while the window is open");
+    check(pump(world, [&] { return compositor.iconOf(surface).size() == 1; }), "without waiting for the next frame");
+    shown = compositor.iconOf(surface);
+    check(shown.size() == 1 && isPicture(shown[0], 40, large), "to the size it was given");
+
+    // but while the window has a new size, that and the icon wait for the frame that is drawn in it
+    check(puglSetSizeHint(view, PUGL_CURRENT_SIZE, 300, 150) == PUGL_SUCCESS, "the window gets another size");
+    check(puglSetIcon(view, sizes, 2) == PUGL_SUCCESS, "and another icon");
+    settle(world);
+    check(compositor.iconOf(surface).size() == 1, "which does not show the size too early");
+    commitFrame(view);
+    check(pump(world, [&] { return compositor.iconOf(surface).size() == 2; }), "but comes with it");
+    settle(world);
+
+    // the icon has to be set again on a window that was hidden
+    puglHide(view);
+    check(pump(world, [&] { return compositor.iconOf(surface).empty(); }), "a hidden window loses its icon");
+    puglShow(view, PUGL_SHOW_PASSIVE);
+    check(pump(world, [&] { return compositor.iconOf(surface).size() == 2; }), "and has it back when it is shown again");
+
+    settle(world);
+    commitFrame(view);
+
+    check(puglSetIcon(view, nullptr, 0) == PUGL_SUCCESS, "no sizes take the icon away");
+    check(pump(world, [&] { return compositor.iconOf(surface).empty(); }), "at once");
+    check(pump(world, [&] { return compositor.iconObjects() == 0; }), "and nothing of it is left");
+
+    check(puglSetIcon(view, sizes, 2) == PUGL_SUCCESS && puglSetIcon(other, sizes, 1) == PUGL_SUCCESS,
+          "both windows take an icon");
+    settle(world);
+    check(compositor.iconObjects() == 5, "each has its own");
+    puglFreeView(view);
+    check(pump(world, [&] { return compositor.iconObjects() == 2; }), "which goes with the window");
+    puglFreeView(other);
+    check(pump(world, [&] { return compositor.iconObjects() == 0; }), "every time");
+    check(compositor.iconError().empty(), compositor.iconError().c_str());
+
+    puglFreeWorld(world);
+    compositor.stop();
+}
+
+static void testIconAvailability()
+{
+    StandIn compositor;
+    check(compositor.start(), "the stand-in without icons starts");
+    PuglWorld* const world = openWorld(compositor);
+    check(world != nullptr, "a world opens on it");
+    if (world == nullptr)
+        return compositor.stop();
+
+    PuglView* const view = makeView(world, false);
+    const std::vector<uchar> pixels(iconPixels(16, 1));
+    const WindowIcon size = { 16, 16, pixels.data() };
+    check(puglSetIcon(view, &size, 1) == PUGL_UNSUPPORTED && puglSetIcon(view, nullptr, 0) == PUGL_UNSUPPORTED,
+          "a compositor without the protocol shows no window icons");
+    puglFreeView(view);
+    puglFreeWorld(world);
+    compositor.stop();
+}
+
 int main()
 {
     // the stand-in writes into pipes whose reader may have gone
@@ -1213,6 +1538,8 @@ int main()
     testIncomingActivation();
     testActivationAvailability(false);
     testActivationAvailability(true);
+    testIcon();
+    testIconAvailability();
 
     check(openDescriptors() == before, "no descriptor is left open");
 

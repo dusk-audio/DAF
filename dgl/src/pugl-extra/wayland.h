@@ -214,6 +214,7 @@ struct PuglWorldInternalsImpl {
   struct zxdg_decoration_manager_v1*     decorationManager;
   struct zxdg_exporter_v2*               exporter;
   struct xdg_activation_v1*              activation;
+  struct xdg_toplevel_icon_manager_v1*   iconManager;
 
   // Cursor theme, loaded lazily on the first puglSetCursor() that needs it
   struct wl_cursor_theme* cursorTheme;
@@ -314,6 +315,12 @@ struct PuglInternalsImpl {
      has no window ids. */
   struct zxdg_exported_v2* exported;
   char*                    exportedHandle;
+
+  /* The icon puglWaylandSetIcon() made.  It outlives the toplevel, since puglShow() sets it on the
+     next one, and its buffers have to live for as long as the icon object does. */
+  struct xdg_toplevel_icon_v1* icon;
+  struct wl_buffer**           iconBuffers;
+  size_t                       numIconBuffers;
 
   /// Private data of the graphics backend (see wayland_gl.c / wayland_cairo.c)
   PuglSurface* surface;

@@ -219,7 +219,7 @@ Window::PrivateData::PrivateData(Application& a, Window* const s,
       view(puglNewViewWithParentWindow(appData->world, parentWindowHandle)),
       topLevelWidgets(),
       isClosed(parentWindowHandle == 0),
-      isVisible(parentWindowHandle != 0),
+      isVisible(parentWindowHandle != 0 && view != nullptr),
       isEmbed(parentWindowHandle != 0),
       followsPuglScaleFactor(d_isZero(scale)),
       usesScheduledRepaints(false),
@@ -435,7 +435,12 @@ void Window::PrivateData::show()
     DGL_DBG("Window show called\n");
 
     if (view == nullptr)
+    {
+        // It counts as closed right away, or a program would wait for windows that nobody can close.
+        appData->oneWindowShown();
+        appData->oneWindowClosed();
         return;
+    }
 
     if (isClosed)
     {
@@ -624,7 +629,8 @@ void Window::PrivateData::setResizable(const bool resizable)
 
     DGL_DBG("Window setResizable called\n");
 
-    puglSetResizable(view, resizable);
+    if (view != nullptr)
+        puglSetResizable(view, resizable);
 }
 
 static uint scaleSizeLimit(const uint limit, const double factor) noexcept
@@ -864,6 +870,9 @@ bool Window::PrivateData::openFileBrowser(const FileBrowserOptions& options)
 
     FileBrowserOptions options2 = options;
 
+    if (view == nullptr)
+        return false;
+
     if (options2.title == nullptr)
         options2.title = puglGetViewString(view, PUGL_WINDOW_TITLE);
 
@@ -891,6 +900,9 @@ bool Window::PrivateData::openFileBrowser(const FileBrowserOptions& options)
 
 bool Window::PrivateData::createWebView(const char* const url, const DGL_NAMESPACE::WebViewOptions& options)
 {
+    if (view == nullptr)
+        return false;
+
     if (webViewHandle != nullptr)
     {
         webViewDestroy(webViewHandle);
@@ -926,6 +938,41 @@ bool Window::PrivateData::createWebView(const char* const url, const DGL_NAMESPA
 #endif // DGL_USE_WEB_VIEW
 
 // -----------------------------------------------------------------------
+// icon
+
+// A program can set the icon while its static objects are constructed, before any of this file's would be.
+Window::PrivateData::DefaultIcon& Window::PrivateData::getDefaultIcon()
+{
+    static DefaultIcon icon;
+    return icon;
+}
+
+void Window::PrivateData::applyDefaultIcon()
+{
+    const DefaultIcon& icon(getDefaultIcon());
+
+    if (! icon.sizes.empty())
+    {
+        puglSetIcon(view, icon.sizes.data(), icon.sizes.size());
+        return;
+    }
+
+    // the icon a standalone program was built with, which a plugin in a host has no claim to
+    if (! appData->isStandalone)
+        return;
+
+   #if defined(DAF_OS_WINDOWS)
+   # ifndef DGL_WINDOWS_ICON_ID
+   #  define DGL_WINDOWS_ICON_ID 1
+   # endif
+    puglWin32SetIconFromExecutable(view, DGL_WINDOWS_ICON_ID);
+   #elif defined(DGL_USING_X11)
+    if (DGL_VIEW_IS_X11(view))
+        puglX11SetBuildIcon(view);
+   #endif
+}
+
+// -----------------------------------------------------------------------
 // modal handling
 
 void Window::PrivateData::startModal()
@@ -933,19 +980,24 @@ void Window::PrivateData::startModal()
     DGL_DBG("Window modal loop starting...");
     DAF_SAFE_ASSERT_RETURN(modal.parent != nullptr, show());
 
-    // activate modal mode for this window
-    modal.enabled = true;
+    // Without a view nothing would open, nor end the modal mode again.
+    if (view != nullptr)
+    {
+        // activate modal mode for this window
+        modal.enabled = true;
 
-    // make parent give focus to us
-    modal.parent->stopTextInput();
-    modal.parent->modal.child = this;
+        // make parent give focus to us
+        modal.parent->stopTextInput();
+        modal.parent->modal.child = this;
+    }
 
     // make sure both parent and ourselves are visible
     modal.parent->show();
     show();
 
 #ifdef DAF_OS_MAC
-    puglMacOSAddChildWindow(modal.parent->view, view);
+    if (view != nullptr && modal.parent->view != nullptr)
+        puglMacOSAddChildWindow(modal.parent->view, view);
 #endif
 
     DGL_DBG("Ok\n");
@@ -965,7 +1017,8 @@ void Window::PrivateData::stopModal()
         return;
 
 #ifdef DAF_OS_MAC
-    puglMacOSRemoveChildWindow(modal.parent->view, view);
+    if (view != nullptr && modal.parent->view != nullptr)
+        puglMacOSRemoveChildWindow(modal.parent->view, view);
 #endif
 
     // stop parent from giving focus to us, so it behaves like normal
@@ -1425,6 +1478,12 @@ void Window::PrivateData::onPuglScroll(const Widget::ScrollEvent& ev)
 
 const void* Window::PrivateData::getClipboard(size_t& dataSize)
 {
+    if (view == nullptr)
+    {
+        dataSize = 0;
+        return nullptr;
+    }
+
     clipboardTypeId = 0;
     waitingForClipboardData = true,
     waitingForClipboardEvents = true;
@@ -1672,25 +1731,17 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
 
     ///< View realized, a #PuglRealizeEvent
     case PUGL_REALIZE:
-        if (! pData->isEmbed && ! puglGetTransientParent(view))
+        if (! pData->isEmbed)
         {
-           #if defined(DAF_OS_WINDOWS) && defined(DGL_WINDOWS_ICON_ID)
-            WNDCLASSEX wClass = {};
-            const HINSTANCE hInstance = GetModuleHandle(nullptr);
-
-            if (GetClassInfoEx(hInstance, view->world->strings[PUGL_CLASS_NAME], &wClass))
-                wClass.hIcon = LoadIcon(nullptr, MAKEINTRESOURCE(DGL_WINDOWS_ICON_ID));
-
-            SetClassLongPtr(view->impl->hwnd, GCLP_HICON, (LONG_PTR) LoadIcon(hInstance, MAKEINTRESOURCE(DGL_WINDOWS_ICON_ID)));
-           #endif
            #ifdef DGL_USING_X11
-            if (DGL_VIEW_IS_X11(view))
+            if (DGL_VIEW_IS_X11(view) && ! puglGetTransientParent(view))
                 puglX11SetWindowType(view, pData->appData->isStandalone);
            #endif
             /* NOTE: nothing to do for Wayland here. It has no window-type atoms, and the closest
                equivalent -- the xdg_toplevel app id, which compositors key window rules, task list
                grouping and desktop-file icon matching off -- is already set by puglRealize from the
                very same world class name before this event is dispatched. */
+            pData->applyDefaultIcon();
         }
         break;
 

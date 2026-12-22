@@ -119,11 +119,17 @@ public:
       It takes the place of the DAF_WINDOW_BACKEND environment variable.
 
       On macOS, Windows and the other platforms with a single windowing system the request is ignored.
+
+      Every platform takes kWindowSystemNone, for a helper process or a command line mode. The application
+      then connects to no display and none of its windows open, while its event loop, its timers and the
+      work posted to it run as usual. On macOS the process also stays out of the Dock.
+      An application that cannot reach a display ends up the same way, see getWindowSystem().
     */
     enum WindowSystem {
         kWindowSystemAuto,
         kWindowSystemX11,
         kWindowSystemWayland,
+        kWindowSystemNone,
     };
 
    /**
@@ -170,7 +176,7 @@ public:
       if EGL is initially uninitialized, DAF owns its initialization until its last window is destroyed.
 
       A null display, an unavailable Wayland backend or initialization failure opens no connection;
-      getWindowSystem() returns kWindowSystemAuto. There is no fallback to another backend.
+      getWindowSystem() returns kWindowSystemNone. There is no fallback to another backend.
     */
     explicit Application(ExternalWaylandDisplay display);
 
@@ -189,6 +195,10 @@ public:
       Run the event loop until this application's windows close or quit() is called.
       The loop also serves other standalone applications created on the same thread.
       It waits for native events, posted work, or the next timer.
+      It needs no display. A window that cannot open counts as closed once it is shown, so that a program
+      without any other window ends.
+      On Windows and macOS it serves every window of its thread, those of plug-ins included.
+      On Windows, a message posted to the thread rather than to a window only reaches message hooks.
       @note This function is meant for standalones only, *never* call this from plugins.
     */
     void exec();
@@ -272,7 +282,8 @@ public:
 
    /**
       Return the windowing system the application's windows open on, kWindowSystemX11 or kWindowSystemWayland.
-      Returns kWindowSystemAuto where the platform has no choice of one, and when none could be opened.
+      Returns kWindowSystemAuto where the platform has no choice of one, and kWindowSystemNone when no window
+      can open, because the application asked for that or because there is no display to reach.
    */
     WindowSystem getWindowSystem() const noexcept;
 

@@ -8,9 +8,8 @@
 #include "dgl/ExternalEditorWindow.hpp"
 #include "dgl/StandaloneWindow.hpp"
 #include "dgl/Window.hpp"
-#include "ApplicationLoopChecks.hpp"
-#include "ApplicationQuitChecks.hpp"
 #include "FrameClockChecks.hpp"
+#include "WithoutDisplayChecks.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -29,6 +28,8 @@
 #elif defined(_WIN32)
 # include <windows.h>
 #endif
+
+#include "WindowIconChecks.hpp"
 
 namespace {
 
@@ -369,16 +370,99 @@ void checkWindowMenu()
 }
 #endif
 
+#ifdef _WIN32
+// A plug-in keeps timers and hands work to its own thread through hidden windows, or timers that have no
+// window, and counts on the loop of its host for them.
+void checkPlugInMessages(const Application::WindowSystem system)
+{
+    static unsigned timers, threadTimers;
+    static Application* loop;
+    static std::chrono::steady_clock::time_point posted, arrived;
+    timers = threadTimers = 0;
+
+    WNDCLASSW type = {};
+    type.lpfnWndProc = +[](HWND window, UINT message, WPARAM wParam, LPARAM lParam) -> LRESULT {
+        if (message == WM_TIMER)
+            ++timers;
+        if (message == WM_APP)
+        {
+            arrived = std::chrono::steady_clock::now();
+            loop->quit();
+        }
+        return DefWindowProcW(window, message, wParam, lParam);
+    };
+    type.hInstance = GetModuleHandleW(nullptr);
+    type.lpszClassName = L"DAFTestPlugIn";
+    assert(RegisterClassW(&type));
+    const HWND window = CreateWindowExW(0, type.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
+                                        type.hInstance, nullptr);
+    assert(window);
+
+    {
+        Application app(true, Application::kTypeAuto, system);
+        const UINT_PTR threadTimer = SetTimer(nullptr, 0, 10, +[](HWND, UINT, UINT_PTR, DWORD) { ++threadTimers; });
+        assert(threadTimer && SetTimer(window, 1, 10, nullptr));
+        // Code written for a program of its own does this when its window goes.
+        PostQuitMessage(0);
+        app.addTimer(600, [&] { app.quit(); });
+        app.exec();
+        assert(KillTimer(nullptr, threadTimer) && KillTimer(window, 1));
+        if (timers < 8 || threadTimers < 8)
+            std::fprintf(stderr, "A plug-in got %u window timers and %u thread timers\n", timers, threadTimers);
+        assert(timers >= 8 && threadTimers >= 8);
+    }
+
+    // The message is all that wakes the loop.
+    {
+        Application app(true, Application::kTypeAuto, system);
+        loop = &app;
+        arrived = {};
+        std::thread worker([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            posted = std::chrono::steady_clock::now();
+            assert(PostMessageW(window, WM_APP, 0, 0));
+        });
+        const uint64_t watchdog = app.addTimer(5000, [&] { app.quit(); });
+        app.exec();
+        worker.join();
+        assert(arrived >= posted && arrived - posted < std::chrono::milliseconds(250));
+        assert(app.removeTimer(watchdog));
+    }
+
+    // One that another thread sends is never in the queue. The second application has the loop wait on.
+    {
+        Application app(true, Application::kTypeAuto, system), other(true, Application::kTypeAuto, system);
+        loop = &app;
+        arrived = {};
+        other.addTimer(5000, [] {});
+        std::thread worker([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            SendMessageW(window, WM_APP, 0, 0);
+        });
+        app.exec();
+        const auto returned = std::chrono::steady_clock::now();
+        worker.join();
+        assert(arrived != std::chrono::steady_clock::time_point() && returned - arrived < std::chrono::seconds(1));
+    }
+
+    assert(DestroyWindow(window) && UnregisterClassW(type.lpszClassName, type.hInstance));
+}
+#endif
+
 } // namespace
 
 int main()
 {
     checkApplicationEventLoop();
     checkApplicationQuitRequests();
+    checkApplicationWithoutDisplay();
+    checkWindowWithoutDisplay();
     checkExternalEditor();
    #ifdef _WIN32
     checkWindowMenu();
     checkNativeClose();
+    for (const auto system : {Application::kWindowSystemAuto, Application::kWindowSystemNone})
+        checkPlugInMessages(system);
    #endif
     Application app(true);
     const auto displays = app.getDisplays();
@@ -395,6 +479,7 @@ int main()
     }
     assert(primaryCount == 1);
     checkFrameCallbacks(app);
+    WindowIconChecks::check(app);
 
     StateWindow window(app);
     assert(window.getNativeWindowHandle());
