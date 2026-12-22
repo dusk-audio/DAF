@@ -2207,9 +2207,7 @@ puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
 }
 
 static void
-puglPlatformWait(PuglWorld* const* const worlds,
-                 const size_t            count,
-                 const double            timeout)
+puglPlatformWait(const HANDLE wakeEvent, const double timeout)
 {
   if (timeout == 0.0) {
     return;
@@ -2223,46 +2221,40 @@ puglPlatformWait(PuglWorld* const* const worlds,
   const DWORD wakeMask = QS_ALLINPUT | QS_ALLPOSTMESSAGE;
   const bool pending = HIWORD(GetQueueStatus(wakeMask)) != 0;
   if (pending) {
-    // A message can already be queued for a world serviced earlier in this
-    // pass. Check only our windows so a retained host message can't spin us.
-    std::vector<HWND> windows;
-    for (size_t i = 0; i < count; ++i) {
-      windows.push_back(worlds[i]->impl->wakeWindow);
-    }
-    for (size_t i = 0; i < count; ++i) {
-      const PuglWorld* const world = worlds[i];
-      windows.push_back(world->impl->displayListener);
-      for (size_t j = 0; j < world->numViews; ++j) {
-        windows.push_back(world->views[j]->impl->hwnd);
-      }
-    }
-    windows.push_back(puglWinDropOleWindow());
-
-    // Peeking can deliver sent messages, so use only HWNDs from here on.
-    // A nonzero message range keeps QS_ALLPOSTMESSAGE set for any post that
-    // arrives during this scan, even after we check its destination window.
+    // puglWin32DispatchThread takes whatever is there. Peeking can deliver sent messages,
+    // which can change the next deadline or quit the loop.
     const uint64_t generation = puglWinDispatchGeneration;
-    for (const HWND window : windows) {
-      MSG message;
-      if (window && PeekMessageW(&message, window, 0, 0xFFFF, PM_NOREMOVE) &&
-          message.message != WM_QUIT) {
-        return;
-      }
-      if (puglWinDispatchGeneration != generation) {
-        return; // A callback can change the next deadline or quit the loop.
-      }
-    }
-    for (size_t i = 0; i < count; ++i) {
-      if (windows[i] && !IsWindow(windows[i])) {
-        return;
-      }
+    MSG            message;
+    if (PeekMessageW(&message, NULL, 0, 0, PM_NOREMOVE) || puglWinDispatchGeneration != generation) {
+      return;
     }
   }
 
   const DWORD elapsed = GetTickCount() - startTime;
   const DWORD remaining = delay == INFINITE ? INFINITE : elapsed < delay ? delay - elapsed : 0;
   MsgWaitForMultipleObjectsEx(
-    0, NULL, remaining, wakeMask, pending ? 0 : MWMO_INPUTAVAILABLE);
+    wakeEvent ? 1 : 0, &wakeEvent, remaining, wakeMask, pending ? 0 : MWMO_INPUTAVAILABLE);
+}
+
+/* DGL: plug-ins make windows of their own for timers, menus and work that they
+   post to themselves, and a thread timer has no window at all. Bounded like the
+   passes above. A quit message ends nothing here, as when a view takes one. */
+bool
+puglWin32DispatchThread()
+{
+  const DWORD limit = GetTickCount();
+  bool        any   = false;
+  MSG         msg;
+  while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+    any = true;
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+    if ((LONG)(msg.time - limit) > 0) {
+      break;
+    }
+  }
+
+  return any;
 }
 #endif
 

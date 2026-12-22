@@ -8,8 +8,7 @@
 # include <CoreFoundation/CoreFoundation.h>
 #endif
 #include "dgl/Display.hpp"
-#include "ApplicationLoopChecks.hpp"
-#include "ApplicationQuitChecks.hpp"
+#include "WithoutDisplayChecks.hpp"
 
 #include <cassert>
 
@@ -17,6 +16,7 @@ int main()
 {
     checkApplicationEventLoop();
     checkApplicationQuitRequests();
+    checkApplicationWithoutDisplay();
     DGL_NAMESPACE::Application app(true);
     const auto displays = app.getDisplays();
     assert(!displays.empty());

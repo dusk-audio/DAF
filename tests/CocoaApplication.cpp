@@ -134,9 +134,119 @@ void checkNativeWaitPeerLifetime()
 
 } // namespace
 
+@interface CocoaPoolProbe : NSObject
+@end
+
+static bool poolProbeFreed = false;
+
+@implementation CocoaPoolProbe
+- (void)dealloc
+{
+    poolProbeFreed = true;
+    [super dealloc];
+}
+@end
+
+// Plug-ins and frameworks count on the thread's run loop, in a helper process without windows too.
+static void checkWithoutWindows()
+{
+    Application app(true, Application::kTypeAuto, Application::kWindowSystemNone);
+    Application* const runningApp = &app;
+    __block unsigned blocks = 0, timers = 0;
+    dispatch_async(dispatch_get_main_queue(), ^{ ++blocks; });
+    app.idle();
+    assert(blocks == 1);
+
+    dispatch_async(dispatch_get_main_queue(), ^{ ++blocks; });
+    [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:NO block:^(NSTimer*) {
+        ++timers;
+        runningApp->quit();
+    }];
+    const auto watchdog = app.addTimer(3000, [&] { app.quit(); });
+    app.exec();
+    assert(blocks == 2 && timers == 1 && app.removeTimer(watchdog));
+
+    // The process would show up in the Dock otherwise.
+    assert(NSApp == nil);
+}
+
+@interface CocoaEventWindow : NSWindow
+{
+@public
+    unsigned clicks;
+}
+@end
+
+@implementation CocoaEventWindow
+- (void)sendEvent:(NSEvent*)event
+{
+    if ([event type] == NSEventTypeLeftMouseDown)
+        ++clicks;
+    [super sendEvent:event];
+}
+@end
+
+// Once a plug-in opens a window all the same, its events come from there too.
+static void checkWindowOfPlugIn()
+{
+    Application app(true, Application::kTypeAuto, Application::kWindowSystemNone);
+    CocoaEventWindow* const window = [[CocoaEventWindow alloc] initWithContentRect:NSMakeRect(0, 0, 100, 100)
+                                                                         styleMask:NSWindowStyleMaskBorderless
+                                                                           backing:NSBackingStoreBuffered
+                                                                             defer:NO];
+    [window setReleasedWhenClosed:NO];
+    const auto click = [window] {
+        [NSApp postEvent:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(50, 50)
+                                       modifierFlags:0 timestamp:[[NSProcessInfo processInfo] systemUptime]
+                                        windowNumber:[window windowNumber] context:nil eventNumber:1 clickCount:1
+                                            pressure:1.0f]
+                 atStart:NO];
+    };
+    click();
+    app.idle();
+    assert(window->clicks == 1);
+
+    // The event is all that wakes the loop.
+    const auto start = std::chrono::steady_clock::now();
+    const auto watchdog = app.addTimer(5000, [&] { app.quit(); });
+    struct Quitter : IdleCallback {
+        Application& app;
+        CocoaEventWindow* const window;
+        Quitter(Application& a, CocoaEventWindow* const w) : app(a), window(w) {}
+        void idleCallback() override
+        {
+            if (window->clicks == 2)
+                app.quit();
+        }
+    } quitter(app, window);
+    app.addIdleCallback(&quitter);
+    std::thread worker([&] {
+        @autoreleasepool {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            click();
+        }
+    });
+    app.exec();
+    worker.join();
+    app.removeIdleCallback(&quitter);
+    assert(window->clicks == 2 && std::chrono::steady_clock::now() - start < std::chrono::seconds(3));
+    assert(app.removeTimer(watchdog));
+    [window close];
+    [window release];
+}
+
+static void checkAutoreleasePool()
+{
+    Application app(true);
+    assert(app.post([] { [[[CocoaPoolProbe alloc] init] autorelease]; }));
+    app.idle();
+    assert(poolProbeFreed);
+}
+
 int main()
 {
     alarm(20);
+    checkWithoutWindows();
     @autoreleasepool {
         auto* const native = (CocoaMenuTestApplication*)[CocoaMenuTestApplication sharedApplication];
         assert([native isKindOfClass:[CocoaMenuTestApplication class]]);
@@ -278,6 +388,8 @@ int main()
         [native setMainMenu:nil];
         checkNativeTimerRegistersDglTimer();
         checkNativeWaitPeerLifetime();
+        checkWindowOfPlugIn();
+        checkAutoreleasePool();
         unlink(startupPath);
         unlink(documentPath);
     }

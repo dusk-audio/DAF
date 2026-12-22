@@ -20,6 +20,13 @@ Wayland does not provide this kind of native parent. A Wayland application can c
 are serviced by the same standalone event loop when created on its thread. The compositor
 governs focus and activation between Wayland and XWayland.
 
+A plug-in also needs its host's loop for what is not in the container: other windows, hidden ones
+included, timers and menus on Windows and macOS, and the main queue on macOS. `Application::exec()`
+serves them all, in an application without windows too. An application that calls `idle()` from a loop of its own has
+to dispatch the messages of windows that are not DAF's itself on Windows. On Linux a plug-in opens
+its own display connection and hands the host its file descriptors and timers, which stay with the
+host.
+
 An out-of-process plug-in host should create and own its own container window, then exchange
 visibility, requested size, and close messages with the main application. The process that
 owns the editor's native window also pumps its event queue and detaches it before teardown.

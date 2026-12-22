@@ -414,9 +414,87 @@ bool puglWakeWorld(const PuglWorld* const world) noexcept
    #endif
 }
 
-void puglWaitForWorlds(PuglWorld* const* const worlds, const size_t count, double timeout)
+#if defined(DGL_RUNTIME_BACKEND)
+namespace puglUnixWake = pugl_x11;
+#elif defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
+namespace puglUnixWake = DGL_NAMESPACE;
+#endif
+
+struct PuglWaker
 {
-    if (count == 0 || timeout == 0.0)
+   #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
+    int fds[2];
+   #elif defined(DAF_OS_MAC)
+    CFRunLoopRef runLoop;
+    CFRunLoopSourceRef source;
+   #elif defined(DAF_OS_WINDOWS)
+    HANDLE event;
+   #endif
+};
+
+PuglWaker* puglNewWaker()
+{
+    std::unique_ptr<PuglWaker> waker(new PuglWaker());
+
+   #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
+    if (!puglUnixWake::puglCreateWakePipe(waker->fds))
+        return nullptr;
+   #elif defined(DAF_OS_MAC)
+    CFRunLoopSourceContext context = {};
+    context.perform = [](void*) { puglMacWakeDispatched = true; };
+    waker->source = CFRunLoopSourceCreate(nullptr, 0, &context);
+    if (waker->source == nullptr)
+        return nullptr;
+
+    waker->runLoop = CFRunLoopGetCurrent();
+    CFRetain(waker->runLoop);
+    CFRunLoopAddSource(waker->runLoop, waker->source, kCFRunLoopCommonModes);
+   #elif defined(DAF_OS_WINDOWS)
+    waker->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (waker->event == nullptr)
+        return nullptr;
+   #endif
+
+    return waker.release();
+}
+
+void puglFreeWaker(PuglWaker* const waker)
+{
+    if (waker == nullptr)
+        return;
+
+   #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
+    close(waker->fds[0]);
+    close(waker->fds[1]);
+   #elif defined(DAF_OS_MAC)
+    CFRunLoopSourceInvalidate(waker->source);
+    CFRelease(waker->source);
+    CFRelease(waker->runLoop);
+   #elif defined(DAF_OS_WINDOWS)
+    CloseHandle(waker->event);
+   #endif
+    delete waker;
+}
+
+bool puglWake(const PuglWaker* const waker) noexcept
+{
+   #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
+    return puglUnixWake::puglSignalWakePipe(waker->fds[1]);
+   #elif defined(DAF_OS_MAC)
+    CFRunLoopSourceSignal(waker->source);
+    CFRunLoopWakeUp(waker->runLoop);
+    return true;
+   #elif defined(DAF_OS_WINDOWS)
+    return SetEvent(waker->event) != FALSE;
+   #else
+    (void)waker;
+    return true;
+   #endif
+}
+
+void puglWaitForWorlds(PuglWorld* const* const worlds, const size_t count, PuglWaker* const waker, double timeout)
+{
+    if ((count == 0 && waker == nullptr) || timeout == 0.0)
         return;
 
    #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
@@ -433,19 +511,51 @@ void puglWaitForWorlds(PuglWorld* const* const worlds, const size_t count, doubl
         if (backendTimeout >= 0.0 && (timeout < 0.0 || backendTimeout < timeout))
             timeout = backendTimeout;
     }
+    if (waker != nullptr)
+        fds.push_back({waker->fds[0], POLLIN, 0});
     if (timeout != 0.0)
     {
         const int milliseconds = timeout < 0.0 ? -1
             : static_cast<int>(std::min<double>(INT_MAX, std::ceil(timeout * 1000.0)));
         poll(fds.data(), static_cast<nfds_t>(fds.size()), milliseconds);
     }
-   #elif defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
+    if (waker != nullptr)
+        puglUnixWake::puglDrainWakePipe(waker->fds[0]);
+   #elif defined(DAF_OS_MAC)
     puglPlatformWait(worlds, count, timeout);
+   #elif defined(DAF_OS_WINDOWS)
+    puglPlatformWait(waker != nullptr ? waker->event : nullptr, timeout);
    #else
     // These backends do not expose a shared native wait.
-    puglUpdate(worlds[0], timeout < 0.0 ? 0.03 : timeout);
+    const double seconds = timeout < 0.0 ? 0.03 : timeout;
+    if (count != 0)
+        puglUpdate(worlds[0], seconds);
+    else
+        d_msleep(static_cast<uint>(std::ceil(std::min(seconds, 0.03) * 1000.0)));
    #endif
 }
+
+#ifdef DAF_OS_MAC
+void puglMacRunLoopOnce()
+{
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true);
+
+    NSApplication* const app = puglMacExistingApplication();
+    while (NSEvent* const event = [app nextEventMatchingMask:NSAnyEventMask
+                                                   untilDate:[NSDate distantPast]
+                                                      inMode:NSDefaultRunLoopMode
+                                                     dequeue:YES])
+        [app sendEvent:event];
+}
+
+PuglMacPool::PuglMacPool()
+    : pool([NSAutoreleasePool new]) {}
+
+PuglMacPool::~PuglMacPool()
+{
+    [static_cast<NSAutoreleasePool*>(pool) drain];
+}
+#endif
 
 void puglSetNativeQuitRequestHandler(PuglWorld* const world, const PuglNativeQuitRequestFunc request,
                                      void* const userData, const bool canDefer)

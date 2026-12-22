@@ -25,8 +25,7 @@
 #include "dgl/src/Application.cpp"
 #include "dgl/src/ApplicationPrivateData.cpp"
 #include "dgl/src/Geometry.cpp"
-#include "ApplicationLoopChecks.hpp"
-#include "ApplicationQuitChecks.hpp"
+#include "WithoutDisplayChecks.hpp"
 
 #ifdef DGL_USING_WAYLAND
 # include "wayland-connection.hpp"
@@ -147,6 +146,7 @@ int main()
    #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND) || defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
     checkApplicationEventLoop();
     checkApplicationQuitRequests();
+    checkApplicationWithoutDisplay();
    #endif
     {
         using namespace std::chrono;
@@ -177,7 +177,7 @@ int main()
 
     {
         Application app(Application::ExternalWaylandDisplay{nullptr});
-        DAF_ASSERT_EQUAL(app.getWindowSystem(), Application::kWindowSystemAuto,
+        DAF_ASSERT_EQUAL(app.getWindowSystem(), Application::kWindowSystemNone,
                          "a null borrowed display must not fall back to another connection");
         DAF_ASSERT_EQUAL(app.isStandalone(), false, "a borrowed display belongs to a module");
         DAF_ASSERT_EQUAL(app.getClassName(), nullptr, "a failed application has no class name");
@@ -247,7 +247,7 @@ int main()
             const int incompleteFd = wl_display_get_fd(incompleteDisplay);
             {
                 Application app(Application::ExternalWaylandDisplay{incompleteDisplay});
-                DAF_ASSERT_EQUAL(app.getWindowSystem(), Application::kWindowSystemAuto,
+                DAF_ASSERT_EQUAL(app.getWindowSystem(), Application::kWindowSystemNone,
                                  "missing Wayland globals must not select another connection");
                 app.idle();
             }
@@ -363,7 +363,7 @@ int main()
     {
         char sentinel = 0;
         Application app(Application::ExternalWaylandDisplay{&sentinel});
-        DAF_ASSERT_EQUAL(app.getWindowSystem(), Application::kWindowSystemAuto,
+        DAF_ASSERT_EQUAL(app.getWindowSystem(), Application::kWindowSystemNone,
                          "an unavailable backend must reject a borrowed handle without dereferencing it");
         app.idle();
         app.quit();

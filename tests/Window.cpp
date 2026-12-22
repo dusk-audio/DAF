@@ -14,6 +14,8 @@
  * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+#undef NDEBUG
+
 #include "tests.hpp"
 #include <functional>
 #include <memory>
@@ -94,6 +96,8 @@ END_NAMESPACE_DGL
 #undef webViewDestroy
 #undef webViewIdle
 #undef webViewResize
+
+#include "WithoutDisplayChecks.hpp"
 
 #ifdef DGL_OPENGL
 // ScopedGraphicsContext creates the renderer's drawing state, which lives with the renderers this test does
@@ -291,7 +295,7 @@ public:
     {
         USE_NAMESPACE_DGL;
         const PuglArea max = puglGetSizeHint(pData->view, PUGL_MAX_SIZE);
-        return Size<uint>(max.width, max.height);
+        return DGL_NAMESPACE::Size<uint>(max.width, max.height);
     }
 
     bool followsPuglScaleFactor() const
@@ -401,6 +405,8 @@ int main()
     using DGL_NAMESPACE::Application;
     using DGL_NAMESPACE::ApplicationQuitter;
     using DGL_NAMESPACE::Window;
+
+    checkWindowWithoutDisplay();
 
    #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
     {
