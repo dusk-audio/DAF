@@ -465,6 +465,12 @@ private:
 
         DAF_SAFE_ASSERT_RETURN(self != nullptr,);
 
+        // On the main thread under the link's lock, as an idle tick: the unit's listener watch calls from its timer,
+        // outside of any call into the unit that an instance disposed on another thread would wait for.
+        std::unique_lock<std::recursive_mutex> guard;
+        if (pthread_main_np() != 0 && self->fLink != nullptr)
+            guard = std::unique_lock<std::recursive_mutex>(self->fLink->lock());
+
         // detached: a notification on its way when the instance was disposed (listeners are told from a copy)
         const AudioUnit unit = self->fComponent.load();
         if (unit == nullptr)

@@ -341,6 +341,28 @@ void meterMovedByRender()
     REQUIRE_EQUAL(heard.offMain.load(), 0, "a meter render moved must be told on the main thread");
 }
 
+void editorAsksForItsOwnOnly()
+{
+    Host host;
+    host.initialize();
+    Heard editor, bypass, error;
+    host.listen('DPFp', editor);
+    host.listen(kAudioUnitProperty_BypassEffect, bypass);
+    host.listen(kAudioUnitProperty_LastRenderError, error);
+    onAnotherThread([&host] {
+        host.set(kGain, 0.5f);
+        host.set(kBypass, 1.0f);
+        REQUIRE_EQUAL(host.render(100000) != noErr, true, "a render past the maximum frames must fail");
+    });
+    const uint16_t magic = 1337;
+    REQUIRE_EQUAL(AudioUnitSetProperty(host.unit, 'DPFt', kAudioUnitScope_Global, 0, &magic, sizeof(magic)), noErr,
+                  "an editor must be able to ask for what is left for it");
+    REQUIRE_EQUAL(editor.element.load(), static_cast<int>(kGain), "an editor that asks must hear of its parameters");
+    REQUIRE_EQUAL(bypass.calls.load() + error.calls.load(), 0, "a host's own listener must not be told when an editor asks");
+    REQUIRE_EQUAL(spinUntilHeard(bypass, 5.0) && spinUntilHeard(error, 5.0), true, "it must be told right after");
+    REQUIRE_EQUAL(editor.element.load(), static_cast<int>(kBypass), "and the editor of the bypass with it");
+}
+
 void renderErrorIsTold()
 {
     Host host;
@@ -488,6 +510,7 @@ int main()
     parameterSetOnTheMainThread();
     bypassPropertyIsAParameterEvent();
     meterMovedByRender();
+    editorAsksForItsOwnOnly();
     renderErrorIsTold();
     presetPickedAgainLoadsAgain();
     stateRestoredOverAPreset(0.4f, -1, "Kept");

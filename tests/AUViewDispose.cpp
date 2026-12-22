@@ -21,7 +21,7 @@
 //
 //   AUViewDispose <path to d_au_view_test.component> [scenario]
 //
-// With a scenario number (1 to 9, in the order below), that scenario alone.
+// With a scenario number (1 to 10, in the order below), that scenario alone.
 //
 // Loads the bundle tests/au-view builds (`make -C tests/au-view au`) by its path, nothing installed. Each scenario
 // makes a unit, renders a few blocks, creates its view the way a host does (kAudioUnitProperty_CocoaUI) and runs the
@@ -39,6 +39,8 @@
 //   wrapper makes the UI's idle timer, where libAUViewDisposeWatch lands it), which the dispose waits for
 // - from another thread while the plugin UI's constructor runs (it sleeps there), which the dispose does not wait
 //   for: the UI it makes must start detached, with no idle timer running and no call on the unit
+// - from another thread while the unit's own timer tells the UI of a parameter that thread has changed (the UI sleeps
+//   there, plugin pointer in hand), which the dispose waits for
 // The UI exits the process, failing the test, when its idle runs or it reads its plugin after the plugin was deleted
 // (tests/au-view/ViewDisposeUI.cpp). This host fails it when one of the plugin's idle timers is still running once a
 // unit is disposed, or when the plugin calls a unit after the unit was disposed, which libAUViewDisposeWatch watches
@@ -618,6 +620,48 @@ void disposeOnAnotherThreadDuringThePluginUIConstruction()
     end();
 }
 
+// A parameter changed on another thread waits for the unit's timer, which tells the UI outside of any call into the
+// unit that AudioToolbox could make a dispose wait for: the dispose on that thread waits for the UI all the same. The
+// UI fails the test when its plugin pointer turns null meanwhile.
+void disposeOnAnotherThreadWhileTheUIIsToldOfAParameter()
+{
+    begin("a unit disposed on another thread while its timer tells the UI of a parameter");
+    AudioUnit const unit = newUnit();
+    setenv("DAF_TEST_AU_VIEW_SLOW", "parameter", 1);
+    NSView* view = newView(unit);
+    unsetenv("DAF_TEST_AU_VIEW_SLOW");
+    waitForTheUI(unit);
+    auViewWatchDropIdleRequests(true);
+
+    std::atomic<bool> sawBusy(false), disposed(false);
+    std::thread disposer([unit, &sawBusy, &disposed] {
+        AudioUnitSetParameter(unit, kParameterEdit, kAudioUnitScope_Global, 0, 1.0f, 0);
+        for (int i = 0; i < 5000 && ! sawBusy.load(); ++i)
+        {
+            sawBusy.store(parameter(unit, kParameterUIBusy) > 0.5f);
+            if (! sawBusy.load())
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        AudioUnitUninitialize(unit);
+        AudioComponentInstanceDispose(unit);
+        auViewWatchDisposed(unit);
+        disposed.store(true);
+    });
+
+    for (int i = 0; i < 500 && ! disposed.load(); ++i)
+        spin(0.01);
+    REQUIRE(disposed.load(), "the unit must dispose while the main thread runs the UI");
+    disposer.join();
+    auViewWatchDropIdleRequests(false);
+    REQUIRE(sawBusy.load(), "the unit must be disposed while the UI is told of the parameter");
+    requireTimersStopped();
+    spin(0.3);
+
+    releaseView(view);
+    spin(0.1);
+    end();
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -655,6 +699,8 @@ int main(int argc, char* argv[])
         disposeOnAnotherThreadWhileTheViewIsMade();
     if (only == 0 || only == 9)
         disposeOnAnotherThreadDuringThePluginUIConstruction();
+    if (only == 0 || only == 10)
+        disposeOnAnotherThreadWhileTheUIIsToldOfAParameter();
 
     alarm(0);
     std::fprintf(stderr, "AUViewDispose: passed\n");

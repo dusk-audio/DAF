@@ -1987,13 +1987,13 @@ private:
             return noErr;
 
         case 'DPFt':
-            // An open editor, on its idle: the listeners hear now of what waits for them (ListenerWatch), so that its
-            // meters move at the pace it draws and not at the watch's.
+            // An open editor, on its idle: the editors hear now of the parameters that wait for them (ListenerWatch),
+            // so that its meters move at the pace it draws and not at the watch's.
             DAF_SAFE_ASSERT_UINT_RETURN(inScope == kAudioUnitScope_Global, inScope, kAudioUnitErr_InvalidScope);
             DAF_SAFE_ASSERT_UINT_RETURN(inElement == 0, inElement, kAudioUnitErr_InvalidElement);
             DAF_SAFE_ASSERT_UINT_RETURN(inDataSize == sizeof(uint16_t), inDataSize, kAudioUnitErr_InvalidPropertyValue);
             if (pthread_main_np() != 0)
-                tellPendingListeners(listenerWatch(), this);
+                tellPendingListeners(listenerWatch(), this, true);
             return noErr;
 
         case 'DPFe':
@@ -3055,22 +3055,36 @@ private:
     // initializes, uninitializes or disposes a unit, or adds a listener. Each tick makes one pass over the units
     // watched when it began. For a unit still watched that has something to tell, it copies the listeners out under
     // the lock and calls them without it. A unit disposed on another thread meanwhile waits for its own listeners to
-    // return (`notifying`); on the main thread, from inside one of them, it does not wait for itself, and the watch
-    // reads nothing of it once its listeners have run.
+    // return (`calls`); on the main thread, from inside one of them, it does not wait for itself, and the watch reads
+    // nothing of it once its listeners have run.
     struct ListenerWatch
     {
+        struct Call {
+            PluginAU* unit;
+            PropertyListener listener;
+        };
+
         std::mutex lock;
-        std::condition_variable told;   // `notifying` was cleared
+        std::condition_variable told;   // a call has returned
         std::vector<PluginAU*> units;
-        PluginAU* notifying;            // the unit whose listener the main thread is calling,
-        PropertyListener calling;       // and that listener
+        std::vector<Call> calls;        // what the main thread is in: a listener that runs the main run loop, for a
+                                        // dialog say, has an editor's idle, and the listeners told there, inside it
         CFRunLoopTimerRef timer;
 
-        ListenerWatch() : lock(), told(), units(), notifying(nullptr), calling(), timer(nullptr) {}
+        ListenerWatch() : lock(), told(), units(), calls(), timer(nullptr) {}
 
         bool isWatched(const PluginAU* const unit) const
         {
             return std::find(units.begin(), units.end(), unit) != units.end();
+        }
+
+        // Whether the main thread is in a listener of `unit` that is one of `which`.
+        template <class Which>
+        bool isCalling(const PluginAU* const unit, const Which& which) const
+        {
+            return std::any_of(calls.begin(), calls.end(), [unit, &which](const Call& call) {
+                return call.unit == unit && which(call.listener);
+            });
         }
     };
 
@@ -3135,7 +3149,9 @@ private:
         std::unique_lock<std::mutex> guard(watch.lock);
         removeFromListenerWatch(watch);
         if (pthread_main_np() == 0)
-            watch.told.wait(guard, [&watch, this] { return watch.notifying != this; });
+            watch.told.wait(guard, [&watch, this] {
+                return ! watch.isCalling(this, [](const PropertyListener&) { return true; });
+            });
     }
 
     // A listener removed off the main thread may be the one the main thread is calling right now, and the host may
@@ -3150,9 +3166,7 @@ private:
                                  fPropertyListeners.end());
         updateListenerWatch(watch);
         if (pthread_main_np() == 0)
-            watch.told.wait(guard, [&watch, &removed, this] {
-                return watch.notifying != this || ! removed(watch.calling);
-            });
+            watch.told.wait(guard, [&watch, &removed, this] { return ! watch.isCalling(this, removed); });
     }
 
     // Main thread: one pass over the units watched now, each told at most once of each thing, so a latency or a meter
@@ -3166,12 +3180,15 @@ private:
             pass = watch.units;
         }
         for (PluginAU* const unit : pass)
-            tellPendingListeners(watch, unit);
+            tellPendingListeners(watch, unit, false);
     }
 
     // Main thread: tells `unit`'s listeners what waits for them, if it is still watched. `unit` is not read unless it
     // is (it may have been disposed since the pass began, or by one of the listeners told here).
-    static void tellPendingListeners(ListenerWatch& watch, PluginAU* const unit)
+    // With `editorsOnly` it is an editor that asks, inside a call into the unit. A host's own listener must not run
+    // there: it may dispose the unit, which waits for that call, or close the editor that is still in its idle. What
+    // is for the host stays for the watch, and the bypass parameter with it, which both have a property for.
+    static void tellPendingListeners(ListenerWatch& watch, PluginAU* const unit, const bool editorsOnly)
     {
         bool renderFailed;
         std::vector<uint32_t> parameters;
@@ -3187,16 +3204,25 @@ private:
             // told while the unit is initialized: a move still pending when it is uninitialized waits for the next
             // Initialize, which may move it again
             const uint32_t latency = unit->fRenderedLatency.load(std::memory_order_relaxed);
-            latencyMoved = unit->fInitialized && latency != unit->fNotifiedLatency;
+            latencyMoved = ! editorsOnly && unit->fInitialized && latency != unit->fNotifiedLatency;
             if (latencyMoved)
                 unit->fNotifiedLatency = latency;
            #endif
-            renderFailed = unit->fHasPendingRenderError.exchange(false, std::memory_order_acquire);
+            renderFailed = ! editorsOnly && unit->fHasPendingRenderError.exchange(false, std::memory_order_acquire);
+            bypassParameterIndex = unit->fBypassParameterIndex;
             if (unit->fHasPendingParameters.exchange(false, std::memory_order_acquire))
                 for (uint32_t i = 0; i < unit->fParameterCount; ++i)
-                    if (unit->fPendingParameters[i].exchange(false, std::memory_order_acquire))
+                {
+                    if (editorsOnly && i == bypassParameterIndex)
+                    {
+                        if (unit->fPendingParameters[i].load(std::memory_order_relaxed))
+                            unit->fHasPendingParameters.store(true, std::memory_order_release);
+                    }
+                    else if (unit->fPendingParameters[i].exchange(false, std::memory_order_acquire))
+                    {
                         parameters.push_back(i);
-            bypassParameterIndex = unit->fBypassParameterIndex;
+                    }
+                }
         }
 
        #if DAF_PLUGIN_WANT_LATENCY
@@ -3244,13 +3270,13 @@ private:
                     == unit->fPropertyListeners.end())
                     continue;
                 component = unit->fComponent;
-                watch.notifying = unit;
-                watch.calling = listener;
+                const typename ListenerWatch::Call call = { unit, listener };
+                watch.calls.push_back(call);
             }
             listener.proc(listener.userData, component, prop, kAudioUnitScope_Global, elem);
             {
                 const std::lock_guard<std::mutex> guard(watch.lock);
-                watch.notifying = nullptr;
+                watch.calls.pop_back();
             }
             watch.told.notify_all();
         }
