@@ -73,11 +73,23 @@ typedef struct {
   PuglBlob      data;
 } PuglX11Clipboard;
 
+/// A key event that an input method took after the view had it
+typedef struct {
+  int          type;
+  unsigned     keycode;
+  Time         time;
+  bool         ignored;
+} PuglX11FilteredKey;
+
 struct PuglWorldInternalsImpl {
   Display*     display;
   int          wakeFds[2];
   PuglX11Atoms atoms;
   XIM          xim;
+  bool         detectableRepeat; ///< Whether the server leaves out the releases of a key that is held
+  char         heldKeys[32]; ///< A bit for each key that is down, as in XKeymapEvent
+  PuglX11FilteredKey filteredKeys[16]; ///< The most recent ones, in no order
+  unsigned     nextFilteredKey;
   double       scaleFactor;
   uint64_t     displayRevision;
 #ifdef HAVE_XRANDR

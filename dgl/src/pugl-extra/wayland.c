@@ -82,7 +82,11 @@
 
 /// Highest interface versions this backend knows how to speak
 #define PUGL_WAYLAND_COMPOSITOR_VERSION 4U
-#define PUGL_WAYLAND_SEAT_VERSION 7U
+#if defined(WL_POINTER_AXIS_VALUE120_SINCE_VERSION)
+#  define PUGL_WAYLAND_SEAT_VERSION 8U
+#else
+#  define PUGL_WAYLAND_SEAT_VERSION 7U
+#endif
 #define PUGL_WAYLAND_OUTPUT_VERSION 2U
 #define PUGL_WAYLAND_WM_BASE_VERSION 4U
 #define PUGL_WAYLAND_DATA_DEVICE_MANAGER_VERSION 3U
@@ -97,7 +101,7 @@
 #define PUGL_WAYLAND_FIRST_FRAME_TIMEOUT 0.034
 #define PUGL_WAYLAND_FRAME_TIMEOUT 0.25
 
-/// One wl_pointer axis unit is conventionally a tenth of a "line"
+/// One wl_pointer axis unit is a tenth of a "line", unless the compositor counts a wheel's notches
 #define PUGL_WAYLAND_AXIS_PER_LINE 10.0
 
 /* Clipboard transfers happen over a pipe shared with another (possibly hostile or simply wedged)
@@ -1742,20 +1746,16 @@ puglWaylandMods(const PuglWorldInternals* const impl)
 static void
 puglWaylandFlushScroll(PuglWorldInternals* const impl)
 {
-  PuglView* const view = impl->pointerFocus;
-
-  if (!impl->scroll.any) {
-    return;
-  }
-
+  PuglView* const         view   = impl->pointerFocus;
   const PuglWaylandScroll scroll = impl->scroll;
 
-  impl->scroll.any      = false;
-  impl->scroll.discrete = false;
-  impl->scroll.dx       = 0.0;
-  impl->scroll.dy       = 0.0;
+  // Nothing carries over, not even the source of a frame that only ends a movement.
+  memset(&impl->scroll, 0, sizeof(impl->scroll));
 
-  if (!view || (scroll.dx == 0.0 && scroll.dy == 0.0)) {
+  // Desktops do not agree on the distance of a notch.
+  const double dx = scroll.notchesX != 0.0 ? scroll.notchesX : scroll.dx / PUGL_WAYLAND_AXIS_PER_LINE;
+  const double dy = scroll.notchesY != 0.0 ? scroll.notchesY : scroll.dy / PUGL_WAYLAND_AXIS_PER_LINE;
+  if (!view || (dx == 0.0 && dy == 0.0)) {
     return;
   }
 
@@ -1766,16 +1766,22 @@ puglWaylandFlushScroll(PuglWorldInternals* const impl)
   event.scroll.xRoot     = impl->pointerX;
   event.scroll.yRoot     = impl->pointerY;
   event.scroll.state     = puglWaylandMods(impl);
-  event.scroll.dx        = scroll.dx;
-  event.scroll.dy        = scroll.dy;
+  event.scroll.dx        = dx;
+  event.scroll.dy        = dy;
   event.scroll.direction = PUGL_SCROLL_SMOOTH;
 
+  if (scroll.measured) {
+    event.scroll.precise = true;
+    event.scroll.pixelX  = scroll.dx * view->impl->scale;
+    event.scroll.pixelY  = scroll.dy * view->impl->scale;
+  }
+
   if (scroll.discrete) {
-    if (scroll.dy > 0.0) {
+    if (dy > 0.0) {
       event.scroll.direction = PUGL_SCROLL_UP;
-    } else if (scroll.dy < 0.0) {
+    } else if (dy < 0.0) {
       event.scroll.direction = PUGL_SCROLL_DOWN;
-    } else if (scroll.dx < 0.0) {
+    } else if (dx < 0.0) {
       event.scroll.direction = PUGL_SCROLL_LEFT;
     } else {
       event.scroll.direction = PUGL_SCROLL_RIGHT;
@@ -2006,15 +2012,12 @@ puglWaylandPointerAxis(void* const              data,
     return;
   }
 
-  const double lines = wl_fixed_to_double(value) / PUGL_WAYLAND_AXIS_PER_LINE;
-
-  impl->scroll.any  = true;
   impl->scroll.time = time;
 
   if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
-    impl->scroll.dy -= lines; // Wayland counts down as positive, Pugl counts up
+    impl->scroll.dy -= wl_fixed_to_double(value); // Wayland counts down as positive, Pugl counts up
   } else {
-    impl->scroll.dx += lines;
+    impl->scroll.dx += wl_fixed_to_double(value);
   }
 
   if (wl_pointer_get_version(pointer) < WL_POINTER_FRAME_SINCE_VERSION) {
@@ -2038,6 +2041,8 @@ puglWaylandPointerAxisSource(void* const              data,
 
   impl->scroll.discrete = (axisSource == WL_POINTER_AXIS_SOURCE_WHEEL) ||
                           (axisSource == WL_POINTER_AXIS_SOURCE_WHEEL_TILT);
+  impl->scroll.measured = (axisSource == WL_POINTER_AXIS_SOURCE_FINGER) ||
+                          (axisSource == WL_POINTER_AXIS_SOURCE_CONTINUOUS);
 }
 
 static void
@@ -2054,6 +2059,7 @@ puglWaylandPointerAxisDiscrete(void* const              data,
                                const uint32_t           PUGL_UNUSED(axis),
                                const int32_t            PUGL_UNUSED(discrete))
 {
+  // The count leaves out what a high-resolution wheel moves in between.
   ((PuglWorldInternals*)data)->scroll.discrete = true;
 }
 
@@ -2061,10 +2067,17 @@ puglWaylandPointerAxisDiscrete(void* const              data,
 static void
 puglWaylandPointerAxisValue120(void* const              data,
                                struct wl_pointer* const PUGL_UNUSED(pointer),
-                               const uint32_t           PUGL_UNUSED(axis),
-                               const int32_t            PUGL_UNUSED(value120))
+                               const uint32_t           axis,
+                               const int32_t            value120)
 {
-  ((PuglWorldInternals*)data)->scroll.discrete = true;
+  PuglWorldInternals* const impl = (PuglWorldInternals*)data;
+
+  impl->scroll.discrete = true;
+  if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+    impl->scroll.notchesY -= value120 / 120.0;
+  } else {
+    impl->scroll.notchesX += value120 / 120.0;
+  }
 }
 #endif
 
@@ -2299,6 +2312,7 @@ puglWaylandDispatchKey(PuglWorldInternals* const impl,
                        PuglView* const           view,
                        const uint32_t            key,
                        const bool                pressed,
+                       const PuglEventFlags      flags,
                        const double              time)
 {
   PuglWaylandXkb* const xkb     = &impl->xkb;
@@ -2312,6 +2326,7 @@ puglWaylandDispatchKey(PuglWorldInternals* const impl,
 
   PuglEvent event   = {{PUGL_NOTHING, 0U}};
   event.key.type    = pressed ? PUGL_KEY_PRESS : PUGL_KEY_RELEASE;
+  event.key.flags   = flags;
   event.key.time    = time;
   event.key.x       = impl->pointerX;
   event.key.y       = impl->pointerY;
@@ -2565,7 +2580,7 @@ puglWaylandKeyboardRepeated(PuglWorldInternals* const impl,
   if (view && !view->hints[PUGL_IGNORE_KEY_REPEAT]) {
     impl->activationSource = view;
     impl->activationSerial = serial;
-    puglWaylandDispatchKey(impl, view, key, true, time / 1e3);
+    puglWaylandDispatchKey(impl, view, key, true, PUGL_IS_REPEAT, time / 1e3);
   }
   impl->lastEventConsumed = consumed;
 }
@@ -2604,7 +2619,7 @@ puglWaylandKeyboardKey(void* const               data,
   }
 
   const uint64_t focusGeneration = impl->focusGeneration;
-  puglWaylandDispatchKey(impl, view, key, pressed, time / 1e3);
+  puglWaylandDispatchKey(impl, view, key, pressed, 0U, time / 1e3);
 
   if (pressed && impl->keyboardFocus == view && impl->focusGeneration == focusGeneration &&
       !view->hints[PUGL_IGNORE_KEY_REPEAT] && impl->xkb.keymap &&
@@ -2752,7 +2767,7 @@ puglWaylandHandleRepeat(PuglWorldInternals* const impl)
         impl->focusGeneration != focusGeneration) {
       break;
     }
-    puglWaylandDispatchKey(impl, view, key, true, puglWaylandTime(view->world));
+    puglWaylandDispatchKey(impl, view, key, true, PUGL_IS_REPEAT, puglWaylandTime(view->world));
   }
 #else
   (void)impl;
@@ -3910,7 +3925,8 @@ puglWaylandRegistryGlobal(void* const               data,
         registry,
         name,
         &wl_seat_interface,
-        MIN(version, PUGL_WAYLAND_SEAT_VERSION));
+        // The library can be older than the headers.
+        MIN(version, MIN(PUGL_WAYLAND_SEAT_VERSION, (uint32_t)wl_seat_interface.version)));
       wl_seat_add_listener(impl->seat, &puglWaylandSeatListener, impl);
       impl->textInput.seatName = name;
       puglWaylandMakeTextInput(impl);

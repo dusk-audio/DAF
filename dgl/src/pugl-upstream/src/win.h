@@ -56,6 +56,7 @@ struct PuglInternalsImpl {
   bool            mouseTracked;
   bool            fullscreen;
   bool            changingStyle;
+  bool            altSpaceUnused; // the view had no use for the last key, which was Space with Alt
 };
 
 PUGL_API PuglWinPFD

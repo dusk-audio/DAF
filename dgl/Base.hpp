@@ -188,6 +188,8 @@ enum Key {
 enum EventFlag {
     kFlagSendEvent = 1, ///< Event is synthetic
     kFlagIsHint    = 2, ///< Event is a hint (not direct user input)
+    kFlagIsRepeat  = 4, ///< Key press comes from a key that is held down
+    kFlagIsMomentum = 8, ///< Scrolling goes on after the fingers have left the touchpad
 };
 
 /**

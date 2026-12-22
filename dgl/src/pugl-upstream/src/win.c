@@ -1110,12 +1110,6 @@ puglWinHandleImeComposition(PuglView* const view,
 }
 
 static bool
-ignoreKeyEvent(PuglView* view, LPARAM lParam)
-{
-  return view->hints[PUGL_IGNORE_KEY_REPEAT] && (lParam & (1 << 30));
-}
-
-static bool
 isMaximized(const PuglInternals* const impl)
 {
   return impl->fullscreen ? impl->oldPlacement.showCmd == SW_SHOWMAXIMIZED
@@ -1519,9 +1513,16 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
       (event.scroll.dx > 0 ? PUGL_SCROLL_RIGHT : PUGL_SCROLL_LEFT);
     break;
   case WM_KEYDOWN:
-    if (!ignoreKeyEvent(view, lParam)) {
-      initKeyEvent(&event.key, view, true, wParam, lParam);
+  case WM_SYSKEYDOWN:
+    view->impl->altSpaceUnused = false;
+    if (lParam & (1 << 30)) {
+      // The key was down before.
+      if (view->hints[PUGL_IGNORE_KEY_REPEAT]) {
+        break;
+      }
+      event.any.flags |= PUGL_IS_REPEAT;
     }
+    initKeyEvent(&event.key, view, true, wParam, lParam);
     break;
   case WM_KEYUP:
     initKeyEvent(&event.key, view, false, wParam, lParam);
@@ -1594,14 +1595,13 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     event.type = PUGL_FOCUS_OUT;
     break;
   }
-  case WM_SYSKEYDOWN:
-    initKeyEvent(&event.key, view, true, wParam, lParam);
-    break;
   case WM_SYSKEYUP:
     initKeyEvent(&event.key, view, false, wParam, lParam);
     break;
   case WM_SYSCHAR:
-    return TRUE;
+    // Alt and Space open the window's menu, unless the view has used them.
+    return (wParam == L' ' && view->impl->altSpaceUnused)
+             ? DefWindowProcW(view->impl->hwnd, message, wParam, lParam) : TRUE;
   case PUGL_LOCAL_CLIENT_MSG:
     event.client.type  = PUGL_CLIENT;
     event.client.data1 = (uintptr_t)wParam;
@@ -1619,11 +1619,26 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     return 0;
   }
 
-  // A key an embedded view does not use goes to the host, so host shortcuts
-  // keep working while the view has the keyboard focus, see forwardKeyToHost
-  if (puglDispatchEvent(view, &event) == PUGL_UNSUPPORTED && view->parent &&
+  // Alt and F4 close the window even when the view uses all keys, as it does for a text field.
+  // The system would open a menu for others that go with Alt.
+  const HWND hwnd   = view->impl->hwnd;
+  const bool closes = message == WM_SYSKEYDOWN && wParam == VK_F4 &&
+                      event.type == PUGL_KEY_PRESS && !view->parent;
+
+  const PuglStatus status = puglDispatchEvent(view, &event);
+  if (closes) {
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+  }
+
+  if (status == PUGL_UNSUPPORTED &&
       (event.type == PUGL_KEY_PRESS || event.type == PUGL_KEY_RELEASE)) {
-    forwardKeyToHost(view, message, wParam, lParam);
+    if (view->parent) {
+      // A key an embedded view does not use goes to the host, so host shortcuts
+      // keep working while the view has the keyboard focus, see forwardKeyToHost
+      forwardKeyToHost(view, message, wParam, lParam);
+    } else if (message == WM_SYSKEYDOWN && wParam == VK_SPACE) {
+      view->impl->altSpaceUnused = true;
+    }
   }
 
   return 0;

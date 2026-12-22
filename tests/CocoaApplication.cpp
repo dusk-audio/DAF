@@ -7,10 +7,13 @@
 #include <CoreServices/CoreServices.h>
 
 #include "dgl/Application.hpp"
+#include "dgl/TopLevelWidget.hpp"
 #include "dgl/Window.hpp"
 
 #include <cassert>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <unistd.h>
@@ -82,6 +85,145 @@ void checkStartupFiles(Application& app, const char* const startupPath)
     app.idle();
     assert(files == std::vector<std::string>{startupPath});
     app.setOpenFilesCallback({});
+}
+
+struct InputProbe : TopLevelWidget
+{
+    using TopLevelWidget::TopLevelWidget;
+    std::string keys, text;
+    ScrollEvent scroll;
+
+    bool onKeyboard(const KeyboardEvent& event) override
+    {
+        const std::string name = event.key == kKeyShiftL ? "ShiftL"
+                               : event.key == kKeyShiftR ? "ShiftR"
+                               : event.key == kKeySuperL ? "SuperL"
+                               : event.key == kKeyCapsLock ? "CapsLock"
+                               : std::string(1, static_cast<char>(event.key));
+        keys += (event.press ? event.isRepeat() ? " again " : " press " : " release ") + name;
+        return true;
+    }
+
+    bool onCharacterInput(const CharacterInputEvent& event) override
+    {
+        text += event.string;
+        return true;
+    }
+
+    bool onScroll(const ScrollEvent& event) override
+    {
+        scroll = event;
+        return true;
+    }
+
+    void onDisplay() override {}
+};
+
+NSEvent* keyEvent(NSView* view, NSEventType type, NSString* characters, unsigned short keyCode,
+                  NSUInteger flags = 0, BOOL repeat = NO)
+{
+    return [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:flags timestamp:1.0
+        windowNumber:[[view window] windowNumber] context:nil characters:characters
+        charactersIgnoringModifiers:characters isARepeat:repeat keyCode:keyCode];
+}
+
+void checkKeys(Application& app, DGL_NAMESPACE::Window& window, NSView<NSTextInputClient>* view, InputProbe& probe)
+{
+    const auto take = [&probe] {
+        std::string keys;
+        keys.swap(probe.keys);
+        return keys;
+    };
+    const auto hold = [&] {
+        [view keyDown:keyEvent(view, NSEventTypeKeyDown, @"a", 0)];
+        [view keyDown:keyEvent(view, NSEventTypeKeyDown, @"a", 0, 0, YES)];
+        [view keyUp:keyEvent(view, NSEventTypeKeyUp, @"a", 0)];
+        return take();
+    };
+    assert(hold() == " press a again a release a");
+    window.setIgnoringKeyRepeat(true);
+    assert(hold() == " press a release a");
+    window.setIgnoringKeyRepeat(false);
+
+    // A modifier key only sends its state: with the other side's, or without a side if a program sent it.
+    const auto change = [&](unsigned short keyCode, NSUInteger flags) {
+        [view flagsChanged:keyEvent(view, NSEventTypeFlagsChanged, @"", keyCode, flags)];
+    };
+    change(0x38, NX_SHIFTMASK | NX_DEVICELSHIFTKEYMASK);
+    change(0x3C, NX_SHIFTMASK | NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK);
+    change(0x38, NX_SHIFTMASK | NX_DEVICERSHIFTKEYMASK);
+    change(0x3C, 0);
+    assert(take() == " press ShiftL press ShiftR release ShiftL release ShiftR");
+    change(0x37, NX_COMMANDMASK);
+    change(0x37, 0);
+    assert(take() == " press SuperL release SuperL");
+    change(0x39, NX_ALPHASHIFTMASK);
+    assert(take() == " press CapsLock release CapsLock");
+    change(0x39, 0);
+    assert(take() == " press CapsLock release CapsLock");
+
+    // AppKit does not pass on the release of a key while Command is down.
+    for (int i = 0; i < 2; ++i)
+    {
+        [NSApp postEvent:keyEvent(view, NSEventTypeKeyDown, @"z", 6, NSEventModifierFlagCommand) atStart:NO];
+        [NSApp postEvent:keyEvent(view, NSEventTypeKeyUp, @"z", 6, NSEventModifierFlagCommand) atStart:NO];
+    }
+    app.idle();
+    const std::string shortcut = take();
+    if (shortcut != " press z release z press z release z")
+        std::fprintf(stderr, "Command+Z twice sent:%s\n", shortcut.c_str());
+    assert(shortcut == " press z release z press z release z");
+
+    // The character viewer inserts text on its own, not while a key goes down.
+    probe.text.clear();
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0
+        timestamp:1.0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:NO];
+    app.idle();
+    [view insertText:@"\u00e9" replacementRange:NSMakeRange(NSNotFound, 0)];
+    assert(probe.text == "\xc3\xa9");
+}
+
+void checkScrolling(NSView* view, InputProbe& probe)
+{
+    const auto scroll = [&](CGScrollEventUnit unit, int32_t y, int32_t x, int64_t momentum) {
+        const CGEventRef event = CGEventCreateScrollWheelEvent(nullptr, unit, 2, y, x);
+        assert(event != nullptr);
+        CGEventSetIntegerValueField(event, kCGScrollWheelEventMomentumPhase, momentum);
+        probe.scroll = {};
+        [view scrollWheel:[NSEvent eventWithCGEvent:event]];
+        CFRelease(event);
+        return probe.scroll;
+    };
+    const auto near = [](double value, double expected) { return std::abs(value - expected) < 0.001; };
+    const double scale = [[view window] backingScaleFactor];
+
+    // The fingers move the content 40 points down and 10 to the left.
+    Widget::ScrollEvent event = scroll(kCGScrollEventUnitPixel, 40, -10, 0);
+    assert(event.precise && !event.isMomentum());
+    assert(near(event.pixels.getX(), 10 * scale) && near(event.pixels.getY(), 40 * scale));
+    assert(near(event.delta.getX(), 0.5) && near(event.delta.getY(), 2.0));
+    event = scroll(kCGScrollEventUnitPixel, -8, 0, kCGMomentumScrollPhaseContinue);
+    assert(event.precise && event.isMomentum() && near(event.pixels.getY(), -8 * scale));
+
+    event = scroll(kCGScrollEventUnitLine, 3, 0, 0);
+    assert(!event.precise && !event.isMomentum() && near(event.delta.getY(), 3.0));
+    assert(near(event.pixels.getX(), 0.0) && near(event.pixels.getY(), 0.0));
+}
+
+void checkInputEvents()
+{
+    Application app(true);
+    DGL_NAMESPACE::Window window(app);
+    InputProbe probe(window);
+    window.setSize(200, 120);
+    window.show();
+    window.focus();
+    app.idle();
+    auto* const view = reinterpret_cast<NSView<NSTextInputClient>*>(window.getNativeWindowHandle());
+    checkScrolling(view, probe);
+    checkKeys(app, window, view, probe);
+    window.close();
+    app.idle();
 }
 
 void checkNativeTimerRegistersDglTimer()
@@ -276,6 +418,7 @@ int main()
         assert([native delegate] == host && [native mainMenu] == hostMenu);
         [native setDelegate:nil];
         [native setMainMenu:nil];
+        checkInputEvents();
         checkNativeTimerRegistersDglTimer();
         checkNativeWaitPeerLifetime();
         unlink(startupPath);

@@ -108,6 +108,9 @@ struct InputEvent {
     uint32_t character;
 };
 
+static std::string keys; // P is a press, r a repeated one and R a release
+static bool usesKeys = true;
+
 static PuglStatus onEvent(PuglView* view, const PuglEvent* event)
 {
     auto& events = *static_cast<std::vector<InputEvent>*>(puglGetHandle(view));
@@ -118,7 +121,48 @@ static PuglStatus onEvent(PuglView* view, const PuglEvent* event)
     }
     else if (event->type == PUGL_TEXT)
         events.push_back({event->type, event->text.string, -1, -1, event->text.character});
+    else if (event->type == PUGL_KEY_PRESS || event->type == PUGL_KEY_RELEASE)
+    {
+        keys += event->type == PUGL_KEY_RELEASE ? 'R' : (event->key.flags & PUGL_IS_REPEAT) != 0 ? 'r' : 'P';
+        return usesKeys ? PUGL_SUCCESS : PUGL_UNSUPPORTED;
+    }
     return PUGL_SUCCESS;
+}
+
+static std::string holdKey(const HWND hwnd, const UINT down, const UINT up)
+{
+    const LPARAM first = 1 | (MapVirtualKeyW('B', MAPVK_VK_TO_VSC) << 16);
+    keys.clear();
+    SendMessageW(hwnd, down, 'B', first);
+    SendMessageW(hwnd, down, 'B', first | (LPARAM(1) << 30));
+    SendMessageW(hwnd, up, 'B', first | (LPARAM(3) << 30));
+    return keys;
+}
+
+static WNDPROC viewProc = nullptr;
+static std::vector<WPARAM> commands;
+
+static LRESULT CALLBACK recordCommand(const HWND hwnd, const UINT message, const WPARAM wParam, const LPARAM lParam)
+{
+    if (message != WM_SYSCOMMAND)
+        return CallWindowProcW(viewProc, hwnd, message, wParam, lParam);
+    commands.push_back(wParam & 0xFFF0);
+    return 0;
+}
+
+// Return what Windows does with a key and Alt after the view has had them.
+static std::vector<WPARAM> pressWithAlt(const HWND hwnd, const UINT key, const WPARAM character)
+{
+    const LPARAM lParam = 1 | (MapVirtualKeyW(key, MAPVK_VK_TO_VSC) << 16) | (LPARAM(1) << 29);
+    commands.clear();
+    SendMessageW(hwnd, WM_SYSKEYDOWN, key, lParam);
+    if (character != 0)
+        SendMessageW(hwnd, WM_SYSCHAR, character, lParam);
+    SendMessageW(hwnd, WM_SYSKEYUP, key, lParam | (LPARAM(3) << 30));
+    MSG message;
+    while (PeekMessageW(&message, hwnd, 0, 0, PM_REMOVE))
+        DispatchMessageW(&message);
+    return commands;
 }
 
 int main()
@@ -229,6 +273,26 @@ int main()
     SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
     assert(events.size() == 19 && events.back().type == PUGL_TEXT_PREEDIT && events.back().text.empty());
     assert(ime.contextAccesses == ime.contextReleases);
+
+    assert(holdKey(hwnd, WM_KEYDOWN, WM_KEYUP) == "PrR");
+    assert(holdKey(hwnd, WM_SYSKEYDOWN, WM_SYSKEYUP) == "PrR");
+    assert(puglSetViewHint(view, PUGL_IGNORE_KEY_REPEAT, PUGL_TRUE) == PUGL_SUCCESS);
+    assert(holdKey(hwnd, WM_KEYDOWN, WM_KEYUP) == "PR");
+    assert(holdKey(hwnd, WM_SYSKEYDOWN, WM_SYSKEYUP) == "PR");
+
+    // Windows only closes the active window.
+    assert(puglShow(view, PUGL_SHOW_PASSIVE) == PUGL_SUCCESS);
+    SetActiveWindow(hwnd);
+    assert(GetActiveWindow() == hwnd);
+    viewProc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(recordCommand)));
+    assert(pressWithAlt(hwnd, VK_F4, 0) == std::vector<WPARAM>{SC_CLOSE});
+    assert(pressWithAlt(hwnd, VK_SPACE, L' ').empty());
+    usesKeys = false;
+    assert(pressWithAlt(hwnd, VK_F4, 0) == std::vector<WPARAM>{SC_CLOSE});
+    assert(pressWithAlt(hwnd, VK_SPACE, L' ') == std::vector<WPARAM>{SC_KEYMENU});
+    assert(pressWithAlt(hwnd, VK_MENU, 0).empty() && pressWithAlt(hwnd, 'B', L'b').empty());
+    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(viewProc));
 
     puglFreeView(view);
     puglFreeWorld(world);

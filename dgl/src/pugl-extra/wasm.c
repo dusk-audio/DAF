@@ -267,6 +267,7 @@ puglKeyCallback(const int eventType, const EmscriptenKeyboardEvent* const keyEve
 
   PuglEvent event = {{PUGL_NOTHING, 0}};
   event.key.type = eventType == EMSCRIPTEN_EVENT_KEYDOWN ? PUGL_KEY_PRESS : PUGL_KEY_RELEASE;
+  event.key.flags = keyEvent->repeat ? PUGL_IS_REPEAT : 0U;
   event.key.time = keyEvent->timestamp / 1e3;
   // event.key.x     = xevent.xkey.x;
   // event.key.y     = xevent.xkey.y;
@@ -306,6 +307,7 @@ puglKeyCallback(const int eventType, const EmscriptenKeyboardEvent* const keyEve
       d_debug("resulting string is '%s'", str);
 
       event.text.type      = PUGL_TEXT;
+      event.text.flags     = 0U;
       event.text.character = event.key.key;
       memcpy(event.text.string, str, sizeof(event.text.string));
       st1 = puglDispatchEventWithContext(view, &event);

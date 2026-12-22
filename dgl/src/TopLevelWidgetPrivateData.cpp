@@ -134,6 +134,8 @@ bool TopLevelWidget::PrivateData::scrollEvent(const ScrollEvent& ev)
         rev.absolutePos.setY(ev.absolutePos.getY() / autoScaleFactor);
         rev.delta.setX(ev.delta.getX() / autoScaleFactor);
         rev.delta.setY(ev.delta.getY() / autoScaleFactor);
+        rev.pixels.setX(ev.pixels.getX() / autoScaleFactor);
+        rev.pixels.setY(ev.pixels.getY() / autoScaleFactor);
     }
 
     // propagate event to all subwidgets recursively

@@ -15,6 +15,7 @@
 #include <pugl/pugl.h>
 
 #include <X11/X.h>
+#include <X11/XKBlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xresource.h>
@@ -303,8 +304,9 @@ puglInitWorldInternals(const PuglWorldType type, const PuglWorldFlags flags)
     return NULL;
   }
 
-  impl->display     = display;
-  impl->scaleFactor = puglX11ScaleFromResources(XResourceManagerString(display));
+  impl->display          = display;
+  impl->detectableRepeat = XkbSetDetectableAutoRepeat(display, True, NULL);
+  impl->scaleFactor      = puglX11ScaleFromResources(XResourceManagerString(display));
 
   // Intern the various atoms we'll need
 
@@ -1092,6 +1094,7 @@ puglRealize(PuglView* const view)
   attr.event_mask |= FocusChangeMask;
   attr.event_mask |= KeyPressMask;
   attr.event_mask |= KeyReleaseMask;
+  attr.event_mask |= KeymapStateMask;
   attr.event_mask |= LeaveWindowMask;
   attr.event_mask |= PointerMotionMask;
   attr.event_mask |= PropertyChangeMask;
@@ -1414,6 +1417,43 @@ lookupString(XIC xic, XKeyEvent* const key, char* const str, const int capacity,
 #endif
 }
 
+/// Return whether a key goes up only to be pressed again at once, because it is held. Servers without
+/// detectable auto-repeat report that before each repeat, and other clients can send it.
+static bool
+isRepeatRelease(const PuglWorldInternals* const impl, const XKeyEvent* const release)
+{
+  XEvent next;
+  if ((impl->detectableRepeat && !release->send_event) ||
+      !XEventsQueued(impl->display, QueuedAfterReading)) {
+    return false;
+  }
+  XPeekEvent(impl->display, &next);
+  return next.type == KeyPress && next.xkey.window == release->window &&
+         next.xkey.keycode == release->keycode && next.xkey.time == release->time;
+}
+
+static bool
+setKeyHeld(PuglWorldInternals* const impl, const unsigned keycode, const bool held)
+{
+  char* const byte    = &impl->heldKeys[keycode / 8U];
+  const int   bit     = 1 << (keycode % 8U);
+  const bool  wasHeld = *byte & bit;
+  *byte = (char)(held ? *byte | bit : *byte & ~bit);
+  return wasHeld;
+}
+
+/// Return the record of a key event that an input method hands back, or null for a new one
+static PuglX11FilteredKey*
+findFilteredKey(PuglWorldInternals* const impl, const XKeyEvent* const event)
+{
+  for (PuglX11FilteredKey& key : impl->filteredKeys) {
+    if (key.type == event->type && key.keycode == event->keycode && key.time == event->time) {
+      return &key;
+    }
+  }
+  return NULL;
+}
+
 static void
 translateKey(PuglView* const view, XEvent* const xevent, PuglEvent* const event,
              char* const text, const int capacity, char** const longText)
@@ -1421,6 +1461,34 @@ translateKey(PuglView* const view, XEvent* const xevent, PuglEvent* const event,
   const unsigned state  = xevent->xkey.state;
   const bool     filter = XFilterEvent(xevent, None);
   if (filter && view->textInputEnabled) {
+    event->type = PUGL_NOTHING;
+    return;
+  }
+
+  // An input method server hands back the keys it has no use for. Without text input the view had
+  // them at once, so only their text is new. A press without a key code is nothing but text.
+  PuglWorldInternals* const impl     = view->world->impl;
+  PuglX11FilteredKey* const returned = findFilteredKey(impl, &xevent->xkey);
+  const bool textOnly = returned || !xevent->xkey.keycode;
+  bool       ignored  = returned && returned->ignored;
+  if (returned) {
+    returned->type = 0;
+  } else if (!textOnly) {
+    // A host that passes on its own key events may keep the releases to itself.
+    const bool press = xevent->type == KeyPress;
+    if (setKeyHeld(impl, xevent->xkey.keycode, press && !xevent->xkey.send_event) && press) {
+      event->key.flags |= PUGL_IS_REPEAT;
+      ignored = view->hints[PUGL_IGNORE_KEY_REPEAT];
+    }
+  }
+  if (filter) {
+    PuglX11FilteredKey* const key = &impl->filteredKeys[impl->nextFilteredKey++ % 16U];
+    key->type    = xevent->type;
+    key->keycode = xevent->xkey.keycode;
+    key->time    = xevent->xkey.time;
+    key->ignored = ignored;
+  }
+  if (ignored) {
     event->type = PUGL_NOTHING;
     return;
   }
@@ -1463,22 +1531,28 @@ translateKey(PuglView* const view, XEvent* const xevent, PuglEvent* const event,
     if (length > 0 && (status == XLookupChars || status == XLookupBoth)) {
       commit[length] = '\0';
       if (view->textInputEnabled) {
-        // XIM also sends synthetic key presses with keycode zero for committed strings.
-        if (xevent->xkey.keycode == 0) {
+        if (textOnly) {
           event->type = PUGL_NOTHING;
         }
         return;
       }
 
       // Dispatch key event now
-      puglDispatchEvent(view, event);
+      if (!textOnly) {
+        puglDispatchEvent(view, event);
+      }
 
       // "Return" a text event in its place
       event->text.type      = PUGL_TEXT;
+      event->text.flags    &= ~(PuglEventFlags)PUGL_IS_REPEAT;
       event->text.character = puglDecodeUTF8((const uint8_t*)text);
       memcpy(event->text.string, text, sizeof(event->text.string));
     }
     commit[0] = '\0';
+  }
+
+  if (textOnly && event->type != PUGL_TEXT) {
+    event->type = PUGL_NOTHING;
   }
 }
 
@@ -2508,20 +2582,21 @@ dispatchX11Events(PuglWorld* const world)
       continue;
     }
 
+    // Follows each FocusIn, without a window: the keys may have changed while others had the focus
+    if (xevent.type == KeymapNotify) {
+      memcpy(world->impl->heldKeys, xevent.xkeymap.key_vector, sizeof(world->impl->heldKeys));
+      continue;
+    }
+
     PuglView* const view = findView(world, xevent.xany.window);
     if (!view) {
       continue;
     }
 
     // Handle special events
-    PuglInternals* const impl = view->impl;
-    if (xevent.type == KeyRelease && view->hints[PUGL_IGNORE_KEY_REPEAT]) {
-      XEvent next;
-      if (XCheckTypedWindowEvent(display, impl->win, KeyPress, &next) &&
-          next.type == KeyPress && next.xkey.time == xevent.xkey.time &&
-          next.xkey.keycode == xevent.xkey.keycode) {
-        continue;
-      }
+    if (xevent.type == KeyRelease && isRepeatRelease(world->impl, &xevent.xkey)) {
+      setKeyHeld(world->impl, xevent.xkey.keycode, true);
+      continue;
     } else if (xevent.type == SelectionClear) {
       PuglX11Clipboard* const board =
         getX11SelectionClipboard(view, xevent.xselectionclear.selection);

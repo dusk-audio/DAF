@@ -112,6 +112,8 @@ typedef enum {
 typedef enum {
   PUGL_IS_SEND_EVENT = 1U << 0U, ///< Event is synthetic
   PUGL_IS_HINT       = 1U << 1U, ///< Event is a hint (not direct user input)
+  PUGL_IS_REPEAT     = 1U << 2U, ///< Key press comes from a key that is held down
+  PUGL_IS_MOMENTUM   = 1U << 3U, ///< Scroll goes on after the fingers have left the touchpad
 } PuglEventFlag;
 
 /// Bitwise OR of #PuglEventFlag values
@@ -417,6 +419,9 @@ typedef struct {
    Alternatively, the raw `keycode` can be used to work directly with physical
    keys, but note that this value isn't portable and differs between platforms
    and hardware.
+
+   While a key is held, further presses with #PUGL_IS_REPEAT may follow the
+   first one.  There is a single release, when the key goes up.
 */
 typedef struct {
   PuglEventType  type;    ///< #PUGL_KEY_PRESS or #PUGL_KEY_RELEASE
@@ -559,6 +564,10 @@ typedef struct {
    1.0 scrolls 1 line up.  Some systems and devices support finer resolution
    and/or higher values for fast scrolls, so programs should handle any value
    gracefully.
+
+   A touchpad also measures how far the fingers have moved.  Where the system
+   passes that on, `precise` is true and `pixelX` and `pixelY` have the distance
+   in the view's pixels, with the signs of `dx` and `dy`.
 */
 typedef struct {
   PuglEventType       type;      ///< #PUGL_SCROLL
@@ -572,6 +581,9 @@ typedef struct {
   PuglScrollDirection direction; ///< Scroll direction
   double              dx;        ///< Scroll X distance in lines
   double              dy;        ///< Scroll Y distance in lines
+  bool                precise;   ///< True if the distance was measured in pixels
+  double              pixelX;    ///< Scroll X distance in pixels if precise, or 0
+  double              pixelY;    ///< Scroll Y distance in pixels if precise, or 0
 } PuglScrollEvent;
 
 /**

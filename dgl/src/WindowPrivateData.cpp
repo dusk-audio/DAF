@@ -1914,6 +1914,8 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
             ev.delta = Point<double>(event->scroll.dx, event->scroll.dy);
         }
         ev.direction = static_cast<ScrollDirection>(event->scroll.direction);
+        ev.precise = event->scroll.precise;
+        ev.pixels = Point<double>(event->scroll.pixelX, event->scroll.pixelY);
         ev.absolutePos = ev.pos;
         pData->onPuglScroll(ev);
         break;
