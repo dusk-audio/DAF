@@ -100,8 +100,11 @@ inline void checkApplicationEventLoop(
         });
         assert(timer);
         app.exec();
+        const auto elapsed = steady_clock::now() - start;
         std::sort(lateness.begin(), lateness.end());
         assert(lateness[lateness.size() / 2] < interval / 4);
+        // A busy machine may miss a tick now and then, but not every other one.
+        assert(elapsed < interval * 16);
         assert(app.removeTimer(timer));
     }
 }

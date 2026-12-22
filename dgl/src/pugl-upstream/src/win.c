@@ -2001,6 +2001,9 @@ public:
     lastSample_ = 0.0;
   }
 
+  /// Keep the time until the next sample out of the rate that is worked out from them
+  void pause() { observationStart_ = 0.0; }
+
   bool sample(double& time, double& rate)
   {
     if (output_) {
@@ -2297,6 +2300,7 @@ puglWinRunFrameClock(PuglWinFrameClock* const clock)
       const bool hidden = coverage.hides(window);
       coverageTime = hidden ? 0.0 : start + 0.1;
       if (hidden) {
+        source.pause();
         lock.lock();
         clock->changed.wait_for(lock, std::chrono::milliseconds(100), [clock, generation] {
           return clock->stop || generation != clock->visibilityGeneration;

@@ -59,14 +59,17 @@ static bool measureFrameCadence(DGL_NAMESPACE::Application& app)
                      frames, elapsed);
     assert(elapsed >= measurementSeconds);
 
-    // Only a display that is not real may have no refresh rate, Xvfb's for one. Frames then come at 60 Hz.
-   #if !defined(_WIN32)
-    assert(refreshRate > 0.0 || app.getWindowSystem() == DGL_NAMESPACE::Application::kWindowSystemX11);
-   #endif
-    const double expected = refreshRate > 0.0 ? refreshRate : 60.0;
     const double measured = (frames - 1) / elapsed;
     std::fprintf(stderr, "Frame pacing measured %.1f Hz with %.1f Hz reported\n", measured, refreshRate);
-    return std::abs(measured - expected) <= expected * 0.30;
+    if (refreshRate > 0.0)
+        return std::abs(measured - refreshRate) <= refreshRate * 0.30;
+
+    // Only a display that is not real should have no refresh rate, Xvfb's for one. Frames then come at 60 Hz, or
+    // more often if the driver can still count those of a faster display.
+   #if !defined(_WIN32)
+    assert(app.getWindowSystem() == DGL_NAMESPACE::Application::kWindowSystemX11);
+   #endif
+    return measured >= 60.0 * 0.70;
 }
 
 static void checkFrameCadence(DGL_NAMESPACE::Application& app)
@@ -94,14 +97,20 @@ static void checkCoveredWindow(DGL_NAMESPACE::Application& app)
     assert(SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE));
 
     unsigned frames = 0;
+    double rate = 0.0, resumedRate = 0.0;
     std::atomic<bool> covered(false), uncover(false), uncovered(false);
     bool resumed = false;
-    assert(window.setFrameCallback([&](double, double) {
+    assert(window.setFrameCallback([&](double, const double refreshRate) {
         ++frames;
         if (uncovered)
         {
             resumed = true;
+            resumedRate = refreshRate;
             app.quit();
+        }
+        else
+        {
+            rate = refreshRate;
         }
     }));
     const auto framesWithin = [&](const milliseconds timeout) {
@@ -115,6 +124,10 @@ static void checkCoveredWindow(DGL_NAMESPACE::Application& app)
         return frames != before;
     };
     assert(framesWithin(seconds(3)));
+    // Without a rate from the display, it takes a while to measure one.
+    const auto measuredBy = Clock::now() + milliseconds(700);
+    while (Clock::now() < measuredBy)
+        framesWithin(milliseconds(100));
 
     RECT bounds;
     assert(GetWindowRect(hwnd, &bounds));
@@ -157,6 +170,9 @@ static void checkCoveredWindow(DGL_NAMESPACE::Application& app)
     assert(app.removeTimer(watchdog));
     assert(stopped);
     assert(resumed);
+    // The time without frames does not count towards the rate.
+    std::fprintf(stderr, "Covering the window changed %.1f Hz reported to %.1f Hz\n", rate, resumedRate);
+    assert(resumedRate >= rate * 0.5);
     window.close();
 }
 #endif
