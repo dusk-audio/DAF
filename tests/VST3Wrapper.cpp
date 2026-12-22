@@ -365,19 +365,41 @@ static v3_result processBlock(v3_audio_processor_cpp** const processor,
     return (*processor)->proc.process(processor, &data);
 }
 
+static bool enterModule()
+{
+   #if defined(DAF_OS_WINDOWS)
+    return InitDll();
+   #elif defined(DAF_OS_MAC)
+    return bundleEntry(nullptr);
+   #else
+    return ModuleEntry(nullptr);
+   #endif
+}
+
+static bool leaveModule()
+{
+   #if defined(DAF_OS_WINDOWS)
+    return ExitDll();
+   #elif defined(DAF_OS_MAC)
+    return bundleExit();
+   #else
+    return ModuleExit();
+   #endif
+}
+
 // --------------------------------------------------------------------------------------------------------------------
 
 int main()
 {
     USE_NAMESPACE_DAF;
 
-   #if defined(DAF_OS_WINDOWS)
-    DAF_ASSERT_EQUAL(InitDll(), true, "InitDll must succeed");
-   #elif defined(DAF_OS_MAC)
-    DAF_ASSERT_EQUAL(bundleEntry(nullptr), true, "bundleEntry must succeed");
-   #else
-    DAF_ASSERT_EQUAL(ModuleEntry(nullptr), true, "ModuleEntry must succeed");
-   #endif
+    DAF_ASSERT_EQUAL(enterModule(), true, "the module entry must succeed");
+
+    // Another loader in this process that comes and goes leaves the module as the first one needs it: the class info
+    // read next is made from what the entry set up.
+    DAF_ASSERT_EQUAL(enterModule(), true, "a second module entry must succeed");
+    DAF_ASSERT_EQUAL(leaveModule(), true, "its exit must succeed");
+    DAF_ASSERT_NOT_EQUAL(sPlugin.get(), nullptr, "only the last module exit may undo the first entry");
 
     v3_plugin_factory_cpp** const factory = (v3_plugin_factory_cpp**)GetPluginFactory();
     DAF_ASSERT_NOT_EQUAL(factory, nullptr, "GetPluginFactory must return the factory");
@@ -811,13 +833,15 @@ int main()
     (*component)->unref(component);
     (*factory)->unref(factory);
 
-   #if defined(DAF_OS_WINDOWS)
-    ExitDll();
-   #elif defined(DAF_OS_MAC)
-    bundleExit();
-   #else
-    ModuleExit();
-   #endif
+    DAF_ASSERT_EQUAL(leaveModule(), true, "the last module exit must succeed");
+    DAF_ASSERT_EQUAL(sPlugin.get(), nullptr, "the last module exit must undo the first entry");
+
+    // one exit too many fails without doing anything, and the module can be used again
+    DAF_ASSERT_EQUAL(leaveModule(), false, "an exit without an entry must fail");
+    DAF_ASSERT_EQUAL(enterModule(), true, "the module entry must succeed again");
+    DAF_ASSERT_NOT_EQUAL(sPlugin.get(), nullptr, "an entry after the last exit must set the module up again");
+    DAF_ASSERT_EQUAL(leaveModule(), true, "its exit must succeed");
+    DAF_ASSERT_EQUAL(sPlugin.get(), nullptr, "and undo it");
 
     d_stdout("VST3 wrapper tests passed");
     return 0;

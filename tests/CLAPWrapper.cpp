@@ -233,6 +233,12 @@ int main()
 
     DAF_ASSERT_EQUAL(clap_entry.init(""), true, "clap_entry.init must succeed");
 
+    // Another loader in this process that comes and goes leaves the entry as the first one needs it: the descriptor
+    // read next is made from what init set up.
+    DAF_ASSERT_EQUAL(clap_entry.init(""), true, "a second clap_entry.init must succeed");
+    clap_entry.deinit();
+    DAF_ASSERT_NOT_EQUAL(sPlugin.get(), nullptr, "only the last clap_entry.deinit may undo the first init");
+
     const clap_plugin_factory_t* const factory =
         static_cast<const clap_plugin_factory_t*>(clap_entry.get_factory(CLAP_PLUGIN_FACTORY_ID));
     DAF_ASSERT_NOT_EQUAL(factory, nullptr, "the plugin factory must be available");
@@ -594,6 +600,14 @@ int main()
 
     h.plugin->destroy(h.plugin);
     clap_entry.deinit();
+    DAF_ASSERT_EQUAL(sPlugin.get(), nullptr, "the last clap_entry.deinit must undo the first init");
+
+    // one deinit too many does nothing, and the entry can be used again
+    clap_entry.deinit();
+    DAF_ASSERT_EQUAL(clap_entry.init(""), true, "clap_entry.init must succeed again");
+    DAF_ASSERT_NOT_EQUAL(sPlugin.get(), nullptr, "init after the last deinit must set the entry up again");
+    clap_entry.deinit();
+    DAF_ASSERT_EQUAL(sPlugin.get(), nullptr, "its deinit must undo it");
 
     d_stdout("CLAP wrapper tests passed");
     return 0;

@@ -40,6 +40,7 @@
 #include "DafPluginStateParser.hpp"
 #include "DafPluginStateUpdates.hpp"
 #include "../DafPluginUtils.hpp"
+#include "../extra/Mutex.hpp"
 #include "../extra/ScopedPointer.hpp"
 
 #define DAF_VST3_MAX_BUFFER_SIZE 32768
@@ -5675,12 +5676,22 @@ const void* GetPluginFactory(void)
 # define EXITFNNAME ModuleExit
 #endif
 
+// Several loaders in one process may enter the module, a host and a plugin that hosts plugins for example: what the
+// first entry sets up stays until the last of them has left.
+static Mutex sModuleMutex;
+static uint32_t sModuleEntryCount = 0;
+
 DAF_PLUGIN_EXPORT
 bool ENTRYFNNAME(ENTRYFNNAMEARGS);
 
 bool ENTRYFNNAME(ENTRYFNNAMEARGS)
 {
     USE_NAMESPACE_DAF;
+
+    const MutexLocker cml(sModuleMutex);
+
+    if (sModuleEntryCount++ != 0)
+        return true;
 
     // find plugin bundle
     static String bundlePath;
@@ -5736,7 +5747,16 @@ bool EXITFNNAME(void);
 
 bool EXITFNNAME(void)
 {
-    DAF_NAMESPACE::sPlugin = nullptr;
+    USE_NAMESPACE_DAF;
+
+    const MutexLocker cml(sModuleMutex);
+
+    if (sModuleEntryCount == 0)
+        return false;
+
+    if (--sModuleEntryCount == 0)
+        sPlugin = nullptr;
+
     return true;
 }
 
