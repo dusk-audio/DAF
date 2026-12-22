@@ -317,6 +317,11 @@ jobs:
           cmake -S tests/window-state -B build-window-state -DCMAKE_BUILD_TYPE=Release
           cmake --build build-window-state -j "$(sysctl -n hw.logicalcpu)"
           ctest --test-dir build-window-state --output-on-failure
+      - name: Test the native file dialog
+        run: |
+          cmake -S tests/file-browser -B build-file-browser -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-file-browser -j "$(sysctl -n hw.logicalcpu)"
+          ctest --test-dir build-file-browser --output-on-failure --no-tests=error
       - name: Embed CLAP and VST3 editors
         run: |
           cmake -S tests/plugin-editor-host -B build-editor-host -DCMAKE_BUILD_TYPE=Release \
@@ -369,6 +374,11 @@ jobs:
        cmake -S tests/window-state -B build-window-state -G"Visual Studio 17 2022" -A"x64"
        cmake --build build-window-state --config Release
        ctest --test-dir build-window-state -C Release --output-on-failure --no-tests=error
+    - name: Test the native file dialog
+      run: |
+       cmake -S tests/file-browser -B build-file-browser -G"Visual Studio 17 2022" -A"x64"
+       cmake --build build-file-browser --config Release
+       ctest --test-dir build-file-browser -C Release --output-on-failure --no-tests=error
     - name: Embed CLAP and VST3 editors
       run: |
        cmake -S tests/plugin-editor-host -B build-editor-host -G"Visual Studio 17 2022" -A"x64" "-DDAF_EDITOR_TEST_PLUGIN_DIR=$pwd/build/bin"

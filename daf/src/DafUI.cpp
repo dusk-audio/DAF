@@ -505,6 +505,20 @@ bool UI::openFileBrowser(const FileBrowserOptions& options)
 {
     return getWindow().openFileBrowser((DGL_NAMESPACE::FileBrowserOptions&)options);
 }
+
+bool UI::openFileBrowser(const FileBrowserOptions& options,
+                         std::function<void(const FileBrowserResult& result)> callback)
+{
+    DAF_SAFE_ASSERT_RETURN(callback != nullptr, false);
+
+    DGL_NAMESPACE::Window& window(getWindow());
+    return window.openFileBrowser((DGL_NAMESPACE::FileBrowserOptions&)options,
+                                  [callback, &window](const DGL_NAMESPACE::FileBrowserResult& result) {
+        // the answer can load an image, as in uiFileBrowserSelected()
+        const DGL_NAMESPACE::Window::ScopedGraphicsContext context(window);
+        callback((const FileBrowserResult&)result);
+    });
+}
 #endif
 
 #if DAF_PLUGIN_WANT_DIRECT_ACCESS

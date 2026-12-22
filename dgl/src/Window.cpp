@@ -30,6 +30,7 @@ START_NAMESPACE_DGL
 Window::ScopedGraphicsContext::ScopedGraphicsContext(Window& win)
     : window(win),
       ppData(nullptr),
+      alive(win.pData->idleAlive),
       active(false),
       reenter(false)
 {
@@ -55,6 +56,7 @@ Window::ScopedGraphicsContext::ScopedGraphicsContext(Window& win)
 Window::ScopedGraphicsContext::ScopedGraphicsContext(Window& win, Window& transientWin)
     : window(win),
       ppData(transientWin.pData),
+      alive(win.pData->idleAlive),
       active(false),
       reenter(false)
 {
@@ -76,7 +78,8 @@ void Window::ScopedGraphicsContext::done()
 {
     if (active)
     {
-        puglBackendLeave(window.pData->view);
+        if (*alive)
+            puglBackendLeave(window.pData->view);
         active = false;
     }
 
@@ -877,7 +880,16 @@ bool Window::anyWidgetWantsKeyboardFocus()
 #ifdef DGL_USE_FILE_BROWSER
 bool Window::openFileBrowser(const FileBrowserOptions& options)
 {
-    return pData->openFileBrowser(options);
+    return openFileBrowser(options, nullptr);
+}
+
+bool Window::openFileBrowser(const FileBrowserOptions& options,
+                             std::function<void(const FileBrowserResult& result)> callback)
+{
+    FileBrowserOptions windowOptions = options;
+    if (windowOptions.parentHandle == nullptr)
+        windowOptions.parentHandle = getPortalParentHandle();
+    return pData->openFileBrowser(windowOptions, std::move(callback));
 }
 #endif
 

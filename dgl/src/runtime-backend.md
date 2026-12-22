@@ -183,8 +183,8 @@ build answers with a constant, so the test folds away there. The places that nee
 - `Window.cpp`: `getPortalParentHandle` answers `x11:` or `wayland:` by the view's backend.
 - The file browser and web view of a `both` build are the X11 ones. For a Wayland view,
   `openFileBrowser` passes `fileBrowserCreate` the view's backend, and the file browser then opens
-  no X11 connection: the portal gets no parent and centres the dialog, as in a Wayland-only build,
-  and without a portal the call fails instead of falling back to the X11-only libsofd dialog. A
+  no X11 connection: without a portal the call fails instead of falling back to the X11-only libsofd
+  dialog, as in a Wayland-only build. The portal gets the parent handle of either backend. A
   Wayland view gets no web view either, which a Wayland-only build cannot create. A standalone whose UI is
   a web view (`DAF_UI_USE_WEB_VIEW` in a JACK or DSSI build) therefore asks for X11, XWayland included,
   even on a Wayland desktop, and opens nothing where there is no X server rather than a blank window.
@@ -254,8 +254,8 @@ fails the test rather than turn it into a check that nothing opens.
   the portal parent handle, the file browser, the web view (none for a Wayland window), the
   clipboard paste loop, and following pugl's scale factor. Without a portal, only an X11 window gets
   the X11 dialog. Then a stand-in portal on a private session bus answers the dialog of either
-  backend, and the window has to get the file it chose, with an `x11:` parent named for an X11
-  window and none for a Wayland one. The portal sends the call's reply, a `Response` for another
+  backend, and the window has to get the file it chose, with the window's `getPortalParentHandle` as
+  the parent. The portal sends the call's reply, a `Response` for another
   request and the dialog's own `Response` back to back, as a portal serving two dialogs might,
   and the window must get the file from its own. Where no `dbus-daemon` can be started, it says so and skips that.
   Last, it asks for an `Application` on each backend, a program on X11 and on Wayland and a module on Wayland,

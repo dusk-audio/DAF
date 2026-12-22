@@ -28,6 +28,7 @@
 #endif
 
 #include <functional>
+#include <memory>
 #include <vector>
 
 #ifdef DAF_NAMESPACE
@@ -108,7 +109,8 @@ public:
         /** Destructor for clearing current context, if not done yet */
         ~ScopedGraphicsContext();
 
-        /** Early context clearing, useful for standalone windows not created by you. */
+        /** Early context clearing, useful for standalone windows not created by you.
+            There is nothing to clear if the window is gone by then. */
         void done();
 
         /** Get a valid context back again. */
@@ -120,6 +122,7 @@ public:
     private:
         Window& window;
         Window::PrivateData* const ppData;
+        const std::shared_ptr<bool> alive;
         bool active;
         bool reenter;
     };
@@ -707,9 +710,18 @@ public:
       If a path is selected, onFileSelected() will be called with the user chosen path.
       If the user cancels or does not pick a file, onFileSelected() will be called with nullptr as filename.
 
+      Returns false if the system cannot show a dialog for these options.
       This function does not block the event loop.
     */
     bool openFileBrowser(const DGL_NAMESPACE::FileBrowserOptions& options = FileBrowserOptions());
+
+   /**
+      Open a file browser dialog as above, but call @a callback with the answer instead of onFileSelected().
+      It gets every path that the user chose, or none if the user cancels, together with the filter.
+      There is no answer if this window closes or opens another dialog first.
+    */
+    bool openFileBrowser(const DGL_NAMESPACE::FileBrowserOptions& options,
+                         std::function<void(const DGL_NAMESPACE::FileBrowserResult& result)> callback);
    #endif
 
    #ifdef DGL_USE_WEB_VIEW

@@ -30,7 +30,18 @@
 #include "dgl/src/TopLevelWidgetPrivateData.cpp"
 #include "dgl/src/Widget.cpp"
 #include "dgl/src/WidgetPrivateData.cpp"
+
+START_NAMESPACE_DGL
+static unsigned contextsLeft = 0;
+static bool testBackendLeave(PuglView* const view)
+{
+    ++contextsLeft;
+    return puglBackendLeave(view);
+}
+END_NAMESPACE_DGL
+#define puglBackendLeave testBackendLeave
 #include "dgl/src/Window.cpp"
+#undef puglBackendLeave
 
 START_NAMESPACE_DGL
 static bool forceRealizeFailure = false;
@@ -291,7 +302,7 @@ public:
     {
         USE_NAMESPACE_DGL;
         const PuglArea max = puglGetSizeHint(pData->view, PUGL_MAX_SIZE);
-        return Size<uint>(max.width, max.height);
+        return DGL_NAMESPACE::Size<uint>(max.width, max.height);
     }
 
     bool followsPuglScaleFactor() const
@@ -922,6 +933,19 @@ int main()
             }
             DAF_ASSERT_EQUAL(parent.contextIsCurrent(), true, "different-window scope restores its caller");
         }
+    }
+
+    // What runs in a scope can destroy the window, as the answer to a file dialog can.
+    {
+        Application app(true);
+        DAF_NAMESPACE::PluginWindow* const win = new DAF_NAMESPACE::PluginWindow(app, 160, 160, 1.0);
+        const unsigned before = DGL_NAMESPACE::contextsLeft;
+        {
+            const Window::ScopedGraphicsContext scope(*win);
+            DAF_ASSERT_EQUAL(win->contextIsCurrent(), true, "the scope is in the window's context");
+            delete win;
+        }
+        DAF_ASSERT_EQUAL(DGL_NAMESPACE::contextsLeft, before, "a scope leaves a window alone that is gone");
     }
    #endif
 

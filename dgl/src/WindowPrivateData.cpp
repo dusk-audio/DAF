@@ -314,11 +314,7 @@ Window::PrivateData::~PrivateData()
     if (isEmbed)
     {
        #ifdef DGL_USE_FILE_BROWSER
-        if (fileBrowserHandle != nullptr)
-        {
-            fileBrowserClose(fileBrowserHandle);
-            fileBrowserHandle = nullptr;
-        }
+        closeFileBrowser();
        #endif
        #ifdef DGL_USE_WEB_VIEW
         // An embedded view's hide dispatches a configure on macOS, which resizes the web view.
@@ -490,11 +486,7 @@ void Window::PrivateData::hide()
         stopModal();
 
    #ifdef DGL_USE_FILE_BROWSER
-    if (fileBrowserHandle != nullptr)
-    {
-        fileBrowserClose(fileBrowserHandle);
-        fileBrowserHandle = nullptr;
-    }
+    closeFileBrowser();
    #endif
 
    #ifdef DGL_USE_WEB_VIEW
@@ -792,14 +784,15 @@ void Window::PrivateData::idleCallback()
         if (!ready) appData->needsTimedIdle = true;
         if (ready)
         {
-            const char* const path = fileBrowserGetPath(fileBrowserHandle);
-            const bool selected = path != nullptr;
-            const std::string filename(selected ? path : "");
-            const FileBrowserHandle browser = fileBrowserHandle;
+            // The paths belong to the dialog. The callback can open another one, or destroy this Window.
+            const std::unique_ptr<FileBrowserData, void(*)(FileBrowserHandle)> browser(fileBrowserHandle, fileBrowserClose);
+            const std::function<void(const FileBrowserResult&)> callback(std::move(fileBrowserCallback));
             fileBrowserHandle = nullptr;
-            fileBrowserClose(browser);
-            if (!*alive) return;
-            self->onFileSelected(selected ? filename.c_str() : nullptr);
+            fileBrowserCallback = nullptr;
+            if (callback)
+                callback(fileBrowserGetResult(browser.get()));
+            else
+                self->onFileSelected(fileBrowserGetPath(browser.get()));
             if (!*alive) return;
         }
     }
@@ -854,13 +847,10 @@ bool Window::PrivateData::removeIdleCallback(IdleCallback* const callback)
 // -----------------------------------------------------------------------
 // file browser dialog
 
-bool Window::PrivateData::openFileBrowser(const FileBrowserOptions& options)
+bool Window::PrivateData::openFileBrowser(const FileBrowserOptions& options,
+                                          std::function<void(const FileBrowserResult&)> callback)
 {
-    if (fileBrowserHandle != nullptr)
-    {
-        fileBrowserClose(fileBrowserHandle);
-        fileBrowserHandle = nullptr;
-    }
+    closeFileBrowser();
 
     FileBrowserOptions options2 = options;
 
@@ -878,10 +868,22 @@ bool Window::PrivateData::openFileBrowser(const FileBrowserOptions& options)
                                          #endif
                                           );
 
-    if (fileBrowserHandle != nullptr)
-        appData->needsTimedIdle = true;
+    if (fileBrowserHandle == nullptr)
+        return false;
 
-    return fileBrowserHandle != nullptr;
+    fileBrowserCallback = std::move(callback);
+    appData->needsTimedIdle = true;
+    return true;
+}
+
+void Window::PrivateData::closeFileBrowser()
+{
+    if (fileBrowserHandle == nullptr)
+        return;
+
+    fileBrowserClose(fileBrowserHandle);
+    fileBrowserHandle = nullptr;
+    fileBrowserCallback = nullptr;
 }
 #endif // DGL_USE_FILE_BROWSER
 

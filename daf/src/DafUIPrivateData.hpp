@@ -584,9 +584,9 @@ inline void PluginWindow::onFileSelected(const char* const filename)
     }
    #endif
 
-    puglBackendEnter(pData->view);
+    // this can close the UI, and with it the window
+    const ScopedGraphicsContext context(*this);
     ui->uiFileBrowserSelected(filename);
-    puglBackendLeave(pData->view);
 }
 #endif
 

@@ -24,6 +24,13 @@
 #include "ScopedPointer.hpp"
 #include "String.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
 #ifdef DAF_OS_MAC
 # import <Cocoa/Cocoa.h>
 #endif
@@ -38,8 +45,9 @@
 # include <process.h>
 # include <winsock2.h>
 # include <windows.h>
-# include <commdlg.h>
-# include <vector>
+# include <commctrl.h>
+# include <objbase.h>
+# include <shobjidl.h>
 #else
 # include <unistd.h>
 #endif
@@ -71,6 +79,24 @@
 # undef index
 #endif
 
+#ifdef DAF_OS_MAC
+// A class name of its own for each binary and namespace, since they are global in a process
+# ifndef DAF_MACOS_NAMESPACE_TIME
+#  define DAF_MACOS_NAMESPACE_TIME __apple_build_version__
+# endif
+# define DAF_FILE_PANEL_DELEGATE_HELPER2(NS, TIME) FilePanelDelegate_ ## NS ## _ ## TIME
+# define DAF_FILE_PANEL_DELEGATE_HELPER(NS, TIME) DAF_FILE_PANEL_DELEGATE_HELPER2(NS, TIME)
+# define FilePanelDelegate DAF_FILE_PANEL_DELEGATE_HELPER(FILE_BROWSER_DIALOG_NAMESPACE, DAF_MACOS_NAMESPACE_TIME)
+
+@interface FilePanelDelegate : NSObject<NSOpenSavePanelDelegate>
+{
+@public
+    FILE_BROWSER_DIALOG_NAMESPACE::FileBrowserData* browser; // null once the dialog is closed
+}
+- (void)chooseFilter:(NSPopUpButton*)button;
+@end
+#endif
+
 #ifdef FILE_BROWSER_DIALOG_DGL_NAMESPACE
 START_NAMESPACE_DGL
 using DAF_NAMESPACE::ScopedPointer;
@@ -80,9 +106,100 @@ START_NAMESPACE_DAF
 #endif
 
 // --------------------------------------------------------------------------------------------------------------------
+// file name filters
 
-// static pointer used for signal null/none action taken
-static const char* const kSelectedFileCancelled = "__daf_cancelled__";
+static char toLowerCase(const char c) noexcept
+{
+    return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+// A pattern has * for any text and ? for any character.
+static bool matchesPattern(const char* name, const char* pattern) noexcept
+{
+    const char* afterStar = nullptr;
+    const char* retry = nullptr;
+
+    while (*name != '\0')
+    {
+        if (*pattern == '*')
+        {
+            afterStar = ++pattern;
+            retry = name;
+        }
+        else if (*pattern == '?' || toLowerCase(*pattern) == toLowerCase(*name))
+        {
+            ++pattern;
+            ++name;
+        }
+        else if (afterStar != nullptr)
+        {
+            pattern = afterStar;
+            name = ++retry;
+        }
+        else
+        {
+            return false;
+        }
+    }
+
+    while (*pattern == '*')
+        ++pattern;
+    return *pattern == '\0';
+}
+
+struct FileBrowserFilter {
+    std::string label;
+    std::vector<std::string> patterns;
+
+    explicit FileBrowserFilter(const FileBrowserOptions::Filter& filter)
+        : label(filter.label != nullptr ? filter.label : "")
+    {
+        std::string pattern;
+        for (const char* c = filter.patterns != nullptr ? filter.patterns : ""; ; ++c)
+        {
+            if (*c != ';' && *c != '\0')
+            {
+                if (*c != ' ' || !pattern.empty())
+                    pattern += *c;
+                continue;
+            }
+
+            while (!pattern.empty() && pattern.back() == ' ')
+                pattern.pop_back();
+            if (!pattern.empty())
+                patterns.push_back(pattern == "*.*" ? "*" : pattern);
+            pattern.clear();
+
+            if (*c == '\0')
+                break;
+        }
+    }
+
+    bool matches(const std::string& name) const noexcept
+    {
+        for (const std::string& pattern : patterns)
+            if (matchesPattern(name.c_str(), pattern.c_str()))
+                return true;
+        return false;
+    }
+
+    // What a pattern such as "*.wav" asks a name to end with, or nothing for any other pattern
+    static std::string extensionOf(const std::string& pattern)
+    {
+        return pattern.length() > 2 && pattern.compare(0, 2, "*.") == 0
+            && pattern.find_first_of("*?", 1) == std::string::npos ? pattern.substr(1) : std::string();
+    }
+
+    std::string extension() const
+    {
+        return patterns.empty() ? std::string() : extensionOf(patterns.front());
+    }
+
+    static bool endsWith(const std::string& name, const std::string& extension) noexcept
+    {
+        return matchesPattern(name.c_str(), ("*" + extension).c_str());
+    }
+};
 
 #ifdef HAVE_X11
 // Xlib error handlers are process-global, so errors raised on other displays (the host's own
@@ -295,19 +412,250 @@ static bool downloadWebBrowserFile(const char* const filename)
 
 // --------------------------------------------------------------------------------------------------------------------
 
+#ifdef DAF_OS_WINDOWS
+static std::wstring toUTF16(const std::string& text)
+{
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    std::vector<WCHAR> wide(size > 0 ? size : 1);
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, wide.data(), size);
+    return wide.data();
+}
+
+static std::string toUTF8(const WCHAR* const text)
+{
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+    std::vector<char> narrow(size > 0 ? size : 1);
+    WideCharToMultiByte(CP_UTF8, 0, text, -1, narrow.data(), size, nullptr, nullptr);
+    return narrow.data();
+}
+
+// Wait for an object while this thread's windows go on to answer the dialog, which talks to its owner.
+static bool waitAnsweringMessages(const HANDLE object, const DWORD milliseconds)
+{
+    const DWORD start = GetTickCount();
+    for (;;)
+    {
+        const DWORD elapsed = GetTickCount() - start;
+        const DWORD remaining = elapsed < milliseconds ? milliseconds - elapsed : 0;
+        const DWORD result = MsgWaitForMultipleObjects(1, &object, FALSE, remaining, QS_SENDMESSAGE);
+        if (result != WAIT_OBJECT_0 + 1)
+            return result == WAIT_OBJECT_0;
+
+        MSG message;
+        PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    }
+}
+
+// The dialog runs a message loop of its own until the user is done, so it gets a thread.
+// The thread owns this together with the dialog's handle, in case it outlives that.
+struct FileDialogThread {
+    HWND owner;
+    bool saving, multiple, folders, showHidden, hidePlaces;
+    std::wstring title, startDir, defaultName, extension;
+    std::vector<std::pair<std::wstring, std::wstring>> filters;
+    int filter;
+
+    std::vector<std::string> paths;
+    std::atomic<bool> finished;
+    std::atomic<bool> abandoned; // nobody waits for the answer any more
+    bool created;
+    const HANDLE answered; // set once it is known whether there is a dialog
+
+    FileDialogThread()
+        : finished(false),
+          abandoned(false),
+          created(false),
+          answered(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+
+    ~FileDialogThread()
+    {
+        CloseHandle(answered);
+    }
+
+    void run()
+    {
+        if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)))
+        {
+            IFileDialog* dialog = nullptr;
+            if (FAILED(CoCreateInstance(saving ? __uuidof(FileSaveDialog) : __uuidof(FileOpenDialog), nullptr,
+                                        CLSCTX_INPROC_SERVER, __uuidof(IFileDialog), reinterpret_cast<void**>(&dialog))))
+                dialog = nullptr;
+
+            // The loop of the dialog runs this timer too, whenever it gets there.
+            const HWND timer = CreateWindowW(L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+            created = dialog != nullptr && configure(dialog) && timer != nullptr
+                   && SetTimer(timer, reinterpret_cast<UINT_PTR>(this), 50, closeAbandoned) != 0;
+            SetEvent(answered);
+
+            if (created && !abandoned && SUCCEEDED(dialog->Show(owner)))
+                readChoice(dialog);
+            if (timer != nullptr)
+                DestroyWindow(timer);
+            if (dialog != nullptr)
+                dialog->Release();
+            CoUninitialize();
+        }
+
+        finished = true;
+        SetEvent(answered);
+    }
+
+    bool configure(IFileDialog* const dialog) const
+    {
+        FILEOPENDIALOGOPTIONS flags = 0;
+        dialog->GetOptions(&flags);
+        flags |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
+        flags |= saving ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST;
+        if (saving && !extension.empty())
+            flags |= FOS_STRICTFILETYPES;
+        if (multiple)
+            flags |= FOS_ALLOWMULTISELECT;
+        if (folders)
+            flags |= FOS_PICKFOLDERS;
+        if (showHidden)
+            flags |= FOS_FORCESHOWHIDDEN;
+        if (hidePlaces)
+            flags |= FOS_HIDEPINNEDPLACES;
+
+        if (FAILED(dialog->SetOptions(flags)) || FAILED(dialog->SetTitle(title.c_str())))
+            return false;
+
+        if (!filters.empty())
+        {
+            std::vector<COMDLG_FILTERSPEC> types;
+            for (const std::pair<std::wstring, std::wstring>& type : filters)
+                types.push_back({ type.first.c_str(), type.second.c_str() });
+            if (FAILED(dialog->SetFileTypes(static_cast<UINT>(types.size()), types.data()))
+                || FAILED(dialog->SetFileTypeIndex(static_cast<UINT>(filter + 1))))
+                return false;
+        }
+
+        if (saving && !defaultName.empty())
+            dialog->SetFileName(defaultName.c_str());
+        // with this, the extension follows the type that the user picks
+        if (!extension.empty())
+            dialog->SetDefaultExtension(extension.c_str() + 1);
+
+        IShellItem* folder = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(startDir.c_str(), nullptr, __uuidof(IShellItem),
+                                                  reinterpret_cast<void**>(&folder))))
+        {
+            dialog->SetFolder(folder);
+            folder->Release();
+        }
+        return true;
+    }
+
+    void readChoice(IFileDialog* const dialog)
+    {
+        IFileOpenDialog* open = nullptr;
+        IShellItemArray* items = nullptr;
+        if (saving)
+        {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dialog->GetResult(&item)))
+            {
+                addPath(item);
+                item->Release();
+            }
+        }
+        else if (SUCCEEDED(dialog->QueryInterface(__uuidof(IFileOpenDialog), reinterpret_cast<void**>(&open))))
+        {
+            DWORD count = 0;
+            if (SUCCEEDED(open->GetResults(&items)))
+            {
+                items->GetCount(&count);
+                for (DWORD i = 0; i < count; ++i)
+                {
+                    IShellItem* item = nullptr;
+                    if (SUCCEEDED(items->GetItemAt(i, &item)))
+                    {
+                        addPath(item);
+                        item->Release();
+                    }
+                }
+                items->Release();
+            }
+            open->Release();
+        }
+
+        UINT type = 0;
+        if (!filters.empty() && SUCCEEDED(dialog->GetFileTypeIndex(&type)) && type > 0 && type <= filters.size())
+            filter = static_cast<int>(type - 1);
+    }
+
+    void addPath(IShellItem* const item)
+    {
+        WCHAR* path = nullptr;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)))
+        {
+            paths.push_back(toUTF8(path));
+            CoTaskMemFree(path);
+        }
+    }
+
+    static unsigned __stdcall start(void* const arg)
+    {
+        const std::unique_ptr<std::shared_ptr<FileDialogThread>> self(static_cast<std::shared_ptr<FileDialogThread>*>(arg));
+        (*self)->run();
+        return 0;
+    }
+
+    static void CALLBACK closeAbandoned(HWND, UINT, const UINT_PTR self, DWORD)
+    {
+        if (reinterpret_cast<const FileDialogThread*>(self)->abandoned)
+            EnumThreadWindows(GetCurrentThreadId(), closeWindow, 0);
+    }
+
+    static BOOL CALLBACK closeWindow(const HWND window, LPARAM)
+    {
+        // A question that the dialog asks disables the dialog, and has to go first.
+        if (IsWindowVisible(window) && IsWindowEnabled(window))
+        {
+            PostMessageW(window, WM_CLOSE, 0, 0);
+            // The one about replacing a file only goes with an answer.
+            const HWND asking = GetWindow(window, GW_OWNER);
+            if (asking != nullptr && GetWindowThreadProcessId(asking, nullptr) == GetWindowThreadProcessId(window, nullptr))
+                PostMessageW(window, TDM_CLICK_BUTTON, IDNO, 0);
+        }
+        return TRUE;
+    }
+};
+#endif
+
+// --------------------------------------------------------------------------------------------------------------------
+
 struct FileBrowserData {
-    const char* selectedFile;
+    const bool saving;
+    const bool multiple;
+    const bool folders;
+    const std::string title;
+    std::string startDir;
+    std::string defaultName;
+    std::vector<FileBrowserFilter> filters;
+    int filter; // the one to start with, and then the user's
+
+    std::vector<std::string> paths;
+    std::vector<const char*> pathPointers;
+    bool finished;
 
 #ifdef DAF_OS_MAC
-    NSSavePanel* nsBasePanel;
-    NSOpenPanel* nsOpenPanel;
+    NSSavePanel* panel;
+    FilePanelDelegate* delegate;
+#endif
+#ifdef DAF_OS_WINDOWS
+    std::shared_ptr<FileDialogThread> dialog;
+    HANDLE thread;
+    unsigned threadId;
 #endif
 #ifdef HAVE_DBUS
     // A connection of the dialog's own, so that all that arrives on it is for the dialog. The portal request is
     // known by the serial of the call that makes it and the path its Response comes on, which the dialog names
     // with a handle_token, or a portal older than that returns.
     DBusConnection* dbuscon;
-    dbus_uint32_t dbusCallSerial;
+    dbus_uint32_t dbusCallSerial; // zero once the portal has answered the call
+    bool portalRefused;
+    std::string portalParent;
     String dbusRequestPath;
     String dbusReturnedPath;
 #endif
@@ -315,177 +663,41 @@ struct FileBrowserData {
     Display* x11display;
 #endif
 
-#ifdef DAF_OS_WASM
-    char* defaultName;
-    bool saving;
-#endif
-
-#ifdef DAF_OS_WINDOWS
-    OPENFILENAMEW ofn;
-    volatile bool threadCancelled;
-    uintptr_t threadHandle;
-    std::vector<WCHAR> fileNameW;
-    std::vector<WCHAR> startDirW;
-    std::vector<WCHAR> titleW;
-    const bool saving;
-    bool isEmbed;
-
-    FileBrowserData(const bool save)
-        : selectedFile(nullptr),
-          threadCancelled(false),
-          threadHandle(0),
-          fileNameW(32768),
-          saving(save),
-          isEmbed(false)
-    {
-        std::memset(&ofn, 0, sizeof(ofn));
-        ofn.lStructSize = sizeof(ofn);
-        ofn.lpstrFile = fileNameW.data();
-        ofn.nMaxFile = (DWORD)fileNameW.size();
-    }
-
-    ~FileBrowserData()
-    {
-        if (cancelAndStop())
-            free();
-    }
-
-    void setupAndStart(const bool embed,
-                       const char* const startDir,
-                       const char* const windowTitle,
-                       const uintptr_t winId,
-                       const FileBrowserOptions options)
-    {
-        isEmbed = embed;
-
-        ofn.hwndOwner = (HWND)winId;
-
-        ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
-        if (options.buttons.showHidden == FileBrowserOptions::kButtonVisibleChecked)
-            ofn.Flags |= OFN_FORCESHOWHIDDEN;
-
-        ofn.FlagsEx = 0x0;
-        if (options.buttons.showPlaces == FileBrowserOptions::kButtonInvisible)
-            ofn.FlagsEx |= OFN_EX_NOPLACESBAR;
-
-        startDirW.resize(std::strlen(startDir) + 1);
-        if (MultiByteToWideChar(CP_UTF8, 0, startDir, -1, startDirW.data(), static_cast<int>(startDirW.size())))
-            ofn.lpstrInitialDir = startDirW.data();
-
-        titleW.resize(std::strlen(windowTitle) + 1);
-        if (MultiByteToWideChar(CP_UTF8, 0, windowTitle, -1, titleW.data(), static_cast<int>(titleW.size())))
-            ofn.lpstrTitle = titleW.data();
-
-        uint threadId;
-        threadCancelled = false;
-        threadHandle = _beginthreadex(nullptr, 0, _run, this, 0, &threadId);
-    }
-
-    bool cancelAndStop()
-    {
-        threadCancelled = true;
-
-        if (threadHandle == 0)
-            return true;
-
-        // if previous dialog running, carefully close its window
-        const HWND owner = isEmbed ? GetParent(ofn.hwndOwner) : ofn.hwndOwner;
-
-        if (owner != nullptr && owner != INVALID_HANDLE_VALUE)
-        {
-            const HWND window = GetWindow(owner, GW_HWNDFIRST);
-
-            if (window != nullptr && window != INVALID_HANDLE_VALUE)
-            {
-                SendMessage(window, WM_SYSCOMMAND, SC_CLOSE, 0);
-                SendMessage(window, WM_CLOSE, 0, 0);
-                WaitForSingleObject((HANDLE)threadHandle, 5000);
-            }
-        }
-
-        if (threadHandle == 0)
-            return true;
-
-        // not good if thread still running, but let's close the handle anyway
-        CloseHandle((HANDLE)threadHandle);
-        threadHandle = 0;
-        return false;
-    }
-
-    void run()
-    {
-        const char* nextFile = nullptr;
-
-        if (saving ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn))
-        {
-            if (threadCancelled)
-            {
-                threadHandle = 0;
-                return;
-            }
-
-            // back to UTF-8
-            std::vector<char> fileNameA(4 * 32768);
-            if (WideCharToMultiByte(CP_UTF8, 0, fileNameW.data(), -1,
-                                    fileNameA.data(), (int)fileNameA.size(),
-                                    nullptr, nullptr))
-            {
-                nextFile = strdup(fileNameA.data());
-            }
-        }
-
-        if (threadCancelled)
-        {
-            threadHandle = 0;
-            return;
-        }
-
-        if (nextFile == nullptr)
-            nextFile = kSelectedFileCancelled;
-
-        selectedFile = nextFile;
-        threadHandle = 0;
-    }
-
-    static unsigned __stdcall _run(void* const arg)
-    {
-        // CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        static_cast<FileBrowserData*>(arg)->run();
-        // CoUninitialize();
-        _endthreadex(0);
-        return 0;
-    }
-#else // DAF_OS_WINDOWS
-    FileBrowserData(const bool save)
-        : selectedFile(nullptr)
+    FileBrowserData(const FileBrowserOptions& options, const char* const folder)
+        : saving(options.saving && !options.folders),
+          multiple(options.multiple && !saving),
+          folders(options.folders),
+          title(options.title != nullptr && options.title[0] != '\0' ? options.title : "FileBrowser"),
+          startDir(folder),
+          defaultName(options.defaultName != nullptr ? options.defaultName : ""),
+          filter(-1),
+          finished(false)
        #ifdef DAF_OS_MAC
-        , nsBasePanel(nullptr)
-        , nsOpenPanel(nullptr)
+        , panel(nullptr)
+        , delegate(nullptr)
+       #endif
+       #ifdef DAF_OS_WINDOWS
+        , thread(nullptr)
+        , threadId(0)
        #endif
        #ifdef HAVE_DBUS
         , dbuscon(nullptr)
         , dbusCallSerial(0)
+        , portalRefused(false)
        #endif
        #ifdef HAVE_X11
         , x11display(nullptr)
        #endif
     {
-#ifdef DAF_OS_MAC
-        if (save)
+        if (options.filters != nullptr && options.numFilters != 0 && !folders)
         {
-            nsOpenPanel = nullptr;
-            nsBasePanel = [[NSSavePanel savePanel]retain];
+            for (uint i = 0; i < options.numFilters; ++i)
+                filters.push_back(FileBrowserFilter(options.filters[i]));
+            filter = options.initialFilter < options.numFilters ? static_cast<int>(options.initialFilter) : 0;
         }
-        else
-        {
-            nsOpenPanel = [[NSOpenPanel openPanel]retain];
-            nsBasePanel = nsOpenPanel;
-        }
-#endif
-#ifdef DAF_OS_WASM
-        defaultName = nullptr;
-        saving = save;
-#endif
+        if (saving && !defaultName.empty())
+            defaultName = completeName(defaultName);
+
 #ifdef HAVE_DBUS
         if ((dbuscon = dbus_bus_get_private(DBUS_BUS_SESSION, nullptr)) != nullptr)
             dbus_connection_set_exit_on_disconnect(dbuscon, false);
@@ -493,18 +705,28 @@ struct FileBrowserData {
 #if defined(HAVE_X11) && ! defined(DGL_RUNTIME_BACKEND)
         x11display = XOpenDisplay(nullptr);
 #endif
-
-        // maybe unused
-        return; (void)save;
     }
 
     ~FileBrowserData()
     {
 #ifdef DAF_OS_MAC
-        [nsBasePanel release];
+        // The panel answers later, and then finds nobody to tell.
+        if (delegate != nil)
+            delegate->browser = nullptr;
+        if (!finished && [panel isVisible])
+            [panel cancel:nil];
+        [panel setDelegate:nil];
+        [delegate release];
+        [panel release];
 #endif
-#ifdef DAF_OS_WASM
-        std::free(defaultName);
+#ifdef DAF_OS_WINDOWS
+        if (thread != nullptr)
+        {
+            // It closes the dialog, after this if the system is that slow.
+            dialog->abandoned = true;
+            waitAnsweringMessages(thread, 5000);
+            CloseHandle(thread);
+        }
 #endif
 #ifdef HAVE_DBUS
         if (dbuscon != nullptr)
@@ -517,24 +739,36 @@ struct FileBrowserData {
         if (x11display != nullptr)
             XCloseDisplay(x11display);
 #endif
-
-        free();
     }
-#endif
 
-    void free()
+    // The filter that a file name goes with, which is the chosen one if it can be, or -1
+    int filterOf(const std::string& name) const noexcept
     {
-        if (selectedFile == nullptr)
-            return;
+        if (filter < 0 || filters[static_cast<size_t>(filter)].matches(name))
+            return filter;
+        for (size_t i = 0; i < filters.size(); ++i)
+            if (filters[i].matches(name))
+                return static_cast<int>(i);
+        return -1;
+    }
 
-        if (selectedFile == kSelectedFileCancelled || std::strcmp(selectedFile, kSelectedFileCancelled) == 0)
+    // The name to save a file under: the user's, with an extension if it fits none of the filters
+    std::string completeName(const std::string& name) const
+    {
+        return filterOf(name) < 0 && filter >= 0 ? name + filters[static_cast<size_t>(filter)].extension() : name;
+    }
+
+    // The dialog is done. A file that the user named to fit another filter goes with that one.
+    void finish()
+    {
+        if (!paths.empty() && filter >= 0)
         {
-            selectedFile = nullptr;
-            return;
+            const std::string& path = paths.front();
+            const int fitting = filterOf(path.substr(path.find_last_of(DAF_OS_SEP) + 1));
+            if (fitting >= 0)
+                filter = fitting;
         }
-
-        std::free(const_cast<char*>(selectedFile));
-        selectedFile = nullptr;
+        finished = true;
     }
 
     DAF_DECLARE_NON_COPYABLE(FileBrowserData)
@@ -547,15 +781,557 @@ extern "C" {
 EMSCRIPTEN_KEEPALIVE
 void fileBrowserSetPathNamespaced(FileBrowserHandle handle, const char* filename)
 {
-    handle->free();
-
+    handle->paths.clear();
     if (filename != nullptr && filename[0] != '\0')
-        handle->selectedFile = strdup(filename);
-    else
-        handle->selectedFile = kSelectedFileCancelled;
+        handle->paths.push_back(filename);
+    handle->finish();
 }
 }
 #endif
+
+#ifdef HAVE_X11
+// libsofd has one dialog at a time, and a filter function without an argument. It offers one filter to switch on and
+// off, which stands for all of them.
+static const std::vector<FileBrowserFilter>* x11Filters = nullptr;
+
+static int x11ListsFile(const char* const name)
+{
+    if (!_fib_filter_fn)
+        return 1;
+    for (const FileBrowserFilter& filter : *x11Filters)
+        if (filter.matches(name))
+            return 1;
+    return 0;
+}
+#endif
+
+#ifdef HAVE_DBUS
+static void addPortalOption(DBusMessageIter& options, const char* const key, const char* const signature,
+                            const std::function<void(DBusMessageIter&)>& append)
+{
+    DBusMessageIter entry, value;
+    dbus_message_iter_open_container(&options, DBUS_TYPE_DICT_ENTRY, nullptr, &entry);
+    dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
+    dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, signature, &value);
+    append(value);
+    dbus_message_iter_close_container(&entry, &value);
+    dbus_message_iter_close_container(&options, &entry);
+}
+
+static void addPortalText(DBusMessageIter& options, const char* const key, const char* const text)
+{
+    addPortalOption(options, key, DBUS_TYPE_STRING_AS_STRING, [text](DBusMessageIter& value) {
+        dbus_message_iter_append_basic(&value, DBUS_TYPE_STRING, &text);
+    });
+}
+
+static void addPortalYes(DBusMessageIter& options, const char* const key)
+{
+    addPortalOption(options, key, DBUS_TYPE_BOOLEAN_AS_STRING, [](DBusMessageIter& value) {
+        const dbus_bool_t yes = TRUE;
+        dbus_message_iter_append_basic(&value, DBUS_TYPE_BOOLEAN, &yes);
+    });
+}
+
+// A pattern as the portal has it, where upper case differs from lower case, and brackets and \ have a meaning
+static std::string toPortalGlob(const std::string& pattern)
+{
+    std::string glob;
+    for (const char c : pattern)
+    {
+        const char lower = toLowerCase(c);
+        if (lower >= 'a' && lower <= 'z')
+            glob += { '[', lower, static_cast<char>(lower - 'a' + 'A'), ']' };
+        else if (c == '[')
+            glob += "[[]";
+        else if (c == '\\')
+            glob += "\\\\";
+        else
+            glob += c;
+    }
+    return glob;
+}
+
+// A filter as the portal has it, (sa(us))
+static void appendPortalFilter(DBusMessageIter& iter, const FileBrowserFilter& filter)
+{
+    DBusMessageIter fields, patterns, pattern;
+    dbus_message_iter_open_container(&iter, DBUS_TYPE_STRUCT, nullptr, &fields);
+    const char* const label = filter.label.c_str();
+    dbus_message_iter_append_basic(&fields, DBUS_TYPE_STRING, &label);
+    dbus_message_iter_open_container(&fields, DBUS_TYPE_ARRAY, "(us)", &patterns);
+    for (const std::string& text : filter.patterns)
+    {
+        const std::string glob = toPortalGlob(text);
+        dbus_message_iter_open_container(&patterns, DBUS_TYPE_STRUCT, nullptr, &pattern);
+        const dbus_uint32_t isGlob = 0;
+        const char* const globText = glob.c_str();
+        dbus_message_iter_append_basic(&pattern, DBUS_TYPE_UINT32, &isGlob);
+        dbus_message_iter_append_basic(&pattern, DBUS_TYPE_STRING, &globText);
+        dbus_message_iter_close_container(&patterns, &pattern);
+    }
+    dbus_message_iter_close_container(&fields, &patterns);
+    dbus_message_iter_close_container(&iter, &fields);
+}
+
+// The version of the portal's file dialog, or 0 if there is none. This starts the portal if it can be started.
+static dbus_uint32_t getPortalVersion(DBusConnection* const dbuscon)
+{
+    dbus_uint32_t version = 0;
+    if (DBusMessage* const msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop",
+                                                              "/org/freedesktop/portal/desktop",
+                                                              DBUS_INTERFACE_PROPERTIES, "Get"))
+    {
+        const char* const interface = "org.freedesktop.portal.FileChooser";
+        const char* const property = "version";
+        dbus_message_append_args(msg, DBUS_TYPE_STRING, &interface, DBUS_TYPE_STRING, &property, DBUS_TYPE_INVALID);
+
+        if (DBusMessage* const reply = dbus_connection_send_with_reply_and_block(dbuscon, msg, 2000, nullptr))
+        {
+            DBusMessageIter iter, value;
+            if (dbus_message_has_signature(reply, DBUS_TYPE_VARIANT_AS_STRING) && dbus_message_iter_init(reply, &iter))
+            {
+                dbus_message_iter_recurse(&iter, &value);
+                if (dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_UINT32)
+                    dbus_message_iter_get_basic(&value, &version);
+            }
+            dbus_message_unref(reply);
+        }
+        dbus_message_unref(msg);
+    }
+    return version;
+}
+
+// https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html
+static bool sendPortalRequest(FileBrowserData& browser)
+{
+    DBusConnection* const dbuscon = browser.dbuscon;
+    DBusMessage* const msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop",
+                                                          "/org/freedesktop/portal/desktop",
+                                                          "org.freedesktop.portal.FileChooser",
+                                                          browser.saving ? "SaveFile" : "OpenFile");
+    if (msg == nullptr)
+        return false;
+
+    // The request is named after this connection and a token, so that its Response is known
+    // before the portal has even answered the call.
+    static uint handleTokenCounter = 0;
+    char handleToken[32];
+    snprintf(handleToken, sizeof(handleToken), "daf%u", ++handleTokenCounter);
+
+    browser.dbusRequestPath = "";
+    browser.dbusReturnedPath = "";
+    if (const char* const uniqueName = dbus_bus_get_unique_name(dbuscon))
+    {
+        String sender(uniqueName[0] == ':' ? uniqueName + 1 : uniqueName);
+        browser.dbusRequestPath = "/org/freedesktop/portal/desktop/request/";
+        browser.dbusRequestPath += sender.replace('.', '_');
+        browser.dbusRequestPath += "/";
+        browser.dbusRequestPath += handleToken;
+    }
+
+    // (s parent_window, s title, a{sv} options), where an empty parent stands for none
+    const char* const parent = browser.portalParent.c_str();
+    const char* const title = browser.title.c_str();
+    dbus_message_append_args(msg, DBUS_TYPE_STRING, &parent, DBUS_TYPE_STRING, &title, DBUS_TYPE_INVALID);
+
+    DBusMessageIter iter, options;
+    dbus_message_iter_init_append(msg, &iter);
+    dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}", &options);
+
+    addPortalText(options, "handle_token", handleToken);
+    addPortalOption(options, "current_folder", "ay", [&browser](DBusMessageIter& value) {
+        DBusMessageIter bytes;
+        const char* const path = browser.startDir.c_str();
+        dbus_message_iter_open_container(&value, DBUS_TYPE_ARRAY, DBUS_TYPE_BYTE_AS_STRING, &bytes);
+        dbus_message_iter_append_fixed_array(&bytes, DBUS_TYPE_BYTE, &path,
+                                             static_cast<int>(browser.startDir.length() + 1));
+        dbus_message_iter_close_container(&value, &bytes);
+    });
+    if (browser.saving && !browser.defaultName.empty())
+        addPortalText(options, "current_name", browser.defaultName.c_str());
+    if (browser.multiple)
+        addPortalYes(options, "multiple");
+    if (browser.folders)
+        addPortalYes(options, "directory");
+    if (!browser.filters.empty())
+    {
+        addPortalOption(options, "filters", "a(sa(us))", [&browser](DBusMessageIter& value) {
+            DBusMessageIter filters;
+            dbus_message_iter_open_container(&value, DBUS_TYPE_ARRAY, "(sa(us))", &filters);
+            for (const FileBrowserFilter& filter : browser.filters)
+                appendPortalFilter(filters, filter);
+            dbus_message_iter_close_container(&value, &filters);
+        });
+        addPortalOption(options, "current_filter", "(sa(us))", [&browser](DBusMessageIter& value) {
+            appendPortalFilter(value, browser.filters[static_cast<size_t>(browser.filter)]);
+        });
+    }
+    dbus_message_iter_close_container(&iter, &options);
+
+    const bool sent = dbus_connection_send(dbuscon, msg, &browser.dbusCallSerial);
+    dbus_message_unref(msg);
+    return sent;
+}
+
+// The path of a file:// URI on this computer, or nothing. Every byte of it can be encoded, as those of a letter
+// outside ASCII always are.
+static std::string getLocalPath(const char* const uri)
+{
+    if (std::strncmp(uri, "file:///", 8) != 0)
+        return std::string();
+
+    std::string path;
+    for (const char* c = uri + 7; *c != '\0'; ++c)
+    {
+        if (*c == '%' && isHexChar(c[1]) && isHexChar(c[2]) && (c[1] != '0' || c[2] != '0'))
+        {
+            path += static_cast<char>(toHexChar(c[1]) * 0x10 + toHexChar(c[2]));
+            c += 2;
+        }
+        else
+        {
+            path += *c;
+        }
+    }
+    return path;
+}
+
+// The filter that an answer names. The label tells, since a portal can put the patterns in other words, and they only
+// have to tell filters with the same label apart.
+static int findPortalFilter(const FileBrowserData& browser, DBusMessageIter fields)
+{
+    const char* label = nullptr;
+    dbus_message_iter_get_basic(&fields, &label);
+
+    std::vector<std::string> globs;
+    DBusMessageIter pattern, field;
+    if (dbus_message_iter_next(&fields) && dbus_message_iter_get_arg_type(&fields) == DBUS_TYPE_ARRAY)
+    {
+        for (dbus_message_iter_recurse(&fields, &pattern);
+             dbus_message_iter_get_arg_type(&pattern) == DBUS_TYPE_STRUCT;
+             dbus_message_iter_next(&pattern))
+        {
+            const char* text = nullptr;
+            dbus_message_iter_recurse(&pattern, &field);
+            if (dbus_message_iter_next(&field) && dbus_message_iter_get_arg_type(&field) == DBUS_TYPE_STRING)
+                dbus_message_iter_get_basic(&field, &text);
+            globs.push_back(text != nullptr ? text : "");
+        }
+    }
+
+    int found = -1;
+    for (size_t i = 0; i < browser.filters.size(); ++i)
+    {
+        const FileBrowserFilter& filter = browser.filters[i];
+        if (filter.label != label)
+            continue;
+
+        const bool same = filter.patterns.size() == globs.size()
+                       && std::equal(globs.begin(), globs.end(), filter.patterns.begin(),
+                                     [](const std::string& glob, const std::string& text) {
+                                         // KDE has "*.wav" in its answer for "*.[wW][aA][vV]".
+                                         const std::string sent = toPortalGlob(text);
+                                         return glob == sent || toPortalGlob(glob) == sent;
+                                     });
+        if (found < 0 || same)
+            found = static_cast<int>(i);
+        if (same)
+            break;
+    }
+    return found;
+}
+
+// Take the paths and the filter from a Response, (u response, a{sv} results), or nothing if the user cancelled.
+static void readPortalResponse(FileBrowserData& browser, DBusMessage* const msg)
+{
+    DBusMessageIter args, results;
+    DAF_SAFE_ASSERT_RETURN(dbus_message_has_signature(msg, "ua{sv}") && dbus_message_iter_init(msg, &args),);
+
+    dbus_uint32_t response = 1;
+    dbus_message_iter_get_basic(&args, &response);
+    if (response != 0)
+        return;
+
+    dbus_message_iter_next(&args);
+    for (dbus_message_iter_recurse(&args, &results);
+         dbus_message_iter_get_arg_type(&results) == DBUS_TYPE_DICT_ENTRY;
+         dbus_message_iter_next(&results))
+    {
+        DBusMessageIter entry, value, item;
+        const char* key = nullptr;
+        dbus_message_iter_recurse(&results, &entry);
+        dbus_message_iter_get_basic(&entry, &key);
+        dbus_message_iter_next(&entry);
+        dbus_message_iter_recurse(&entry, &value);
+
+        const char* text = nullptr;
+        if (std::strcmp(key, "uris") == 0 && dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_ARRAY)
+        {
+            for (dbus_message_iter_recurse(&value, &item);
+                 dbus_message_iter_get_arg_type(&item) == DBUS_TYPE_STRING;
+                 dbus_message_iter_next(&item))
+            {
+                dbus_message_iter_get_basic(&item, &text);
+                const std::string path = getLocalPath(text);
+                if (!path.empty())
+                    browser.paths.push_back(path);
+            }
+        }
+        else if (std::strcmp(key, "current_filter") == 0 && dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_STRUCT)
+        {
+            dbus_message_iter_recurse(&value, &item);
+            const int found = dbus_message_iter_get_arg_type(&item) == DBUS_TYPE_STRING ? findPortalFilter(browser, item) : -1;
+            if (found >= 0)
+                browser.filter = found;
+        }
+    }
+}
+
+// The portal asks before it replaces a file, but knows nothing of the extension that a name still needs.
+// If there is such a file, show the dialog again with the full name for the user to decide.
+static void takePortalResponse(FileBrowserData& browser, DBusMessage* const msg)
+{
+    const int firstFilter = browser.filter;
+    readPortalResponse(browser, msg);
+
+    if (browser.saving && !browser.paths.empty() && browser.filter >= 0)
+    {
+        std::string& path = browser.paths.front();
+        const size_t nameStart = path.rfind('/') + 1;
+        const std::string chosen = path.substr(nameStart);
+        std::string name = chosen;
+
+        // The suggested name keeps its extension when the user picks another filter.
+        const std::string stale = browser.filters[static_cast<size_t>(firstFilter)].extension();
+        if (browser.filter != firstFilter && !stale.empty()
+            && !browser.filters[static_cast<size_t>(browser.filter)].matches(name)
+            && FileBrowserFilter::endsWith(name, stale))
+            name.resize(name.length() - stale.length());
+
+        name = browser.completeName(name);
+        if (name != chosen)
+        {
+            path.replace(nameStart, std::string::npos, name);
+            if (access(path.c_str(), F_OK) == 0)
+            {
+                browser.startDir = path.substr(0, nameStart);
+                browser.defaultName = name;
+                browser.paths.clear();
+                if (sendPortalRequest(browser))
+                    return;
+            }
+        }
+    }
+
+    browser.finish();
+}
+
+// Take every message there is: one left for libdbus to dispatch would be dropped, the Response included.
+static void readPortal(FileBrowserData& browser)
+{
+    while (!browser.finished)
+    {
+        DBusMessage* const msg = dbus_connection_pop_message(browser.dbuscon);
+        if (msg == nullptr)
+            break;
+
+        const bool isReply = browser.dbusCallSerial != 0
+                          && dbus_message_get_reply_serial(msg) == browser.dbusCallSerial;
+
+        switch (dbus_message_get_type(msg))
+        {
+        case DBUS_MESSAGE_TYPE_METHOD_RETURN:
+            // a portal older than handle_token returns a request path of its own, which the Response comes on
+            if (isReply)
+            {
+                const char* path = nullptr;
+                if (dbus_message_get_args(msg, nullptr, DBUS_TYPE_OBJECT_PATH, &path, DBUS_TYPE_INVALID)
+                    && browser.dbusRequestPath != path)
+                    browser.dbusReturnedPath = path;
+                browser.dbusCallSerial = 0;
+            }
+            break;
+
+        case DBUS_MESSAGE_TYPE_ERROR:
+            // the portal did not take the call, so no dialog is coming
+            if (isReply)
+            {
+                browser.dbusCallSerial = 0;
+                browser.portalRefused = true;
+                browser.finish();
+            }
+            break;
+
+        case DBUS_MESSAGE_TYPE_SIGNAL:
+            // only the Response to this dialog's request
+            if (dbus_message_is_signal(msg, "org.freedesktop.portal.Request", "Response"))
+            {
+                const char* const path = dbus_message_get_path(msg);
+
+                if (path != nullptr && (browser.dbusRequestPath == path
+                                        || (browser.dbusReturnedPath.isNotEmpty() && browser.dbusReturnedPath == path)))
+                    takePortalResponse(browser, msg);
+            }
+            break;
+        }
+
+        dbus_message_unref(msg);
+    }
+}
+
+// Whether the portal shows the dialog. It answers the call at once, before the user sees anything.
+static bool openPortal(FileBrowserData& browser)
+{
+    const dbus_uint32_t version = browser.dbuscon != nullptr ? getPortalVersion(browser.dbuscon) : 0;
+    if (version == 0 || (browser.folders && version < 3))
+        return false;
+
+    addPortalResponseMatch(browser.dbuscon);
+    if (!sendPortalRequest(browser))
+        return false;
+
+    for (int i = 0; i < 20 && browser.dbusCallSerial != 0; ++i)
+    {
+        dbus_connection_read_write(browser.dbuscon, 50);
+        readPortal(browser);
+    }
+    return !browser.portalRefused;
+}
+#endif
+
+#ifdef DAF_OS_MAC
+static NSString* toNSString(const std::string& text)
+{
+    NSString* const string = [NSString stringWithUTF8String:text.c_str()];
+    return string != nil ? string : @"";
+}
+
+// Returns whether that says all there is to the filter, which a pattern such as "*.aif?" would not.
+static bool addTypes(NSMutableArray* const types, const FileBrowserFilter& filter)
+{
+    bool complete = true;
+    for (const std::string& pattern : filter.patterns)
+    {
+        const std::string extension = FileBrowserFilter::extensionOf(pattern);
+        if (extension.empty())
+            complete = false;
+        else
+            [types addObject:toNSString(extension.substr(1))];
+    }
+    return complete;
+}
+
+static void applyFilter(FileBrowserData& browser)
+{
+    if (!browser.saving)
+    {
+        // asks the delegate again about each file
+        [static_cast<NSOpenPanel*>(browser.panel) validateVisibleColumns];
+        return;
+    }
+
+    // allowedContentTypes only takes types that the system knows
+   #pragma clang diagnostic push
+   #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    const FileBrowserFilter& chosen = browser.filters[static_cast<size_t>(browser.filter)];
+    if (chosen.extension().empty())
+    {
+        [browser.panel setAllowedFileTypes:nil];
+        return;
+    }
+
+    // A name that has none of the types gets the first one. Without the other filters at first, this changes a name
+    // that has the extension of one of those. After that they are allowed as well, for a name that the user types.
+    // The panel asks about any other name if there is a pattern that it might fit.
+    NSMutableArray* const types = [NSMutableArray array];
+    bool complete = addTypes(types, chosen);
+    [browser.panel setAllowedFileTypes:types];
+    for (const FileBrowserFilter& filter : browser.filters)
+        if (&filter != &chosen)
+            complete = addTypes(types, filter) && complete;
+    [browser.panel setAllowedFileTypes:types];
+    [browser.panel setAllowsOtherFileTypes:!complete];
+   #pragma clang diagnostic pop
+}
+
+static void openPanel(FileBrowserData& browser, const FileBrowserOptions& options, NSWindow* const window)
+{
+    NSSavePanel* const panel = [(browser.saving ? [NSSavePanel savePanel] : [NSOpenPanel openPanel]) retain];
+    FilePanelDelegate* const delegate = [[FilePanelDelegate alloc] init];
+    browser.panel = panel;
+    browser.delegate = delegate;
+    delegate->browser = &browser;
+
+    [panel setDelegate:delegate];
+    [panel setTitle:toNSString(browser.title)];
+    [panel setDirectoryURL:[NSURL fileURLWithPath:toNSString(browser.startDir) isDirectory:YES]];
+    [panel setShowsHiddenFiles:options.buttons.showHidden == FileBrowserOptions::kButtonVisibleChecked];
+    [panel setCanCreateDirectories:YES];
+
+    if (browser.saving)
+    {
+        [panel setExtensionHidden:NO];
+        if (!browser.defaultName.empty())
+            [panel setNameFieldStringValue:toNSString(browser.defaultName)];
+    }
+    else
+    {
+        NSOpenPanel* const openPanel = static_cast<NSOpenPanel*>(panel);
+        [openPanel setAllowsMultipleSelection:browser.multiple];
+        [openPanel setCanChooseDirectories:browser.folders];
+        [openPanel setCanChooseFiles:!browser.folders];
+    }
+
+    if (!browser.filters.empty())
+        applyFilter(browser);
+    if (browser.filters.size() > 1)
+    {
+        NSPopUpButton* const button = [[[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 8, 240, 26)
+                                                                  pullsDown:NO] autorelease];
+        for (const FileBrowserFilter& filter : browser.filters)
+            [[button menu] addItem:[[[NSMenuItem alloc] initWithTitle:toNSString(filter.label)
+                                                               action:nil
+                                                        keyEquivalent:@""] autorelease]];
+        [button selectItemAtIndex:browser.filter];
+        [button setTarget:delegate];
+        [button setAction:@selector(chooseFilter:)];
+
+        NSView* const view = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, 240, 42)] autorelease];
+        [view addSubview:button];
+        [panel setAccessoryView:view];
+        if (!browser.saving && [panel respondsToSelector:@selector(setAccessoryViewDisclosed:)])
+            [static_cast<NSOpenPanel*>(panel) setAccessoryViewDisclosed:YES];
+    }
+
+    void (^const done)(NSModalResponse) = ^(const NSModalResponse response) {
+        FileBrowserData* const answered = delegate->browser;
+        if (answered == nullptr)
+            return;
+
+        if (response == NSModalResponseOK)
+        {
+            NSArray* const urls = answered->saving ? [NSArray arrayWithObjects:[panel URL], nil]
+                                                   : [static_cast<NSOpenPanel*>(panel) URLs];
+            for (NSURL* const url in urls)
+                if ([url isFileURL])
+                    answered->paths.push_back([[url path] UTF8String]);
+        }
+        answered->finish();
+    };
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (delegate->browser == nullptr)
+            return;
+        if (window != nil)
+            [panel beginSheetModalForWindow:window completionHandler:done];
+        else
+            [panel beginWithCompletionHandler:done];
+    });
+}
+#endif
+
+// --------------------------------------------------------------------------------------------------------------------
 
 FileBrowserHandle fileBrowserCreate(const bool isEmbed,
                                     const uintptr_t windowId,
@@ -586,12 +1362,7 @@ FileBrowserHandle fileBrowserCreate(const bool isEmbed,
     if (! startDir.endsWith(DAF_OS_SEP))
         startDir += DAF_OS_SEP_STR;
 
-    String windowTitle(options.title);
-
-    if (windowTitle.isEmpty())
-        windowTitle = "FileBrowser";
-
-    ScopedPointer<FileBrowserData> handle(new FileBrowserData(options.saving));
+    ScopedPointer<FileBrowserData> handle(new FileBrowserData(options, startDir));
 
 #ifdef HAVE_X11
    #ifdef DGL_RUNTIME_BACKEND
@@ -617,244 +1388,120 @@ FileBrowserHandle fileBrowserCreate(const bool isEmbed,
     d_stderr2("fileBrowserCreate is unsupported on macos < 10.8");
     return nullptr;
 # else
-    NSSavePanel* const nsBasePanel = handle->nsBasePanel;
-    DAF_SAFE_ASSERT_RETURN(nsBasePanel != nullptr, nullptr);
-
-    if (! options.saving)
-    {
-        NSOpenPanel* const nsOpenPanel = handle->nsOpenPanel;
-        DAF_SAFE_ASSERT_RETURN(nsOpenPanel != nullptr, nullptr);
-
-        [nsOpenPanel setAllowsMultipleSelection:NO];
-        [nsOpenPanel setCanChooseDirectories:NO];
-        [nsOpenPanel setCanChooseFiles:YES];
-    }
-
-    NSString* const startDirString = [[NSString alloc]
-        initWithBytes:startDir
-               length:strlen(startDir)
-             encoding:NSUTF8StringEncoding];
-    [nsBasePanel setDirectoryURL:[NSURL fileURLWithPath:startDirString]];
-
-    // TODO file filter using allowedContentTypes: [UTType]
-
-    if (options.buttons.listAllFiles == FileBrowserOptions::kButtonVisibleChecked)
-        [nsBasePanel setAllowsOtherFileTypes:YES];
-    if (options.buttons.showHidden == FileBrowserOptions::kButtonVisibleChecked)
-        [nsBasePanel setShowsHiddenFiles:YES];
-
-    NSString* const titleString = [[NSString alloc]
-        initWithBytes:windowTitle
-               length:strlen(windowTitle)
-             encoding:NSUTF8StringEncoding];
-    [nsBasePanel setTitle:titleString];
-
-    FileBrowserData* const handleptr = handle.get();
-
-    dispatch_async(dispatch_get_main_queue(), ^
-    {
-        [nsBasePanel beginSheetModalForWindow:[(NSView*)windowId window]
-                            completionHandler:^(NSModalResponse result)
-        {
-            if (result == NSModalResponseOK && [[nsBasePanel URL] isFileURL])
-            {
-                NSString* const path = [[nsBasePanel URL] path];
-                handleptr->selectedFile = strdup([path UTF8String]);
-            }
-            else
-            {
-                handleptr->selectedFile = kSelectedFileCancelled;
-            }
-        }];
-    });
-
-    [startDirString release];
-    [titleString release];
+    openPanel(*handle, options, [reinterpret_cast<NSView*>(windowId) window]);
 # endif
 #endif
 
 #ifdef DAF_OS_WASM
     if (options.saving)
     {
-        const size_t len = options.defaultName != nullptr ? strlen(options.defaultName) : 0;
-        DAF_SAFE_ASSERT_RETURN(len != 0, nullptr);
+        DAF_SAFE_ASSERT_RETURN(!handle->defaultName.empty(), nullptr);
 
         // store uploaded files inside a specific dir
         mkdir("/userfiles", 0777);
 
-        char* const filename = static_cast<char*>(malloc(len + 12));
-        std::strncpy(filename, "/userfiles/", 12);
-        std::memcpy(filename + 11, options.defaultName, len + 1);
-
-        handle->defaultName = strdup(options.defaultName);
-        handle->selectedFile = filename;
+        handle->paths.push_back("/userfiles/" + handle->defaultName);
+        handle->finish();
         return handle.release();
     }
 
     const char* const funcname = fileBrowserSetPathFuncName;
-    if (openWebBrowserFileDialog(funcname, handle.get()))
+    if (! handle->folders && ! handle->multiple && openWebBrowserFileDialog(funcname, handle.get()))
         return handle.release();
 
     return nullptr;
 #endif
 
 #ifdef DAF_OS_WINDOWS
-    handle->setupAndStart(isEmbed, startDir, windowTitle, windowId, options);
+    const std::shared_ptr<FileDialogThread> dialog = std::make_shared<FileDialogThread>();
+    dialog->owner = windowId != 0 ? GetAncestor(reinterpret_cast<HWND>(windowId), GA_ROOT) : nullptr;
+    dialog->saving = handle->saving;
+    dialog->multiple = handle->multiple;
+    dialog->folders = handle->folders;
+    dialog->showHidden = options.buttons.showHidden == FileBrowserOptions::kButtonVisibleChecked;
+    dialog->hidePlaces = options.buttons.showPlaces == FileBrowserOptions::kButtonInvisible;
+    dialog->title = toUTF16(handle->title);
+    dialog->startDir = toUTF16(handle->startDir);
+    dialog->defaultName = toUTF16(handle->defaultName);
+    dialog->filter = handle->filter;
+    if (handle->saving && handle->filter >= 0)
+        dialog->extension = toUTF16(handle->filters[static_cast<size_t>(handle->filter)].extension());
+    for (const FileBrowserFilter& filter : handle->filters)
+    {
+        std::string patterns;
+        for (const std::string& pattern : filter.patterns)
+            patterns += (patterns.empty() ? "" : ";") + pattern;
+        dialog->filters.push_back(std::make_pair(toUTF16(filter.label), toUTF16(patterns)));
+    }
+
+    std::unique_ptr<std::shared_ptr<FileDialogThread>> argument(new std::shared_ptr<FileDialogThread>(dialog));
+    handle->dialog = dialog;
+    handle->thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, FileDialogThread::start, argument.get(),
+                                                             0, &handle->threadId));
+    DAF_SAFE_ASSERT_RETURN(handle->thread != nullptr, nullptr);
+    argument.release();
+
+    if (! waitAnsweringMessages(dialog->answered, 10000) || ! dialog->created)
+    {
+        d_stderr2("fileBrowserCreate failed, the system has no file dialog for these options");
+        return nullptr;
+    }
 #endif
 
 #ifdef HAVE_DBUS
-    // optional, can be null
-    DBusConnection* const dbuscon = handle->dbuscon;
-
-    // https://flatpak.github.io/xdg-desktop-portal/portal-docs.html#gdbus-org.freedesktop.portal.FileChooser
-    if (dbuscon != nullptr)
+    // On Wayland the parent is a handle that the window has asked the compositor for. An X11 window is known by
+    // its number, and only a top-level one can be a parent.
+    if (options.parentHandle != nullptr && std::strncmp(options.parentHandle, "wayland:", 8) == 0)
+        handle->portalParent = options.parentHandle;
+   #ifdef HAVE_X11
+    else if (x11ParentWindow != 0)
     {
-        // if this is the first time we are calling into DBus, check if things are working
-        static bool checkAvailable = !dbus_bus_name_has_owner(dbuscon, "org.freedesktop.portal.Desktop", nullptr);
-
-        if (checkAvailable)
-        {
-            checkAvailable = false;
-
-            if (DBusMessage* const msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop",
-                                                                      "/org/freedesktop/portal/desktop",
-                                                                      "org.freedesktop.portal.FileChooser",
-                                                                      "version"))
-            {
-                if (DBusMessage* const reply = dbus_connection_send_with_reply_and_block(dbuscon, msg, 250, nullptr))
-                    dbus_message_unref(reply);
-
-                dbus_message_unref(msg);
-            }
-        }
-
-        // Any subsequent calls should have this DBus service active
-        if (dbus_bus_name_has_owner(dbuscon, "org.freedesktop.portal.Desktop", nullptr))
-        {
-            if (DBusMessage* const msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop",
-                                                                      "/org/freedesktop/portal/desktop",
-                                                                      "org.freedesktop.portal.FileChooser",
-                                                                      options.saving ? "SaveFile" : "OpenFile"))
-            {
-                // NOTE the portal method signature is (s parent_window, s title, a{sv} options),
-                // so the parent window argument must always be sent.
-                // An empty string means "no parent window", as per the portal spec.
-                //
-                // NOTE on Wayland builds the empty string is all we can send, and that is by design
-                // for now. The portal's Wayland parent form is "wayland:<handle>", where the handle
-                // comes from exporting the surface through xdg-foreign (zxdg_exporter_v2). That
-                // export is asynchronous and needs the wl_surface plus the wl_registry that owns
-                // the exporter, whereas everything that reaches this function is a single opaque
-                // uintptr_t windowId -- on Wayland that is the wl_surface pointer, which carries no
-                // way back to the display or the exporter, and would be meaningless to the portal
-                // process even if it did. Wiring it up properly means widening the DGL file-browser
-                // API to hand over the pugl view (or a pre-exported handle string) rather than an
-                // integer. Until then the portal simply centres the dialog on screen instead of
-                // over the plugin window, which is a cosmetic loss, not a functional one.
-                char windowIdStr[32];
-                memset(windowIdStr, 0, sizeof(windowIdStr));
-               #ifdef HAVE_X11
-                if (x11ParentWindow != 0)
-                    snprintf(windowIdStr, sizeof(windowIdStr)-1, "x11:%llx", (ulonglong)x11ParentWindow);
-               #endif
-                const char* windowIdStrPtr = windowIdStr;
-
-                // The request is named after this connection and a token, so that its Response is known
-                // before the portal has even answered the call.
-                static uint handleTokenCounter = 0;
-                char handleToken[32];
-                snprintf(handleToken, sizeof(handleToken), "daf%u", ++handleTokenCounter);
-
-                if (const char* const uniqueName = dbus_bus_get_unique_name(dbuscon))
-                {
-                    String sender(uniqueName[0] == ':' ? uniqueName + 1 : uniqueName);
-                    handle->dbusRequestPath = "/org/freedesktop/portal/desktop/request/";
-                    handle->dbusRequestPath += sender.replace('.', '_');
-                    handle->dbusRequestPath += "/";
-                    handle->dbusRequestPath += handleToken;
-                }
-
-                addPortalResponseMatch(dbuscon);
-
-                dbus_message_append_args(msg,
-                                         DBUS_TYPE_STRING, &windowIdStrPtr,
-                                         DBUS_TYPE_STRING, &windowTitle,
-                                         DBUS_TYPE_INVALID);
-
-                DBusMessageIter iter, array;
-                dbus_message_iter_init_append(msg, &iter);
-                dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}", &array);
-
-                {
-                    DBusMessageIter dict, variant, variantArray;
-                    const char* const current_folder_key = "current_folder";
-                    const char* const current_folder_val = startDir.buffer();
-
-                    dbus_message_iter_open_container(&array, DBUS_TYPE_DICT_ENTRY, nullptr, &dict);
-                    dbus_message_iter_append_basic(&dict, DBUS_TYPE_STRING, &current_folder_key);
-                    dbus_message_iter_open_container(&dict, DBUS_TYPE_VARIANT, "ay", &variant);
-                    dbus_message_iter_open_container(&variant, DBUS_TYPE_ARRAY, "y", &variantArray);
-                    dbus_message_iter_append_fixed_array(&variantArray, DBUS_TYPE_BYTE,
-                                                         &current_folder_val,
-                                                         static_cast<int>(startDir.length() + 1));
-                    dbus_message_iter_close_container(&variant, &variantArray);
-                    dbus_message_iter_close_container(&dict, &variant);
-                    dbus_message_iter_close_container(&array, &dict);
-                }
-
-                {
-                    DBusMessageIter dict, variant;
-                    const char* const handle_token_key = "handle_token";
-                    const char* const handle_token_val = handleToken;
-
-                    dbus_message_iter_open_container(&array, DBUS_TYPE_DICT_ENTRY, nullptr, &dict);
-                    dbus_message_iter_append_basic(&dict, DBUS_TYPE_STRING, &handle_token_key);
-                    dbus_message_iter_open_container(&dict, DBUS_TYPE_VARIANT, "s", &variant);
-                    dbus_message_iter_append_basic(&variant, DBUS_TYPE_STRING, &handle_token_val);
-                    dbus_message_iter_close_container(&dict, &variant);
-                    dbus_message_iter_close_container(&array, &dict);
-                }
-
-                dbus_message_iter_close_container(&iter, &array);
-
-                dbus_connection_send(dbuscon, msg, &handle->dbusCallSerial);
-
-                dbus_message_unref(msg);
-                return handle.release();
-            }
-        }
-    }
-#endif
-
-#ifdef HAVE_X11
-   #ifdef DGL_RUNTIME_BACKEND
-    if (! isX11)
-    {
-        d_stderr2("fileBrowserCreate failed, xdg-desktop-portal is unavailable and a Wayland window has no X11 fallback");
-        return nullptr;
+        char parent[32];
+        snprintf(parent, sizeof(parent), "x11:%llx", static_cast<ulonglong>(x11ParentWindow));
+        handle->portalParent = parent;
     }
    #endif
 
+    if (openPortal(*handle))
+    {
+       #ifdef HAVE_X11
+        if (handle->x11display != nullptr)
+            XCloseDisplay(handle->x11display);
+        handle->x11display = nullptr;
+       #endif
+        return handle.release();
+    }
+
+    // a portal that refused has left its mark
+    handle->finished = false;
+#endif
+
+#ifdef HAVE_X11
     Display* const x11display = handle->x11display;
-    DAF_SAFE_ASSERT_RETURN(x11display != nullptr, nullptr);
-
-    // unsupported at the moment
-    if (options.saving)
+    if (x11display == nullptr || handle->saving || handle->multiple || handle->folders)
+    {
+        d_stderr2("fileBrowserCreate failed, xdg-desktop-portal is unavailable and %s",
+                  x11display == nullptr ? "this is not an X11 window" : "the X11 dialog only opens single files");
         return nullptr;
+    }
 
-    DAF_SAFE_ASSERT_RETURN(x_fib_configure(0, startDir) == 0, nullptr);
-    DAF_SAFE_ASSERT_RETURN(x_fib_configure(1, windowTitle) == 0, nullptr);
+    DAF_SAFE_ASSERT_RETURN(x_fib_configure(0, handle->startDir.c_str()) == 0, nullptr);
+    DAF_SAFE_ASSERT_RETURN(x_fib_configure(1, handle->title.c_str()) == 0, nullptr);
 
     const int button1 = options.buttons.showHidden == FileBrowserOptions::kButtonVisibleChecked ? 1
                       : options.buttons.showHidden == FileBrowserOptions::kButtonVisibleUnchecked ? 0 : -1;
     const int button2 = options.buttons.showPlaces == FileBrowserOptions::kButtonVisibleChecked ? 1
                       : options.buttons.showPlaces == FileBrowserOptions::kButtonVisibleUnchecked ? 0 : -1;
-    const int button3 = options.buttons.listAllFiles == FileBrowserOptions::kButtonVisibleChecked ? 1
-                      : options.buttons.listAllFiles == FileBrowserOptions::kButtonVisibleUnchecked ? 0 : -1;
 
     x_fib_cfg_buttons(1, button1);
     x_fib_cfg_buttons(2, button2);
-    x_fib_cfg_buttons(3, button3);
+
+    // the filter applies at first, and the button turns it off
+    x11Filters = &handle->filters;
+    x_fib_cfg_filter_callback(handle->filters.empty() ? nullptr : x11ListsFile);
+    x_fib_cfg_buttons(3, 1);
+    if (options.buttons.listAllFiles == FileBrowserOptions::kButtonInvisible)
+        x_fib_cfg_buttons(3, -1);
 
     if (x_fib_show(x11display, x11ParentWindow, 0, 0, scaleFactor + 0.5) != 0)
         return nullptr;
@@ -892,181 +1539,30 @@ FileBrowserHandle fileBrowserCreate(const bool isEmbed,
 }
 #endif
 
-#ifdef HAVE_DBUS
-// The local file a portal Request's Response picked, its (u response, a{sv} results) carrying
-// results["uris"] = ["file://..."]: decoded and allocated with strdup, or null when the dialog was cancelled.
-static char* portalResponseFile(DBusMessage* const msg)
-{
-    DBusMessageIter iter;
-    dbus_message_iter_init(msg, &iter);
-
-    // starts with uint32 for return/exit code
-    DAF_SAFE_ASSERT_RETURN(dbus_message_iter_get_arg_type(&iter) == DBUS_TYPE_UINT32, nullptr);
-
-    uint32_t ret = 1;
-    dbus_message_iter_get_basic(&iter, &ret);
-
-    if (ret != 0)
-        return nullptr;
-
-    // next must be array
-    dbus_message_iter_next(&iter);
-    DAF_SAFE_ASSERT_RETURN(dbus_message_iter_get_arg_type(&iter) == DBUS_TYPE_ARRAY, nullptr);
-
-    // open dict array
-    DBusMessageIter dictArray;
-    dbus_message_iter_recurse(&iter, &dictArray);
-    DAF_SAFE_ASSERT_RETURN(dbus_message_iter_get_arg_type(&dictArray) == DBUS_TYPE_DICT_ENTRY, nullptr);
-
-    // open containing dict
-    DBusMessageIter dict;
-    dbus_message_iter_recurse(&dictArray, &dict);
-
-    // look for dict with string "uris"
-    DAF_SAFE_ASSERT_RETURN(dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_STRING, nullptr);
-
-    const char* key = nullptr;
-    dbus_message_iter_get_basic(&dict, &key);
-    DAF_SAFE_ASSERT_RETURN(key != nullptr, nullptr);
-
-    // keep going until we find it
-    while (std::strcmp(key, "uris") != 0)
-    {
-        key = nullptr;
-        dbus_message_iter_next(&dictArray);
-        DAF_SAFE_ASSERT_RETURN(dbus_message_iter_get_arg_type(&dictArray) == DBUS_TYPE_DICT_ENTRY, nullptr);
-
-        dbus_message_iter_recurse(&dictArray, &dict);
-        DAF_SAFE_ASSERT_RETURN(dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_STRING, nullptr);
-
-        dbus_message_iter_get_basic(&dict, &key);
-        DAF_SAFE_ASSERT_RETURN(key != nullptr, nullptr);
-    }
-
-    // then comes variant
-    dbus_message_iter_next(&dict);
-    DAF_SAFE_ASSERT_RETURN(dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_VARIANT, nullptr);
-
-    DBusMessageIter variant;
-    dbus_message_iter_recurse(&dict, &variant);
-    DAF_SAFE_ASSERT_RETURN(dbus_message_iter_get_arg_type(&variant) == DBUS_TYPE_ARRAY, nullptr);
-
-    // open variant array (variant type is string)
-    DBusMessageIter variantArray;
-    dbus_message_iter_recurse(&variant, &variantArray);
-    DAF_SAFE_ASSERT_RETURN(dbus_message_iter_get_arg_type(&variantArray) == DBUS_TYPE_STRING, nullptr);
-
-    const char* value = nullptr;
-    dbus_message_iter_get_basic(&variantArray, &value);
-
-    // and finally we have our dear value, just make sure it is local
-    DAF_SAFE_ASSERT_RETURN(value != nullptr, nullptr);
-
-    const char* const localvalue = std::strstr(value, "file:///");
-    if (localvalue == nullptr)
-        return nullptr;
-
-    char* const decodedvalue = strdup(localvalue + 7);
-    if (decodedvalue == nullptr)
-        return nullptr;
-
-    for (char* s = decodedvalue; (s = std::strchr(s, '%')) != nullptr; ++s)
-    {
-        if (! isHexChar(s[1]) || ! isHexChar(s[2]))
-            continue;
-
-        const int decodedNum = toHexChar(s[1]) * 0x10 + toHexChar(s[2]);
-
-        char replacementChar;
-        switch (decodedNum)
-        {
-        case 0x20: replacementChar = ' '; break;
-        case 0x22: replacementChar = '\"'; break;
-        case 0x23: replacementChar = '#'; break;
-        case 0x25: replacementChar = '%'; break;
-        case 0x3c: replacementChar = '<'; break;
-        case 0x3e: replacementChar = '>'; break;
-        case 0x5b: replacementChar = '['; break;
-        case 0x5c: replacementChar = '\\'; break;
-        case 0x5d: replacementChar = ']'; break;
-        case 0x5e: replacementChar = '^'; break;
-        case 0x60: replacementChar = '`'; break;
-        case 0x7b: replacementChar = '{'; break;
-        case 0x7c: replacementChar = '|'; break;
-        case 0x7d: replacementChar = '}'; break;
-        case 0x7e: replacementChar = '~'; break;
-        default: continue;
-        }
-
-        s[0] = replacementChar;
-        std::memmove(s + 1, s + 3, std::strlen(s) - 2);
-    }
-
-    return decodedvalue;
-}
-#endif
-
 // --------------------------------------------------------------------------------------------------------------------
 // returns true if dialog was closed (with or without a file selection)
 
 bool fileBrowserIdle(const FileBrowserHandle handle)
 {
+#ifdef DAF_OS_WINDOWS
+    if (! handle->finished && handle->dialog->finished)
+    {
+        handle->paths = handle->dialog->paths;
+        handle->filter = handle->dialog->filter;
+        handle->finish();
+    }
+#endif
+
 #ifdef HAVE_DBUS
-    // The connection is the dialog's own, so what arrives on it is the reply to the portal call, the request's
-    // Response, or something the dialog has no use for. Take every message there is: one left for libdbus to
-    // dispatch would be dropped, the Response included.
     if (DBusConnection* const dbuscon = handle->dbuscon)
     {
         dbus_connection_read_write(dbuscon, 0);
-
-        while (handle->selectedFile == nullptr)
-        {
-            DBusMessage* const msg = dbus_connection_pop_message(dbuscon);
-            if (msg == nullptr)
-                break;
-
-            switch (dbus_message_get_type(msg))
-            {
-            case DBUS_MESSAGE_TYPE_METHOD_RETURN:
-                // a portal older than handle_token returns a request path of its own, which the Response comes on
-                if (dbus_message_get_reply_serial(msg) == handle->dbusCallSerial)
-                {
-                    const char* path = nullptr;
-                    if (dbus_message_get_args(msg, nullptr, DBUS_TYPE_OBJECT_PATH, &path, DBUS_TYPE_INVALID)
-                        && handle->dbusRequestPath != path)
-                        handle->dbusReturnedPath = path;
-                }
-                break;
-
-            case DBUS_MESSAGE_TYPE_ERROR:
-                // the portal did not take the call, so no dialog is coming
-                if (dbus_message_get_reply_serial(msg) == handle->dbusCallSerial)
-                    handle->selectedFile = kSelectedFileCancelled;
-                break;
-
-            case DBUS_MESSAGE_TYPE_SIGNAL:
-                // only the Response to this dialog's request
-                if (dbus_message_is_signal(msg, "org.freedesktop.portal.Request", "Response"))
-                {
-                    const char* const path = dbus_message_get_path(msg);
-
-                    if (path != nullptr && (handle->dbusRequestPath == path
-                                            || (handle->dbusReturnedPath.isNotEmpty() && handle->dbusReturnedPath == path)))
-                    {
-                        char* const file = portalResponseFile(msg);
-                        handle->selectedFile = file != nullptr ? file : kSelectedFileCancelled;
-                    }
-                }
-                break;
-            }
-
-            dbus_message_unref(msg);
-        }
+        readPortal(*handle);
     }
 #endif
 
 #ifdef HAVE_X11
-    // without an X11 connection, as for a Wayland window, the portal is all there is
+    // without an X11 connection, the portal shows the dialog
     if (Display* const x11display = handle->x11display)
     {
         XEvent event;
@@ -1078,19 +1574,24 @@ bool fileBrowserIdle(const FileBrowserHandle handle)
                 continue;
 
             if (x_fib_status() > 0)
-                handle->selectedFile = x_fib_filename();
-            else
-                handle->selectedFile = kSelectedFileCancelled;
+            {
+                if (char* const filename = x_fib_filename())
+                {
+                    handle->paths.push_back(filename);
+                    std::free(filename);
+                }
+            }
 
             x_fib_close(x11display);
             XCloseDisplay(x11display);
             handle->x11display = nullptr;
+            handle->finish();
             break;
         }
     }
 #endif
 
-    return handle->selectedFile != nullptr;
+    return handle->finished;
 }
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -1100,7 +1601,7 @@ void fileBrowserClose(const FileBrowserHandle handle)
 {
 #ifdef DAF_OS_WASM
     if (handle->saving && fileBrowserGetPath(handle) != nullptr)
-        downloadWebBrowserFile(handle->defaultName);
+        downloadWebBrowserFile(handle->defaultName.c_str());
 #endif
 
 #ifdef HAVE_X11
@@ -1112,15 +1613,19 @@ void fileBrowserClose(const FileBrowserHandle handle)
 }
 
 // --------------------------------------------------------------------------------------------------------------------
-// get path chosen via sofd file dialog
+// get what the user chose
 
 const char* fileBrowserGetPath(const FileBrowserHandle handle)
 {
-    if (const char* const selectedFile = handle->selectedFile)
-        if (selectedFile != kSelectedFileCancelled && std::strcmp(selectedFile, kSelectedFileCancelled) != 0)
-            return selectedFile;
+    return handle->paths.empty() ? nullptr : handle->paths.front().c_str();
+}
 
-    return nullptr;
+FileBrowserResult fileBrowserGetResult(const FileBrowserHandle handle)
+{
+    handle->pathPointers.clear();
+    for (const std::string& path : handle->paths)
+        handle->pathPointers.push_back(path.c_str());
+    return { handle->pathPointers.data(), static_cast<uint>(handle->pathPointers.size()), handle->filter };
 }
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -1129,6 +1634,33 @@ const char* fileBrowserGetPath(const FileBrowserHandle handle)
 END_NAMESPACE_DGL
 #else
 END_NAMESPACE_DAF
+#endif
+
+#ifdef DAF_OS_MAC
+@implementation FilePanelDelegate
+- (BOOL)panel:(id)sender shouldEnableURL:(NSURL*)url
+{
+    (void)sender;
+    if (browser == nullptr || browser->saving || browser->filter < 0)
+        return YES;
+
+    // Folders lead to more files, except for those that the user sees as files.
+    NSNumber* isFolder = nil;
+    NSNumber* isPackage = nil;
+    [url getResourceValue:&isFolder forKey:NSURLIsDirectoryKey error:nil];
+    [url getResourceValue:&isPackage forKey:NSURLIsPackageKey error:nil];
+    return ([isFolder boolValue] && ![isPackage boolValue])
+        || browser->filters[static_cast<size_t>(browser->filter)].matches([[url lastPathComponent] UTF8String]);
+}
+- (void)chooseFilter:(NSPopUpButton*)button
+{
+    if (browser == nullptr)
+        return;
+    browser->filter = static_cast<int>([button indexOfSelectedItem]);
+    FILE_BROWSER_DIALOG_NAMESPACE::applyFilter(*browser);
+}
+@end
+# undef FilePanelDelegate
 #endif
 
 #undef FILE_BROWSER_DIALOG_DAF_NAMESPACE

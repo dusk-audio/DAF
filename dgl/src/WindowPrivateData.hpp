@@ -193,8 +193,9 @@ struct Window::PrivateData : IdleCallback {
     char portalParentHandle[80];
 
    #ifdef DGL_USE_FILE_BROWSER
-    /** Handle for file browser dialog operations. */
+    /** Handle for file browser dialog operations, and who gets the answer instead of onFileSelected. */
     DGL_NAMESPACE::FileBrowserHandle fileBrowserHandle;
+    std::function<void(const DGL_NAMESPACE::FileBrowserResult&)> fileBrowserCallback;
    #endif
 
    #ifdef DGL_USE_WEB_VIEW
@@ -305,7 +306,9 @@ struct Window::PrivateData : IdleCallback {
 
    #ifdef DGL_USE_FILE_BROWSER
     // file browser dialog
-    bool openFileBrowser(const DGL_NAMESPACE::FileBrowserOptions& options);
+    bool openFileBrowser(const DGL_NAMESPACE::FileBrowserOptions& options,
+                         std::function<void(const DGL_NAMESPACE::FileBrowserResult&)> callback);
+    void closeFileBrowser();
    #endif
 
    #ifdef DGL_USE_WEB_VIEW
