@@ -6,6 +6,7 @@
 #include "dgl/Application.hpp"
 #include "dgl/Display.hpp"
 #include "dgl/ExternalEditorWindow.hpp"
+#include "dgl/StandaloneWindow.hpp"
 #include "dgl/Window.hpp"
 #include "ApplicationLoopChecks.hpp"
 #include "ApplicationQuitChecks.hpp"
@@ -320,6 +321,50 @@ void checkNativeClose()
     waitFor(app, manager, "the accepted WM_CLOSE", [&] { return window.requests == 2; });
     assert(!window.isVisible() && !IsWindowVisible(hwnd) && app.isQuitting());
 }
+
+WNDPROC viewProc;
+unsigned windowMenus;
+
+LRESULT CALLBACK countWindowMenus(const HWND hwnd, const UINT message, const WPARAM wParam, const LPARAM lParam)
+{
+    if (message != WM_SYSCOMMAND)
+        return CallWindowProcW(viewProc, hwnd, message, wParam, lParam);
+    windowMenus += (wParam & 0xFFF0) == SC_KEYMENU;
+    return 0;
+}
+
+// Alt and Space open the menu of a window, unless a widget has a use for them.
+void checkWindowMenu()
+{
+    class KeyWindow : public DGL_NAMESPACE::StandaloneWindow
+    {
+    public:
+        using StandaloneWindow::StandaloneWindow;
+        bool usesKeys = false;
+
+    protected:
+        void onDisplay() override {}
+        bool onKeyboard(const KeyboardEvent&) override { return usesKeys; }
+    };
+
+    Application app(true);
+    KeyWindow window(app);
+    const HWND hwnd = reinterpret_cast<HWND>(window.getNativeWindowHandle());
+    assert(hwnd);
+    viewProc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(countWindowMenus)));
+    const LPARAM down = 1 | (LPARAM(MapVirtualKeyW(VK_SPACE, MAPVK_VK_TO_VSC)) << 16) | (LPARAM(1) << 29);
+    for (const bool usesKeys : {false, true})
+    {
+        windowMenus = 0;
+        window.usesKeys = usesKeys;
+        SendMessageW(hwnd, WM_SYSKEYDOWN, VK_SPACE, down);
+        SendMessageW(hwnd, WM_SYSCHAR, L' ', down);
+        SendMessageW(hwnd, WM_SYSKEYUP, VK_SPACE, down | (LPARAM(3) << 30));
+        assert(windowMenus == (usesKeys ? 0u : 1u));
+    }
+    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(viewProc));
+}
 #endif
 
 } // namespace
@@ -331,6 +376,7 @@ int main()
     checkExternalEditor();
    #ifdef _WIN32
     checkNativeClose();
+    checkWindowMenu();
    #endif
     Application app(true);
     const auto displays = app.getDisplays();
