@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <memory>
+#include <thread>
 #include <unistd.h>
 
 @interface CocoaMenuTestApplication : NSApplication {

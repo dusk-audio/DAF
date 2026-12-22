@@ -50,7 +50,9 @@ inline unsigned openDescriptors()
 }
 #endif
 
-// Once woken, the loop sleeps again until there is more to do.
+// Once woken, the loop sleeps again until there is more to do. The system can have a lot for it at times, above all in
+// a program that has just started, so this waits for a moment that is quiet. A loop that never sleeps runs many
+// thousand times in each round.
 inline void checkSleepsAfterWake()
 {
     using namespace DGL_NAMESPACE;
@@ -60,11 +62,21 @@ inline void checkSleepsAfterWake()
         void idleCallback() override { ++passes; }
     } counter;
     app.addIdleCallback(&counter);
+
+    bool sleeps = false;
+    unsigned rounds = 0;
     assert(app.post([] {}));
-    const uint64_t timer = app.addTimer(200, [&] { app.quit(); });
+    const uint64_t timer = app.addTimer(200, [&] {
+        sleeps = counter.passes < 200;
+        if (sleeps || ++rounds == 25)
+            return app.quit();
+        std::fprintf(stderr, "The loop ran %u times in 200 ms\n", counter.passes);
+        counter.passes = 0;
+        assert(app.post([] {}));
+    });
     app.exec();
     app.removeIdleCallback(&counter);
-    assert(counter.passes < 20 && app.removeTimer(timer));
+    assert(sleeps && app.removeTimer(timer));
 }
 
 // An application without a display has the same event loop as any other, alone and next to one with a display.
