@@ -60,6 +60,7 @@
 
 #include <map>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <new>
 #include <string>
@@ -813,6 +814,7 @@ public:
         , fCurrentProgram(0)
         , fProgramCountMinusOne(fPlugin.getProgramCount()-1)
         , fProgramChangeNote(0)
+        , fProgramChangeNoteTime(0)
        #endif
     {
        #if !DAF_VST3_USES_SEPARATE_CONTROLLER
@@ -2537,11 +2539,15 @@ public:
    #if DAF_PLUGIN_WANT_PROGRAMS
     // Hosts hand a program change both to process() and to the edit controller, in either order. The side that has it
     // first leaves a note (the program's number from 1, negative from the controller), and the other takes it away.
-    // Returns whether the change is new.
+    // Returns whether the change is new. The two sides hear of it together: a note left alone, by automation that the
+    // host never showed the controller for one, is no longer good when the user picks that program later.
     bool noteProgramChange(const int32_t note) noexcept
     {
-        if (fProgramChangeNote.exchange(0) == -note)
+        const uint32_t now = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        if (fProgramChangeNote.exchange(0) == -note && now - fProgramChangeNoteTime < 1000)
             return false;
+        fProgramChangeNoteTime = now;
         fProgramChangeNote = note;
         return true;
     }
@@ -3038,6 +3044,7 @@ private:
     std::atomic<uint32_t> fCurrentProgram;
     const uint32_t fProgramCountMinusOne;
     std::atomic<int32_t> fProgramChangeNote; // see noteProgramChange()
+    std::atomic<uint32_t> fProgramChangeNoteTime; // in ms
    #endif
    #if DAF_PLUGIN_WANT_STATE
     StringMap fStateMap;
@@ -5705,7 +5712,7 @@ const void* GetPluginFactory(void)
 
 // Several loaders in one process may enter the module, a host and a plugin that hosts plugins for example: what the
 // first entry sets up stays until the last of them has left.
-static Mutex sModuleMutex;
+static DAF_NAMESPACE::Mutex sModuleMutex;
 static uint32_t sModuleEntryCount = 0;
 
 DAF_PLUGIN_EXPORT

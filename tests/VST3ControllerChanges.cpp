@@ -21,7 +21,7 @@
  * plugin, and it may do so in either order.
  *
  * Program changes: automation of other parameters that came with the change or after it must survive the controller's
- * call, and a program that only the controller is told of must load each time.
+ * call, and a program that only the controller is told of must load each time, whatever process() had before.
  *
  * Parameter changes: with no audio running, process() has them late or not at all before the state is saved, so the
  * plugin must take the controller's. During playback the controller is only shown the automation that process() has
@@ -35,9 +35,11 @@
 #include "daf/DafPluginMain.cpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -298,6 +300,13 @@ static int testProgramChanges(Host& host)
     host.process({ { old, 9.0 } });
     host.tellController(program, 0);
     DAF_ASSERT_EQUAL(host.holds(first), true, "a pick after a restored state must load");
+
+    // automation that the controller was never told of, and the user's pick of the same program after it
+    host.process({ { program, 1 } });
+    host.process({ { old, 4.0 } });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    host.tellController(program, 1);
+    DAF_ASSERT_EQUAL(host.holds(second), true, "a later pick of a program that only process() had must load");
     return 0;
 }
 
