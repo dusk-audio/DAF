@@ -601,9 +601,16 @@ public:
       Missed refreshes are skipped. The time is in seconds on Application::getTime()'s
       monotonic clock, and the refresh rate is in Hz, or zero when unknown.
 
-      Call on the event thread. A hidden window pauses callbacks, and compositors may also
-      pause callbacks for windows they consider fully covered. Pass an empty callback to
-      stop. Returns false if the window's backend cannot supply frame timing.
+      Call on the event thread. Pass an empty callback to stop. Returns false if the callback
+      could not be set up.
+
+      A hidden or minimized window gets no callbacks, and neither does one that other windows
+      cover entirely, as far as the system reports it. X11 with a compositing manager does not,
+      so callbacks continue there.
+
+      Where the system offers no frame clock, a timer takes its place. On X11 it runs at the
+      refresh rate of the display that shows most of the window. If that rate is unknown, and
+      always on Windows, it runs at 60 Hz and the reported rate is zero.
     */
     bool setFrameCallback(std::function<void(double time, double refreshRate)> callback);
 

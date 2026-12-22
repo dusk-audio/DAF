@@ -22,7 +22,7 @@ typedef struct {
   GLXContext  ctx;
 } PuglX11GlSurface;
 
-#if defined(DGL_OPENGL) && defined(GLX_OML_sync_control)
+#if defined(DGL_OPENGL) && defined(GLX_OML_sync_control) && defined(GLX_SGI_video_sync)
 static GLXContext
 puglX11GlContext(const PuglView* const view)
 {

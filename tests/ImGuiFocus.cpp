@@ -33,6 +33,7 @@ struct State
     bool up = false, a = false, mouse = false;
     bool enter = false, keypadEnter = false;
     int characters = 0;
+    float pressedAt = 0;
     bool drawsPreedit = false;
     float preeditRight = 0, fieldRight = 0;
 };
@@ -166,6 +167,7 @@ private:
         state.enter = ImGui::IsKeyDown(ImGuiKey_Enter);
         state.keypadEnter = ImGui::IsKeyDown(ImGuiKey_KeypadEnter);
         state.mouse = io.MouseDown[0];
+        state.pressedAt = io.MouseClickedPos[0].x;
         state.characters = io.InputQueueCharacters.Size;
     }
 };
@@ -323,6 +325,14 @@ int main()
         check(!view.frame().mouse, "mouse release did not finish the drag");
     }
     {
+        // A widget that moves under a pointer hears of no motion, and has another part of it there.
+        Harness view(window);
+        view.move(100);
+        view.frame();
+        view.mouse(true);
+        check(view.frame().pressedAt == 20.0f, "a press went to where the pointer was before the widget moved");
+    }
+    {
         Harness view(window);
         view.frame();
         view.key(DGL::kKeyPadEnter, 0, true);
@@ -442,6 +452,14 @@ int main()
               "release over a sibling did not reach the drag owner");
         draw(ImGuiMouseCursor_Grabbing, ImGuiMouseCursor_TextInput);
         check(calls == 3 && applied == DGL::kMouseCursorCaret, "hover did not regain cursor after drag");
+
+        // The left sibling is raised over the pointer, which does not move.
+        click.press = true;
+        check(cursor.mouse(&left, click, true) && !cursor.mouse(&right, click, true),
+              "the press did not reach a sibling raised over the hovered one");
+        click.press = false;
+        check(cursor.mouse(&left, click, true) && !cursor.mouse(&right, click, true),
+              "the release did not follow the press to the raised sibling");
 
         motion(80, true, true);
         draw(ImGuiMouseCursor_Grab, ImGuiMouseCursor_TextInput);

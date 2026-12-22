@@ -1014,8 +1014,22 @@ void Window::PrivateData::updateRestoredBounds(const PuglConfigureEvent& configu
 
     hasReportedPosition = true;
 
-    if ((configure.style & kWindowStateMask) == 0)
-        restoredBounds.setRectangle(Rectangle<int>(configure.x, configure.y, configure.width, configure.height));
+    if ((configure.style & kWindowStateMask) != 0)
+    {
+       #ifdef DAF_OS_MAC
+        // A zoom is animated as a live resize, and its steps are not bounds to restore.
+        if (settledBounds.getWidth() != 0)
+            restoredBounds = settledBounds;
+       #endif
+        return;
+    }
+
+    restoredBounds.setRectangle(Rectangle<int>(configure.x, configure.y, configure.width, configure.height));
+
+   #ifdef DAF_OS_MAC
+    if ((configure.style & PUGL_VIEW_STYLE_RESIZING) == 0)
+        settledBounds = restoredBounds;
+   #endif
 }
 
 void Window::PrivateData::onPuglConfigure(const uint width, const uint height)

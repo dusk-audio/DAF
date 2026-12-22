@@ -362,7 +362,7 @@ jobs:
           status=1
         fi
         exit $status
-    # X11Focus needs an X server, and there is none here; build.yml runs it. DAF_TEST_EXPECT_BACKEND makes
+    # The X11 tests need an X server, and there is none here; build.yml runs them. DAF_TEST_EXPECT_BACKEND makes
     # the runtime backend tests fail, rather than check that nothing opens, should Weston not be there.
     - name: Run the unit tests under a headless Wayland compositor
       env:
@@ -370,7 +370,7 @@ jobs:
         DAF_TEST_EXPECT_BACKEND: wayland
       run: |
         set -o pipefail
-        env -u DISPLAY tests/headless-wayland.sh make -C tests run -j"$(nproc)" SKIP_UNIT_TESTS="X11Drop X11Focus" | tee tests.log
+        env -u DISPLAY tests/headless-wayland.sh make -C tests run -j"$(nproc)" SKIP_UNIT_TESTS="X11Drop X11Focus X11Frames" | tee tests.log
         grep -q 'RuntimeBackend: program world on wayland' tests.log \
           || { echo "::error::RuntimeBackend did not open its window on Wayland"; exit 1; }
         grep -q 'RuntimeBackendWindow: window on wayland' tests.log \
@@ -855,7 +855,7 @@ jobs:
         for plugin in bin/d_info.vst3 bin/d_meters.vst3 bin/d_parameters.vst3 bin/d_states.vst3; do
           [ -d "$plugin" ] || { echo "::error::$plugin was not built"; status=1; continue; }
           echo "=== pluginval $plugin"
-          xvfb-run -a --server-args="-screen 0 1280x1024x24" \
+          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" \
             ./pluginval/pluginval --strictness-level 5 --timeout-ms 120000 --validate "$plugin" \
             || { echo "::error::pluginval failed for $plugin"; status=1; }
         done
