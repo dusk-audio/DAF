@@ -101,15 +101,15 @@ the clipboard and file dialogs, on native windowing for X11, Wayland, macOS and 
   scale changes reach the UI, including in AU hosts that resize the view or move it between a
   standard and a Retina display. Applications can enumerate [displays and work areas](dgl/src/displays.md)
   and listen for configuration changes.
+- **Event loop**: `Application::exec()` sleeps until there is an event, a timer (`addTimer()`) or
+  work from another thread (`post()`). It needs no window, and no display either, so command line
+  modes and helper processes can use it as well.
 - **File drag and drop**: a top-level window can receive files dragged from other applications
   (`Window::setAcceptingFileDrops()`, then `onFileDragEnter()` to `onFileDrop()`) on X11, Wayland,
   macOS and Windows, and start a drag of a file into other applications (`Window::startFileDrag()`)
   on X11, macOS and Windows.
 - **File dialogs**: native on macOS and Windows; xdg-desktop-portal on Linux, with a built-in
   dialog as the fallback on X11.
-- **Event loop**: `Application::exec()` sleeps until there is an event, a timer (`addTimer()`) or
-  work from another thread (`post()`). It needs no window, and no display either, so command line
-  modes and helper processes can use it as well.
 - **Keyboard focus in plugin editors**: keys an embedded editor does not use go to the host, so
   host shortcuts keep working. On Windows, CLAP and VST2 editors take the focus when clicked and
   hand it back; on X11, editors do not steal it, and their X errors stay out of the host's error

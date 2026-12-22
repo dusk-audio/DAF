@@ -30,3 +30,5 @@ host.
 An out-of-process plug-in host should create and own its own container window, then exchange
 visibility, requested size, and close messages with the main application. The process that
 owns the editor's native window also pumps its event queue and detaches it before teardown.
+On macOS it can set `NSApplicationActivationPolicyAccessory` before it creates its `Application`
+to show editors without adding an icon to the Dock.

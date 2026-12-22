@@ -5,14 +5,20 @@
 
 #import <Cocoa/Cocoa.h>
 #include <CoreServices/CoreServices.h>
+#include <crt_externs.h>
 
 #include "dgl/Application.hpp"
 #include "dgl/Window.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
@@ -133,6 +139,102 @@ void checkNativeWaitPeerLifetime()
     peer.reset();
 }
 
+// Run this test again as another process, in one of the modes that main() knows.
+pid_t runMode(const char* const mode, std::vector<const char*> arguments)
+{
+    static const char* const path = strdup([[[NSBundle mainBundle] executablePath] fileSystemRepresentation]);
+    arguments.insert(arguments.begin(), path);
+    arguments.push_back(nullptr);
+    const std::string selected = std::string("DAF_COCOA_TEST_MODE=") + mode;
+    std::vector<char*> environment{const_cast<char*>(selected.c_str())};
+    for (char** variable = *_NSGetEnviron(); *variable != nullptr; ++variable)
+        environment.push_back(*variable);
+    environment.push_back(nullptr);
+
+    pid_t child = 0;
+    assert(posix_spawn(&child, path, nullptr, nullptr, const_cast<char**>(arguments.data()), environment.data()) == 0);
+    return child;
+}
+
+void checkExit(const pid_t child)
+{
+    int status = -1;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+// AppKit reads the command line of the process as well, whatever the test passes to Application.
+int openCommandLineFiles(const int argc, char* argv[])
+{
+    Application app(argc, argv);
+    std::vector<std::string> files;
+    app.setOpenFilesCallback([&](const std::vector<std::string>& batch) {
+        files.insert(files.end(), batch.begin(), batch.end());
+    });
+    assert(app.addTimer(500, [&] { app.quit(); }));
+    app.exec();
+    assert(files == std::vector<std::string>(argv + 1, argv + argc));
+    return 0;
+}
+
+int coverWindow(const char* const bounds)
+{
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    NSWindow* const cover = [[NSWindow alloc] initWithContentRect:NSRectFromString([NSString stringWithUTF8String:bounds])
+                                                        styleMask:NSWindowStyleMaskBorderless
+                                                          backing:NSBackingStoreBuffered
+                                                            defer:NO];
+    [cover setLevel:NSFloatingWindowLevel];
+    [cover setBackgroundColor:[NSColor grayColor]];
+    [cover orderFrontRegardless];
+    [NSApp finishLaunching];
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1.5]];
+    return 0;
+}
+
+// A window that another program hides entirely gets no frames. They have to come back by themselves,
+// to an event loop that is asleep.
+void checkCoveredWindow()
+{
+    Application app(true);
+    DGL_NAMESPACE::Window window(app);
+    window.setSize(200, 120);
+    window.show();
+
+    pid_t cover = 0;
+    int status = -1;
+    unsigned frames = 0;
+    bool uncovered = false;
+    double last = 0.0, longestGap = 0.0;
+    assert(window.setFrameCallback([&](double, double) {
+        const double now = app.getTime();
+        if (cover != 0)
+            longestGap = std::max(longestGap, now - last);
+        last = now;
+        if (++frames == 10)
+        {
+            NSView* const view = reinterpret_cast<NSView*>(window.getNativeWindowHandle());
+            const NSRect bounds = NSInsetRect([[view window] frame], -20.0, -20.0);
+            cover = runMode("cover", {[NSStringFromRect(bounds) UTF8String]});
+        }
+        if (cover != 0 && waitpid(cover, &status, WNOHANG) == cover)
+        {
+            uncovered = true;
+            app.quit();
+        }
+    }));
+    const auto watchdog = app.addTimer(8000, [&] { app.quit(); });
+    assert(watchdog);
+    app.exec();
+    assert(app.removeTimer(watchdog));
+    if (cover == 0)
+        std::fprintf(stderr, "The window got %u frames. Is the screen locked?\n", frames);
+    assert(cover != 0);
+    assert(uncovered && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(longestGap >= 1.0);
+}
+
 } // namespace
 
 @interface CocoaPoolProbe : NSObject
@@ -244,11 +346,14 @@ static void checkAutoreleasePool()
     assert(poolProbeFreed);
 }
 
-int main()
+int main(const int argc, char* argv[])
 {
     alarm(20);
     checkWithoutWindows();
     @autoreleasepool {
+        if (const char* const mode = std::getenv("DAF_COCOA_TEST_MODE"))
+            return std::strcmp(mode, "cover") == 0 ? coverWindow(argv[1]) : openCommandLineFiles(argc, argv);
+
         auto* const native = (CocoaMenuTestApplication*)[CocoaMenuTestApplication sharedApplication];
         assert([native isKindOfClass:[CocoaMenuTestApplication class]]);
 
@@ -389,6 +494,18 @@ int main()
         [native setMainMenu:nil];
         checkNativeTimerRegistersDglTimer();
         checkNativeWaitPeerLifetime();
+        checkExit(runMode("open", {startupPath, documentPath}));
+
+        // A helper process that has taken itself out of the Dock stays out of it.
+        [native setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        {
+            Application helper(true);
+            assert([native delegate] != nil);
+            assert([native activationPolicy] == NSApplicationActivationPolicyAccessory);
+        }
+        [native setActivationPolicy:NSApplicationActivationPolicyRegular];
+
+        checkCoveredWindow();
         checkWindowOfPlugIn();
         checkAutoreleasePool();
         unlink(startupPath);

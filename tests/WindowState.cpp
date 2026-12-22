@@ -260,8 +260,10 @@ void checkExternalEditor()
         context.done();
         context.reinit();
     }
-    if (app.getWindowSystem() == Application::kWindowSystemX11)
-        assert(!editor.setFrameCallback([](double, double) {}));
+    unsigned frames = 0;
+    assert(editor.setFrameCallback([&](double, double) { ++frames; }));
+    waitFor(app, manager, "external editor frames", [&] { return frames >= 2; });
+    assert(editor.setFrameCallback({}));
     assert(editor.requestContentSize(320, 200));
     assert(!editor.requestContentSize(380, 240));
     editor.setResizable(true);
@@ -371,9 +373,11 @@ void checkPlugInMessages(const Application::WindowSystem system)
             posted = std::chrono::steady_clock::now();
             assert(PostMessageW(window, WM_APP, 0, 0));
         });
+        const uint64_t watchdog = app.addTimer(5000, [&] { app.quit(); });
         app.exec();
         worker.join();
         assert(arrived >= posted && arrived - posted < std::chrono::milliseconds(250));
+        assert(app.removeTimer(watchdog));
     }
 
     assert(DestroyWindow(window) && UnregisterClassW(type.lpszClassName, type.hInstance));
@@ -408,7 +412,7 @@ int main()
         primaryCount += display.isPrimary;
     }
     assert(primaryCount == 1);
-    checkFrameCallbacks(app, false);
+    checkFrameCallbacks(app);
 
     StateWindow window(app);
     assert(window.getNativeWindowHandle());

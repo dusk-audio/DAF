@@ -8,10 +8,16 @@
 #include "ApplicationLoopChecks.hpp"
 #include "ApplicationQuitChecks.hpp"
 
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #ifdef __linux__
 # include <fcntl.h>

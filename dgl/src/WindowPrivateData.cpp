@@ -862,9 +862,6 @@ bool Window::PrivateData::removeIdleCallback(IdleCallback* const callback)
 
 bool Window::PrivateData::openFileBrowser(const FileBrowserOptions& options)
 {
-    if (view == nullptr)
-        return false;
-
     if (fileBrowserHandle != nullptr)
     {
         fileBrowserClose(fileBrowserHandle);
@@ -872,6 +869,9 @@ bool Window::PrivateData::openFileBrowser(const FileBrowserOptions& options)
     }
 
     FileBrowserOptions options2 = options;
+
+    if (view == nullptr)
+        return false;
 
     if (options2.title == nullptr)
         options2.title = puglGetViewString(view, PUGL_WINDOW_TITLE);
@@ -1026,8 +1026,22 @@ void Window::PrivateData::updateRestoredBounds(const PuglConfigureEvent& configu
 
     hasReportedPosition = true;
 
-    if ((configure.style & kWindowStateMask) == 0)
-        restoredBounds.setRectangle(Rectangle<int>(configure.x, configure.y, configure.width, configure.height));
+    if ((configure.style & kWindowStateMask) != 0)
+    {
+       #ifdef DAF_OS_MAC
+        // A zoom is animated as a live resize, and its steps are not bounds to restore.
+        if (settledBounds.getWidth() != 0)
+            restoredBounds = settledBounds;
+       #endif
+        return;
+    }
+
+    restoredBounds.setRectangle(Rectangle<int>(configure.x, configure.y, configure.width, configure.height));
+
+   #ifdef DAF_OS_MAC
+    if ((configure.style & PUGL_VIEW_STYLE_RESIZING) == 0)
+        settledBounds = restoredBounds;
+   #endif
 }
 
 void Window::PrivateData::onPuglConfigure(const uint width, const uint height)

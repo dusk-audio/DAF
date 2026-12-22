@@ -134,6 +134,9 @@ public:
 
    /**
       Constructor for standalone or plugin application.
+
+      On macOS a standalone application appears in the Dock, unless the program already has the accessory
+      activation policy, from LSUIElement in its Info.plist or -[NSApplication setActivationPolicy:].
     */
     Application(bool isStandalone = true, Type type = kTypeAuto, WindowSystem windowSystem = kWindowSystemAuto);
 

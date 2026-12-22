@@ -43,6 +43,12 @@
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #  define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
+#ifndef WS_EX_NOREDIRECTIONBITMAP
+#  define WS_EX_NOREDIRECTIONBITMAP 0x00200000L
+#endif
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#  define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 
 #define PUGL_LOCAL_CLOSE_MSG (WM_USER + 50)
 #define PUGL_LOCAL_MARK_MSG (WM_USER + 51)
@@ -62,6 +68,7 @@ static thread_local uint64_t puglWinDispatchGeneration;
 
 typedef BOOL(WINAPI* PFN_SetProcessDPIAware)(void);
 typedef BOOL(WINAPI* PFN_SetProcessDpiAwarenessContext)(HANDLE);
+typedef HANDLE(WINAPI* PFN_SetThreadDpiAwarenessContext)(HANDLE);
 typedef UINT(WINAPI* PFN_GetDpiForWindow)(HWND);
 typedef HRESULT(WINAPI* PFN_GetProcessDpiAwareness)(HANDLE, DWORD*);
 typedef HRESULT(WINAPI* PFN_GetScaleFactorForMonitor)(HMONITOR, DWORD*);
@@ -1903,6 +1910,7 @@ struct PuglWinFrameClock {
   std::mutex mutex;
   std::condition_variable changed;
   std::thread thread;
+  HWND window = NULL;
   HMONITOR monitor = NULL;
   uint64_t displayRevision = 0;
   uint64_t visibilityGeneration = 0;
@@ -1972,6 +1980,9 @@ public:
     if (dxgi_) {
       FreeLibrary(dxgi_);
     }
+    if (timer_) {
+      CloseHandle(timer_);
+    }
   }
 
   void reset(const HMONITOR monitor)
@@ -1983,11 +1994,15 @@ public:
     output_ = puglWinFindFrameOutput(dxgi_, monitor, modeRate_);
     refresh_ = 0;
     fastReturns_ = 0;
+    compositionFailures_ = 0;
     observedRate_ = 0.0;
     observationStart_ = 0.0;
     observations_ = 0;
     lastSample_ = 0.0;
   }
+
+  /// Keep the time until the next sample out of the rate that is worked out from them
+  void pause() { observationStart_ = 0.0; }
 
   bool sample(double& time, double& rate)
   {
@@ -2009,12 +2024,18 @@ public:
       observationStart_ = 0.0;
     }
 
+    if (compositionFailures_ >= 3) {
+      return waitForTimer(time, rate);
+    }
+
     DWM_TIMING_INFO timing = PUGL_INIT_STRUCT;
     timing.cbSize = sizeof(timing);
     if (FAILED(DwmFlush()) || FAILED(DwmGetCompositionTimingInfo(NULL, &timing)) ||
         !timing.cRefresh || !timing.qpcVBlank) {
+      ++compositionFailures_;
       return false;
     }
+    compositionFailures_ = 0;
     const bool advanced = timing.cRefresh > refresh_;
     refresh_ = timing.cRefresh;
     time = (double)timing.qpcVBlank / world_->impl->timerFrequency - world_->startTime;
@@ -2024,6 +2045,30 @@ public:
   }
 
 private:
+  /// Stand in for the clocks that some virtual desktops leave stopped, at an unknown refresh rate
+  bool waitForTimer(double& time, double& rate)
+  {
+    static const double period = 1.0 / 60.0;
+    if (!timer_) {
+      // The default resolution is about as long as a frame. Windows before 10 has no other.
+      timer_ = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+      timer_ = timer_ ? timer_ : CreateWaitableTimerW(NULL, FALSE, NULL);
+    }
+
+    // Keep to the schedule, skipping the ticks that have been missed.
+    const double now = puglGetTime(world_);
+    tick_ += period * MAX(1.0, ceil((now - tick_) / period));
+    LARGE_INTEGER due;
+    due.QuadPart = -(LONGLONG)((tick_ - now) * 1.0e7);
+    if (!timer_ || !SetWaitableTimer(timer_, &due, 0, NULL, NULL, FALSE) ||
+        WaitForSingleObject(timer_, 100U) != WAIT_OBJECT_0) {
+      Sleep((DWORD)(period * 1000.0));
+    }
+    time = tick_;
+    rate = 0.0;
+    return true;
+  }
+
   bool observe(const double time, const double modeRate, double& rate)
   {
     if (time <= lastSample_) {
@@ -2054,13 +2099,148 @@ private:
   PuglWorld* const world_;
   const HMODULE dxgi_;
   IDXGIOutput* output_ = nullptr;
+  HANDLE timer_ = NULL;
   uint64_t refresh_ = 0;
   double modeRate_ = 0.0;
   double observedRate_ = 0.0;
   double observationStart_ = 0.0;
   double lastSample_ = 0.0;
+  double tick_ = 0.0;
   unsigned observations_ = 0;
   unsigned fastReturns_ = 0;
+  unsigned compositionFailures_ = 0;
+};
+
+static bool
+puglWinIsCloaked(const HWND window)
+{
+  DWORD cloaked = 0;
+  return SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked;
+}
+
+// Works out whether anything of a view can be seen. No message tells a window what covers it, or
+// that its desktop has cloaked it, so the worker has to look. Used on that thread only.
+class PuglWinCoverage {
+public:
+  PuglWinCoverage()
+    : visible_(CreateRectRgn(0, 0, 0, 0))
+    , other_(CreateRectRgn(0, 0, 0, 0))
+  {
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 in older SDKs. DWM reports the frame that a window
+    // shows in physical pixels to any thread, but window rectangles only to one that asks for them.
+    const PFN_SetThreadDpiAwarenessContext setDpiContext =
+      (PFN_SetThreadDpiAwarenessContext)GetProcAddress(
+        GetModuleHandle(TEXT("user32.dll")), "SetThreadDpiAwarenessContext");
+    physical_ = setDpiContext && setDpiContext((HANDLE)(INT_PTR)-4);
+  }
+
+  ~PuglWinCoverage()
+  {
+    DeleteObject(visible_);
+    DeleteObject(other_);
+  }
+
+  PuglWinCoverage(const PuglWinCoverage&) = delete;
+  PuglWinCoverage& operator=(const PuglWinCoverage&) = delete;
+
+  /// Return whether other windows, the view's parents or the edges of the displays hide all of it
+  bool hides(const HWND view)
+  {
+    root_ = GetAncestor(view, GA_ROOT);
+    RECT bounds;
+    if (!root_ || !visible_ || !other_ || !GetWindowRect(view, &bounds)) {
+      return false;
+    }
+    if (puglWinIsCloaked(root_)) {
+      return true;
+    }
+
+    for (HWND parent = view; parent != root_ && (parent = GetAncestor(parent, GA_PARENT));) {
+      RECT client;
+      if (GetClientRect(parent, &client)) {
+        MapWindowPoints(parent, NULL, (POINT*)&client, 2);
+        IntersectRect(&bounds, &bounds, &client);
+      }
+    }
+
+    SetRectRgn(visible_, 0, 0, 0, 0);
+    EnumDisplayMonitors(NULL, &bounds, addDisplay, (LPARAM)this);
+    SetRectRgn(other_, bounds.left, bounds.top, bounds.right, bounds.bottom);
+    left_ = CombineRgn(visible_, visible_, other_, RGN_AND);
+    if (left_ != NULLREGION) {
+      EnumWindows(removeWindow, (LPARAM)this);
+    }
+    return left_ == NULLREGION;
+  }
+
+private:
+  static BOOL CALLBACK
+  addDisplay(HMONITOR, HDC, RECT* const bounds, const LPARAM data)
+  {
+    PuglWinCoverage* const self = (PuglWinCoverage*)data;
+    SetRectRgn(self->other_, bounds->left, bounds->top, bounds->right, bounds->bottom);
+    CombineRgn(self->visible_, self->visible_, self->other_, RGN_OR);
+    return TRUE;
+  }
+
+  /// Take a window above the view from what can be seen of it. They come from the top down.
+  static BOOL CALLBACK
+  removeWindow(const HWND window, const LPARAM data)
+  {
+    PuglWinCoverage* const self = (PuglWinCoverage*)data;
+    if (window == self->root_) {
+      return FALSE;
+    }
+
+    RECT bounds;
+    if (self->getOpaqueBounds(window, bounds)) {
+      SetRectRgn(self->other_, bounds.left, bounds.top, bounds.right, bounds.bottom);
+      self->left_ = CombineRgn(self->visible_, self->visible_, self->other_, RGN_DIFF);
+    }
+    return self->left_ != NULLREGION;
+  }
+
+  /// Get the area where a window lets nothing show through. When in doubt there is none, since a
+  /// frame too many costs less than a view that stands still in plain sight.
+  bool getOpaqueBounds(const HWND window, RECT& bounds) const
+  {
+    if (!IsWindowVisible(window) || IsIconic(window) || puglWinIsCloaked(window)) {
+      return false;
+    }
+
+    // A tool window can be larger than what it shows.
+    const LONG_PTR style = GetWindowLongPtr(window, GWL_EXSTYLE);
+    if (style & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP)) {
+      return false;
+    }
+    if (style & WS_EX_LAYERED) {
+      BYTE  alpha = 0;
+      DWORD flags = 0;
+      if (!GetLayeredWindowAttributes(window, NULL, &alpha, &flags) || (flags & LWA_COLORKEY) ||
+          ((flags & LWA_ALPHA) && alpha < 255)) {
+        return false;
+      }
+    }
+
+    RECT      shape;
+    const int region = GetWindowRgnBox(window, &shape);
+    if (region == ERROR) {
+      // The window rectangle can include borders for resizing that are not drawn, which only DWM knows.
+      return physical_ && SUCCEEDED(DwmGetWindowAttribute(
+                            window, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds)));
+    }
+    if (region == COMPLEXREGION || !GetWindowRect(window, &bounds)) {
+      return false;
+    }
+    OffsetRect(&shape, bounds.left, bounds.top);
+    return IntersectRect(&bounds, &bounds, &shape);
+  }
+
+  const HRGN visible_;
+  const HRGN other_;
+  HWND root_ = NULL;
+  int left_ = ERROR;
+  bool physical_ = false;
 };
 
 // Hold the clock mutex while changing visibility, so an in-flight sample can
@@ -2092,6 +2272,8 @@ static void
 puglWinRunFrameClock(PuglWinFrameClock* const clock)
 {
   PuglWinFrameSource source(clock->world);
+  PuglWinCoverage coverage;
+  double coverageTime = 0.0;
   uint64_t previousGeneration = 0;
   std::unique_lock<std::mutex> lock(clock->mutex);
   while (!clock->stop) {
@@ -2102,12 +2284,27 @@ puglWinRunFrameClock(PuglWinFrameClock* const clock)
 
     const uint64_t generation = clock->visibilityGeneration;
     const HMONITOR monitor = clock->monitor;
+    const HWND window = clock->window;
     lock.unlock();
     if (generation != previousGeneration) {
       source.reset(monitor);
       previousGeneration = generation;
+      coverageTime = 0.0;
     }
     const double start = puglGetTime(clock->world);
+    if (start >= coverageTime) {
+      const bool hidden = coverage.hides(window);
+      coverageTime = hidden ? 0.0 : start + 0.1;
+      if (hidden) {
+        source.pause();
+        lock.lock();
+        clock->time = 0.0;
+        clock->changed.wait_for(lock, std::chrono::milliseconds(100), [clock, generation] {
+          return clock->stop || generation != clock->visibilityGeneration;
+        });
+        continue;
+      }
+    }
     double time = 0.0, rate = 0.0;
     const bool sampled = source.sample(time, rate);
     const double now = puglGetTime(clock->world);
@@ -2139,14 +2336,6 @@ puglPlatformSetFrameCallback(PuglView* const view, const bool enabled)
 {
   PuglWinFrameClock*& clock = view->impl->frameClock;
   if (enabled && !clock) {
-    DWM_TIMING_INFO timing = PUGL_INIT_STRUCT;
-    timing.cbSize = sizeof(timing);
-    // A nominal mode alone does not establish a compositor clock. Some virtual
-    // desktops report a refresh rate while leaving the actual counter unset.
-    if (FAILED(DwmGetCompositionTimingInfo(NULL, &timing)) || !timing.cRefresh) {
-      return false;
-    }
-
     auto next = std::unique_ptr<PuglWinFrameClock>(new (std::nothrow) PuglWinFrameClock);
     if (!next) {
       return false;
@@ -2181,11 +2370,7 @@ puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
 
   const HWND window = view->impl->hwnd;
   const HWND root = window ? GetAncestor(window, GA_ROOT) : NULL;
-  DWORD cloaked = 0;
-  if (root) {
-    DwmGetWindowAttribute(root, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-  }
-  const bool visible = root && IsWindowVisible(window) && !IsIconic(root) && !cloaked;
+  const bool visible = root && IsWindowVisible(window) && !IsIconic(root);
   const HMONITOR monitor = visible ? MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) : NULL;
 
   const std::lock_guard<std::mutex> lock(clock->mutex);
@@ -2195,6 +2380,7 @@ puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
     clock->monitor = monitor;
     clock->displayRevision = revision;
   }
+  clock->window = window;
   puglWinSetFrameVisibility(clock, visible);
   if (!visible) {
     return false;
@@ -2203,7 +2389,8 @@ puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
   time = clock->time;
   refreshRate = clock->rate;
   clock->time = 0.0;
-  return time != 0.0;
+  // The worker takes a moment to notice a cloak, and has to go on to notice its end.
+  return time != 0.0 && !puglWinIsCloaked(root);
 }
 
 static void

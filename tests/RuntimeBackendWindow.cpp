@@ -694,7 +694,7 @@ int main()
     // Measure cadence on the default output. The scale-2 Weston run below exercises
     // geometry and uses a larger software-rendered framebuffer that can miss refreshes.
     if (std::getenv("DAF_TEST_WAYLAND_SCALE") == nullptr)
-        checkFrameCallbacks(app, expected == kWayland);
+        checkFrameCallbacks(app);
     DAF_NAMESPACE::PluginWindow win(app);
     const auto initialSize = win.getSize();
     if (expected == kWayland && std::getenv("DAF_TEST_WAYLAND_SCALE") != nullptr)
