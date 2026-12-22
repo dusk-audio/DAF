@@ -6,7 +6,6 @@
 
 #include "dgl/Application.hpp"
 
-#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -90,38 +89,35 @@ inline void checkApplicationEventLoop(
         // A timer keeps its schedule, however long its callback takes, and only misses the ticks during it.
         Application app(true);
         const milliseconds interval(80);
-        std::vector<steady_clock::time_point> ticks;
+        std::vector<steady_clock::time_point> ticks, returns;
+        const auto start = steady_clock::now();
         const auto timer = app.addTimer(static_cast<uint>(interval.count()), [&] {
             ticks.push_back(steady_clock::now());
             std::this_thread::sleep_for(milliseconds(30));
+            returns.push_back(steady_clock::now());
             if (ticks.size() == 13)
                 app.quit();
         });
         assert(timer);
+        const auto adding = steady_clock::now() - start; // Its schedule begins at some time during this.
         app.exec();
         assert(app.removeTimer(timer));
 
-        // Any tick can be late, the first one too. But most come one interval after the one before, and at the
-        // same place in their interval.
-        std::vector<milliseconds> gaps;
-        for (size_t i = 1; i < ticks.size(); ++i)
-            gaps.push_back(duration_cast<milliseconds>(ticks[i] - ticks[i - 1]));
-        std::sort(gaps.begin(), gaps.end());
-        const milliseconds typical = gaps[gaps.size() / 2];
-        size_t onSchedule = 0;
-        for (const auto first : ticks) {
-            size_t together = 0;
-            for (const auto tick : ticks)
-                if (((tick - first) % interval + interval) % interval < interval / 4)
-                    ++together;
-            if (together > onSchedule)
-                onSchedule = together;
+        // No tick is early. A busy computer can delay any of them, but most come when they are due.
+        size_t onTime = 0;
+        auto earliest = start + interval;
+        auto due = earliest;
+        for (size_t i = 0; i < ticks.size(); ++i, earliest += interval)
+        {
+            assert(ticks[i] >= earliest);
+            const auto late = ticks[i] - due;
+            if (late >= -adding && late < interval / 4 + adding)
+                ++onTime;
+            due = start + interval * ((returns[i] - start) / interval + 1);
         }
-        const bool keepsSchedule = typical > interval * 3 / 4 && typical < interval * 5 / 4 && onSchedule > ticks.size() / 2;
-        if (!keepsSchedule)
-            std::fprintf(stderr, "A timer for 80 ms typically ticked after %d ms, %d of its %d ticks on schedule\n",
-                         static_cast<int>(typical.count()), static_cast<int>(onSchedule), static_cast<int>(ticks.size()));
-        assert(keepsSchedule);
+        if (onTime <= ticks.size() / 2)
+            std::fprintf(stderr, "Only %d of %d timer ticks were on time\n", static_cast<int>(onTime), static_cast<int>(ticks.size()));
+        assert(onTime > ticks.size() / 2);
     }
 }
 

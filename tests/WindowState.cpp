@@ -12,6 +12,7 @@
 #include "ApplicationQuitChecks.hpp"
 #include "FrameClockChecks.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cmath>

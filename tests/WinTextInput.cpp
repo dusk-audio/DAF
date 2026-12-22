@@ -129,9 +129,9 @@ static PuglStatus onEvent(PuglView* view, const PuglEvent* event)
     return PUGL_SUCCESS;
 }
 
-static void sendKey(const HWND hwnd, const UINT message, const LPARAM state)
+static void sendKey(const HWND hwnd, const UINT message, const LPARAM state, const UINT key = 'B')
 {
-    SendMessageW(hwnd, message, 'B', 1 | (MapVirtualKeyW('B', MAPVK_VK_TO_VSC) << 16) | (state << 30));
+    SendMessageW(hwnd, message, key, 1 | (MapVirtualKeyW(key, MAPVK_VK_TO_VSC) << 16) | (state << 30));
 }
 
 static std::string holdKey(const HWND hwnd, const UINT down, const UINT up)
@@ -186,7 +186,20 @@ static void checkEmbeddedKeys(PuglWorld* const world, void* const handle)
         // A view that does without the repeats still leaves them to the host with the key.
         assert(puglSetViewHint(view, PUGL_IGNORE_KEY_REPEAT, PUGL_TRUE) == PUGL_SUCCESS);
         assert(hold(down, up) == "PR PrR");
+        // It is up to each key, whichever one goes down in the meantime.
+        hostKeys.clear();
+        sendKey(hwnd, down, 0);
+        usesKeys = true;
+        sendKey(hwnd, down, 0, 'C');
+        sendKey(hwnd, down, 1);
+        sendKey(hwnd, down, 1, 'C');
+        assert(hostKeys == "Pr");
+        usesKeys = false;
+        sendKey(hwnd, up, 3);
+        sendKey(hwnd, down, 1);
+        assert(hostKeys == "PrR");
         // The next press goes to another window, and the view gets the focus while the key is still down.
+        sendKey(hwnd, down, 0);
         SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
         SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
         hostKeys.clear();
@@ -211,10 +224,11 @@ static LRESULT CALLBACK recordCommand(const HWND hwnd, const UINT message, const
     return 0;
 }
 
-// Return what Windows does with a key and Alt after the view has had them.
-static std::vector<WPARAM> pressWithAlt(const HWND hwnd, const UINT key, const WPARAM character)
+// Return what Windows does with a key and Alt after the view has had them. A window that is active but does not have
+// the focus gets every key like this, also without Alt.
+static std::vector<WPARAM> pressWithAlt(const HWND hwnd, const UINT key, const WPARAM character, const bool alt = true)
 {
-    const LPARAM lParam = 1 | (MapVirtualKeyW(key, MAPVK_VK_TO_VSC) << 16) | (LPARAM(1) << 29);
+    const LPARAM lParam = 1 | (MapVirtualKeyW(key, MAPVK_VK_TO_VSC) << 16) | (LPARAM(alt) << 29);
     commands.clear();
     SendMessageW(hwnd, WM_SYSKEYDOWN, key, lParam);
     if (character != 0)
@@ -353,6 +367,8 @@ int main()
     usesKeys = false;
     assert(pressWithAlt(hwnd, VK_F4, 0) == std::vector<WPARAM>{SC_CLOSE});
     assert(pressWithAlt(hwnd, VK_SPACE, L' ') == std::vector<WPARAM>{SC_KEYMENU});
+    assert(pressWithAlt(hwnd, VK_SPACE, 0) == std::vector<WPARAM>{SC_KEYMENU}); // whenever the character comes
+    assert(pressWithAlt(hwnd, VK_SPACE, L' ', false).empty());
     assert(pressWithAlt(hwnd, VK_MENU, 0).empty() && pressWithAlt(hwnd, 'B', L'b').empty());
     SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(viewProc));
 

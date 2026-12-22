@@ -1521,22 +1521,22 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     break;
   case WM_KEYDOWN:
   case WM_SYSKEYDOWN:
-    view->impl->altSpaceUnused = false;
     if (lParam & (1 << 30)) {
       // The key was down before.
       if (view->hints[PUGL_IGNORE_KEY_REPEAT]) {
         // The view left the key to the host when it was pressed, so the host needs the repeats too.
-        if (view->parent && wParam == view->impl->hostKey) {
+        if (view->parent && view->impl->hostKeys[wParam & 0xFF]) {
           forwardKeyToHost(view, message, wParam, lParam);
         }
         return 0;
       }
       event.any.flags |= PUGL_IS_REPEAT;
     }
-    view->impl->hostKey = 0;
+    view->impl->hostKeys[wParam & 0xFF] = false;
     initKeyEvent(&event.key, view, true, wParam, lParam);
     break;
   case WM_KEYUP:
+    view->impl->hostKeys[wParam & 0xFF] = false;
     initKeyEvent(&event.key, view, false, wParam, lParam);
     break;
   case WM_IME_SETCONTEXT:
@@ -1598,7 +1598,7 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
   case WM_KILLFOCUS: {
     const HWND hwnd = view->impl->hwnd;
     view->impl->highSurrogate = 0;
-    view->impl->hostKey = 0;
+    memset(view->impl->hostKeys, 0, sizeof(view->impl->hostKeys));
     ++view->textInputGeneration;
     view->impl->imeComposing = false;
     puglWinClearPreedit(view, event.any.flags);
@@ -1609,12 +1609,11 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     break;
   }
   case WM_SYSKEYUP:
+    view->impl->hostKeys[wParam & 0xFF] = false;
     initKeyEvent(&event.key, view, false, wParam, lParam);
     break;
   case WM_SYSCHAR:
-    // Alt and Space open the window's menu, unless the view has used them.
-    return (wParam == L' ' && view->impl->altSpaceUnused)
-             ? DefWindowProcW(view->impl->hwnd, message, wParam, lParam) : TRUE;
+    return TRUE;
   case PUGL_LOCAL_CLIENT_MSG:
     event.client.type  = PUGL_CLIENT;
     event.client.data1 = (uintptr_t)wParam;
@@ -1650,11 +1649,13 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
       // A key an embedded view does not use goes to the host, so host shortcuts
       // keep working while the view has the keyboard focus, see forwardKeyToHost
       if (event.type == PUGL_KEY_PRESS) {
-        view->impl->hostKey = wParam;
+        view->impl->hostKeys[wParam & 0xFF] = true;
       }
       forwardKeyToHost(view, message, wParam, lParam);
-    } else if (message == WM_SYSKEYDOWN && wParam == VK_SPACE) {
-      view->impl->altSpaceUnused = true;
+    } else if (message == WM_SYSKEYDOWN && wParam == VK_SPACE && (lParam & (1 << 29))) {
+      // Alt and Space open the window's menu. Windows does that for their character, which does not
+      // show whether the view has used the keys.
+      PostMessageW(view->impl->hwnd, WM_SYSCOMMAND, SC_KEYMENU, L' ');
     }
   }
 

@@ -1570,10 +1570,10 @@ translateKey(PuglView* const view, XEvent* const xevent, PuglEvent* const event,
   if (returned) {
     returned->type = 0;
   } else if (xevent->xkey.keycode) {
-    // A host that passes on its own key events may keep the releases to itself, so what the view knows of
-    // the key says nothing about a press that was sent.
+    // A host that passes on its own key events may keep the releases to itself. So whether the key is held
+    // says nothing about an event that was sent, and such an event changes nothing about it.
     const bool press = xevent->type == KeyPress;
-    const bool held  = !(press && xevent->xkey.send_event) && setKeyHeld(impl, xevent->xkey.keycode, press);
+    const bool held  = !xevent->xkey.send_event && setKeyHeld(impl, xevent->xkey.keycode, press);
     repeat            = press && (held || impl->repeatedKey == xevent->xkey.keycode);
     impl->repeatedKey = 0;
   }

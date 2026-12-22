@@ -229,9 +229,10 @@ static int checkKeys(DGL_NAMESPACE::PuglView* const view, Display* const host, c
     takeKeys();
     key(KeyPress, true);
     DAF_ASSERT_EQUAL(takeKeys(), std::string("Pc"), "nor is it a repeat because the view missed the key's release");
+    key(KeyRelease, true);
     key(KeyPress);
     key(KeyRelease);
-    DAF_ASSERT_EQUAL(takeKeys(), std::string("rcR"), "nor does it end the repeats of a key that is held");
+    DAF_ASSERT_EQUAL(takeKeys(), std::string("RrcR"), "nor does it or its release end the repeats of a key that is held");
     time += 10;
     queueKey(display, window, XK_b, KeyPress, time, true);
     queueKey(display, window, XK_b, KeyRelease, time, true);

@@ -56,8 +56,7 @@ struct PuglInternalsImpl {
   bool            mouseTracked;
   bool            fullscreen;
   bool            changingStyle;
-  bool            altSpaceUnused; // the view had no use for the last key, which was Space with Alt
-  WPARAM          hostKey; // the last key pressed since an embedded view got the focus, if it left that key to the host
+  bool            hostKeys[256]; // the keys an embedded view left to the host when they went down, by virtual-key code
 };
 
 PUGL_API PuglWinPFD
