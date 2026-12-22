@@ -2281,15 +2281,6 @@ public:
             return V3_OK;
         }
 
-        for (uint32_t i=0; i < enumValues.count; ++i)
-        {
-            if (strcmp_utf16(input, enumValues.values[i].label))
-            {
-                *output = ranges.getNormalizedValue(enumValues.values[i].value);
-                return V3_OK;
-            }
-        }
-
         // Parse and normalise in double. Doing it in float rounds twice (the
         // parsed value, then the division by the range) and can land one ulp
         // away from the plain value the text names once the host hands the
@@ -2297,10 +2288,8 @@ public:
         // DSP one ulp high, -76 dB against the same text in the JUCE build,
         // while the same value set as a normalised number was bit-identical.
         double value;
-        if (fPlugin.getParameterHints(index) & kParameterIsInteger)
-            value = std::atoi(input8);
-        else
-            value = std::atof(input8);
+        if (! parse_param_value(input8, enumValues, ranges, fPlugin.isParameterInteger(index), value))
+            return V3_INVALID_ARG;
 
         *output = ranges.getNormalizedValue(value);
         return V3_OK;

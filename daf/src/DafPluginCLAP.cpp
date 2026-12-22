@@ -1815,23 +1815,8 @@ public:
             *value = parsed;
             return true;
         }
-        const bool isInteger = fPlugin.isParameterInteger(param_id);
-
-        for (uint32_t i=0; i < enumValues.count; ++i)
-        {
-            if (std::strcmp(display, enumValues.values[i].label) == 0)
-            {
-                *value = enumValues.values[i].value;
-                return true;
-            }
-        }
-
-        if (isInteger)
-            *value = std::atoi(display);
-        else
-            *value = std::atof(display);
-
-        return true;
+        return parse_param_value(display, enumValues, fPlugin.getParameterRanges(param_id),
+                                 fPlugin.isParameterInteger(param_id), *value);
     }
 
     void flushParameters(const clap_input_events_t* const in,

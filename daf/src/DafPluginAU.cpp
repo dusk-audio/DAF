@@ -16,7 +16,6 @@
 
 // TODO
 // - g_nextBundlePath vs d_nextBundlePath cleanup
-// - scale points to kAudioUnitParameterFlag_ValuesHaveStrings
 
 #include "DafPluginInternal.hpp"
 #include "../DafPluginUtils.hpp"
@@ -726,6 +725,15 @@ public:
             outWritable = false;
             return noErr;
 
+        case kAudioUnitProperty_ParameterValueStrings:
+            DAF_SAFE_ASSERT_UINT_RETURN(inScope == kAudioUnitScope_Global, inScope, kAudioUnitErr_InvalidScope);
+            DAF_SAFE_ASSERT_UINT_RETURN(inElement < fParameterCount, inElement, kAudioUnitErr_InvalidElement);
+            if (! hasParameterValueStrings(inElement))
+                return kAudioUnitErr_InvalidProperty;
+            outDataSize = sizeof(CFArrayRef);
+            outWritable = false;
+            return noErr;
+
         case kAudioUnitProperty_ParameterStringFromValue:
             DAF_SAFE_ASSERT_UINT_RETURN(inScope == kAudioUnitScope_Global, inScope, kAudioUnitErr_InvalidScope);
             DAF_SAFE_ASSERT_UINT_RETURN(inElement == 0, inElement, kAudioUnitErr_InvalidElement);
@@ -1117,15 +1125,17 @@ public:
                         info->unit = kAudioUnitParameterUnit_Boolean;
                     else if (hints & kParameterIsInteger)
                         info->unit = kAudioUnitParameterUnit_Indexed;
-                    else
+                    else if (fPlugin.hasCustomParameterText(inElement)) // which has the unit in it
                         info->unit = kAudioUnitParameterUnit_Generic;
+                    else
+                        setParameterUnit(*info, fPlugin.getParameterUnit(inElement));
 
                     const String& name(fPlugin.getParameterName(inElement));
                     d_strncpy(info->name, name, sizeof(info->name));
                     info->cfNameString = CFStringCreateWithCString(nullptr, name, kCFStringEncodingUTF8);
                 }
 
-                if (fPlugin.hasCustomParameterText(inElement))
+                if (fPlugin.hasCustomParameterText(inElement) || fPlugin.getParameterEnumValues(inElement).count != 0)
                     info->flags |= kAudioUnitParameterFlag_ValuesHaveStrings;
 
                 info->minValue = ranges.min;
@@ -1134,18 +1144,28 @@ public:
             }
             return noErr;
 
+        case kAudioUnitProperty_ParameterValueStrings:
+            *static_cast<CFArrayRef*>(outData) = createParameterValueStrings(inElement);
+            return *static_cast<CFArrayRef*>(outData) != nullptr ? noErr : kAudio_ParamError;
+
         case kAudioUnitProperty_ParameterStringFromValue:
             {
                 AudioUnitParameterStringFromValue* const request = static_cast<AudioUnitParameterStringFromValue*>(outData);
                 if (request == nullptr || request->inParamID >= fParameterCount)
                     return kAudio_ParamError;
-                if (!fPlugin.hasCustomParameterText(request->inParamID))
-                    return kAudioUnitErr_InvalidPropertyValue;
 
-                char text[256];
+                char custom[256];
+                const char* text = nullptr;
                 const float value = request->inValue != nullptr
                                   ? *request->inValue : fPlugin.getParameterValue(request->inParamID);
-                if (!fPlugin.getParameterValueText(request->inParamID, value, text, sizeof(text)))
+                if (fPlugin.hasCustomParameterText(request->inParamID))
+                    text = fPlugin.getParameterValueText(request->inParamID, value, custom, sizeof(custom)) ? custom
+                                                                                                          : nullptr;
+                else
+                    text = fPlugin.getParameterValueLabel(request->inParamID,
+                                                          fPlugin.isParameterInteger(request->inParamID)
+                                                              ? std::round(value) : value);
+                if (text == nullptr)
                     return kAudioUnitErr_InvalidPropertyValue;
                 request->outString = CFStringCreateWithCString(nullptr, text, kCFStringEncodingUTF8);
                 if (request->outString == nullptr)
@@ -1158,16 +1178,24 @@ public:
                 AudioUnitParameterValueFromString* const request = static_cast<AudioUnitParameterValueFromString*>(outData);
                 if (request == nullptr || request->inParamID >= fParameterCount || request->inString == nullptr)
                     return kAudio_ParamError;
-                if (!fPlugin.hasCustomParameterText(request->inParamID))
-                    return kAudioUnitErr_InvalidPropertyValue;
 
                 char text[256];
                 if (!CFStringGetCString(request->inString, text, sizeof(text), kCFStringEncodingUTF8))
                     return kAudioUnitErr_InvalidPropertyValue;
-                float value;
-                if (!fPlugin.getParameterValueFromText(request->inParamID, text, value))
+                if (fPlugin.hasCustomParameterText(request->inParamID))
+                {
+                    float value;
+                    if (!fPlugin.getParameterValueFromText(request->inParamID, text, value))
+                        return kAudioUnitErr_InvalidPropertyValue;
+                    request->outValue = value;
+                    return noErr;
+                }
+                double value;
+                if (!parse_param_value(text, fPlugin.getParameterEnumValues(request->inParamID),
+                                       fPlugin.getParameterRanges(request->inParamID),
+                                       fPlugin.isParameterInteger(request->inParamID), value))
                     return kAudioUnitErr_InvalidPropertyValue;
-                request->outValue = value;
+                request->outValue = static_cast<AudioUnitParameterValue>(value);
                 return noErr;
             }
 
@@ -3525,6 +3553,77 @@ private:
     }
 
     // ----------------------------------------------------------------------------------------------------------------
+
+    // What a host shows behind the parameter's value: the standard unit its text names, else one of that name.
+    static void setParameterUnit(AudioUnitParameterInfo& info, const String& unit)
+    {
+        static constexpr const struct { const char* text; AudioUnitParameterUnit unit; } kStandardUnits[] = {
+            { "db",  kAudioUnitParameterUnit_Decibels },
+            { "hz",  kAudioUnitParameterUnit_Hertz },
+            { "ms",  kAudioUnitParameterUnit_Milliseconds },
+            { "s",   kAudioUnitParameterUnit_Seconds },
+            { "%",   kAudioUnitParameterUnit_Percent },
+            { "bpm", kAudioUnitParameterUnit_BPM },
+        };
+
+        info.unit = kAudioUnitParameterUnit_Generic;
+
+        if (unit.isEmpty())
+            return;
+
+        String lowerUnit(unit);
+        lowerUnit.toLower();
+
+        for (const auto& standard : kStandardUnits)
+        {
+            if (lowerUnit != standard.text)
+                continue;
+            info.unit = standard.unit;
+            return;
+        }
+
+        // the host releases it as it does the parameter's name (kAudioUnitParameterFlag_CFNameRelease)
+        info.unitName = CFStringCreateWithCString(nullptr, unit, kCFStringEncodingUTF8);
+        if (info.unitName != nullptr)
+            info.unit = kAudioUnitParameterUnit_CustomUnit;
+    }
+
+    // Whether every step of an integer parameter has a label: kAudioUnitProperty_ParameterValueStrings names them all.
+    bool hasParameterValueStrings(const uint32_t index) const noexcept
+    {
+        if ((fPlugin.getParameterHints(index) & (kParameterIsInteger | kParameterIsBoolean)) != kParameterIsInteger)
+            return false;
+
+        const ParameterRanges& ranges(fPlugin.getParameterRanges(index));
+        const uint32_t labels = fPlugin.getParameterEnumValues(index).count;
+        if (labels == 0 || d_isNotEqual(ranges.max - ranges.min, static_cast<float>(labels - 1)))
+            return false;
+
+        for (uint32_t i = 0; i < labels; ++i)
+            if (fPlugin.getParameterValueLabel(index, ranges.min + static_cast<float>(i)) == nullptr)
+                return false;
+
+        return true;
+    }
+
+    CFArrayRef createParameterValueStrings(const uint32_t index) const
+    {
+        const float min = fPlugin.getParameterRanges(index).min;
+        const uint32_t labels = fPlugin.getParameterEnumValues(index).count;
+        const CFMutableArrayRef strings = CFArrayCreateMutable(nullptr, labels, &kCFTypeArrayCallBacks);
+
+        for (uint32_t i = 0; i < labels && strings != nullptr; ++i)
+        {
+            const char* const label = fPlugin.getParameterValueLabel(index, min + static_cast<float>(i));
+            const CFStringRef string = CFStringCreateWithCString(nullptr, label, kCFStringEncodingUTF8);
+            // a label that is not UTF-8 still takes its place, which stands for the value
+            CFArrayAppendValue(strings, string != nullptr ? string : CFSTR("?"));
+            if (string != nullptr)
+                CFRelease(string);
+        }
+
+        return strings;
+    }
 
     CFMutableDictionaryRef retrieveClassInfo()
     {

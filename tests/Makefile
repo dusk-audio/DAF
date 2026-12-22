@@ -99,6 +99,13 @@ ifeq ($(LINUX),true)
 ../build/tests/VST3MissingParameters$(APP_EXT): LINK_FLAGS += -ldl
 ../build/tests/VST3MissingParametersLegacy$(APP_EXT): LINK_FLAGS += -ldl
 endif
+# what a host shows for a parameter's value and reads from its user, through the CLAP and VST3 wrappers (AU below), on a
+# plugin with lists and numbers (see plugin-text/)
+WRAPPER_TESTS += CLAPHostText VST3HostText
+../build/tests/CLAPHostText.cpp.o ../build/tests/VST3HostText.cpp.o: BUILD_CXX_FLAGS += -Iplugin-text -I../daf
+ifeq ($(LINUX),true)
+../build/tests/CLAPHostText$(APP_EXT) ../build/tests/VST3HostText$(APP_EXT): LINK_FLAGS += -ldl
+endif
 ifeq ($(MACOS),true)
 WRAPPER_TESTS += AUWrapper
 ../build/tests/AUWrapper$(APP_EXT): LINK_FLAGS += -framework AudioToolbox -framework CoreFoundation
@@ -114,6 +121,10 @@ WRAPPER_TESTS += AULatency
 WRAPPER_TESTS += AULatencyWatch
 ../build/tests/AULatencyWatch.cpp.o: BUILD_CXX_FLAGS += -Iau-latency -I../daf
 ../build/tests/AULatencyWatch$(APP_EXT): LINK_FLAGS += -framework AudioToolbox -framework CoreFoundation
+# the parameter info, value names and text of the AU wrapper, on the texts CLAPHostText and VST3HostText check
+WRAPPER_TESTS += AUHostText
+../build/tests/AUHostText.cpp.o: BUILD_CXX_FLAGS += -Iplugin-text -I../daf
+../build/tests/AUHostText$(APP_EXT): LINK_FLAGS += -framework AudioToolbox -framework CoreFoundation
 # what the AU wrapper tells its property listeners, and on which thread, on a plugin without latency (see
 # au-notifications/)
 WRAPPER_TESTS += AUNotifications
