@@ -118,6 +118,10 @@ the clipboard and file dialogs, on native windowing for X11, Wayland, macOS and 
   (`setEmbeddedStacking()`) on X11, Wayland, macOS and Windows. On Wayland the children are
   subsurfaces, and these take effect when the host commits the parent; there the top is over the
   siblings the same `Application` created, not over subsurfaces the host made some other way.
+- **Complete applications**: `daf_add_application()` makes a signed bundle for macOS and a program
+  with a version, an icon and a manifest for Windows, `daf_embed_files()` builds files into it, and
+  `Window::setIcon()` changes the icon of a window while the program runs; see
+  [below](#a-first-application).
 - **Linux**: X11 and native Wayland, as separate builds or in one binary that picks at runtime; see
   [below](#linux-x11-wayland-or-both).
 
@@ -358,9 +362,40 @@ int main()
 Built with `DGL_BACKEND=both` on Linux, the same binary opens on Wayland where a compositor is
 running and on X11 everywhere else.
 
+To give the program to others, make it an application (CMake 3.15 or later):
+
+```cmake
+daf_add_application(hello
+  IDENTIFIER com.example.hello
+  PRODUCT_NAME "Hello DAF"
+  COMPANY_NAME "Example Ltd"
+  VERSION 1.0.0
+  ICON images/icon.png
+  UI_TYPE opengl3)
+target_sources(hello PRIVATE apps/Hello/HelloApp.cpp)
+
+daf_embed_files(hello
+  NAMESPACE Assets
+  FILES images/logo.png)
+```
+
+- On macOS it becomes a bundle with its name, version, icon and minimum system version, the documents
+  it opens, and the texts with which the system asks for the microphone and the like. The bundle is
+  signed with the entitlements you list and the identity in `DAF_CODESIGN_IDENTITY`.
+- On Windows it gets a version resource, an icon, and a manifest that keeps its windows sharp on every
+  monitor, and it opens no console.
+- One square PNG is enough for the icon. On Linux, the windows have it. Wayland desktops without the
+  xdg-toplevel-icon protocol, such as GNOME, show the one of the `.desktop` file instead, which they
+  find by the name that the program gives to `Application::setClassName()`.
+- `HELPERS` puts other programs next to it, for example one without a window that scans plug-ins.
+- The embedded files are in memory as `Assets::logo_png`, or `Assets::find("logo.png")`.
+
+[cmake/DAF-application.cmake](cmake/DAF-application.cmake) describes every argument, and
+[examples/Application](examples/Application) is an application to start from.
+
 ### Examples
 
-[examples/](examples/) has a plugin for each part of the API:
+[examples/](examples/) has a plugin for each part of the API, and an application:
 
 | Example | Shows |
 |---|---|
@@ -378,21 +413,23 @@ running and on X11 everywhere else.
 | [CairoUI](examples/CairoUI) | A UI drawn with Cairo |
 | [ExternalUI](examples/ExternalUI) | A UI running outside the plugin, in another process or on another machine |
 | [EmbedExternalUI](examples/EmbedExternalUI) | A window from outside DAF, embedded in the host's editor |
+| [Application](examples/Application) | A desktop application with a version, an icon and embedded files, built by CMake only |
 
-At the top of this repository, `make` builds DGL, the widget gallery and every example, and
+At the top of this repository, `make` builds DGL, the widget gallery and every example plugin, and
 `make -C tests run` runs the tests, which need a display. A top-level CMake build does the same,
-apart from the tests.
+apart from the tests, and builds the example application.
 
 ### Build options
 
 | | Make | CMake | Default |
 |---|---|---|---|
 | Linux windowing | `DGL_BACKEND` | `-DDGL_BACKEND` | `auto`; also `x11`, `wayland`, `both` |
-| UI type | `UI_TYPE` | `UI_TYPE` argument of `daf_add_plugin()` and `daf_add_executable()` | `opengl`, and `opengl3` on macOS; also `gles2`, `gles3`, `cairo`, `external`, `webview` |
+| UI type | `UI_TYPE` | `UI_TYPE` argument of `daf_add_plugin()`, `daf_add_executable()` and `daf_add_application()` | `opengl`, and `opengl3` on macOS; also `gles2`, `gles3`, `cairo`, `external`, `webview` |
 | File dialog and web view APIs | `USE_FILE_BROWSER=true`, `USE_WEB_VIEW=true` | `USE_FILE_BROWSER`, `USE_WEB_VIEW` arguments | off |
 | Standalone audio | `FORCE_NATIVE_AUDIO_FALLBACK=true` (native only), `SKIP_NATIVE_AUDIO_FALLBACK=true` (JACK only) | arguments of the same names | JACK when it runs, otherwise native audio |
 | macOS deployment target | `MACOSX_DEPLOYMENT_TARGET` | `CMAKE_OSX_DEPLOYMENT_TARGET` | `11.0` |
 | Universal macOS binaries | `make macos-universal-11.0` | `'-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64'` | |
+| Signing of macOS applications | | `DAF_CODESIGN_IDENTITY` | `-`, a signature without an identity |
 | Separate build directories per configuration | `BUILD_DIR_SUFFIX` | a separate build directory | |
 | What DAF builds itself | | `DAF_LIBRARIES`, `DAF_EXAMPLES`, `DAF_WIDGETS_GALLERY` | on when DAF is the top-level project |
 
@@ -466,10 +503,10 @@ affected `bin/` bundles, otherwise objects and binaries from the other backend a
 | `dgl/src/pugl-upstream/` | pugl, the native windowing layer under DGL |
 | `dgl/src/pugl-extra/` | pugl backends added in this tree: Wayland, with its protocol bindings, Haiku and WebAssembly |
 | `widgets/` | Dear ImGui bridge, Dusk widget kit, resize handle and widget gallery |
-| `cmake/` | `daf_add_plugin()` and `daf_add_executable()` |
-| `examples/` | Example plugins |
+| `cmake/` | `daf_add_plugin()`, `daf_add_executable()`, `daf_add_application()` and `daf_embed_files()` |
+| `examples/` | Example plugins and an example application |
 | `tests/` | Unit, format-wrapper and integration tests |
-| `utils/` | LV2 Turtle generation, bundling and packaging scripts |
+| `utils/` | LV2 Turtle generation, icon conversion, bundling and packaging scripts |
 
 pugl and the widget kit are ordinary directories of this repository, not submodules, so one DAF
 revision pins the whole framework. Their former repositories, `dusk-audio/pugl` and

@@ -245,7 +245,8 @@ struct wl_touch;
    builds do not, so a debug plugin loaded into a host that also uses xdg-shell can have its
    xdg_*_interface symbols interposed by the host's copies. The layouts are generated from the same
    protocol XML, so in practice this is benign, but it is worth knowing when debugging one. The
-   visibility pragmas hide the core protocol in a DGL_BACKEND=both build and text-input in every build. */
+   visibility pragmas hide the core protocol in a DGL_BACKEND=both build, and text-input and the icon
+   protocol in every build. */
 # if defined(__GNUC__)
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Wattributes"
@@ -262,13 +263,16 @@ extern "C" {
 # include "pugl-extra/wayland-protocols/viewporter-protocol.c"
 # include "pugl-extra/wayland-protocols/fractional-scale-v1-protocol.c"
 # include "pugl-extra/wayland-protocols/xdg-foreign-unstable-v2-protocol.c"
-/* The generated file also redeclares wl_seat_interface and wl_surface_interface. The
-   Wayland-only build imports them from libwayland-client, so hide only the new symbols. */
+/* These two also redeclare wl_seat_interface, wl_surface_interface and wl_buffer_interface. The
+   Wayland-only build imports those from libwayland-client, so hide only the new symbols. */
 # pragma GCC visibility push(hidden)
 extern const struct wl_interface zwp_text_input_v3_interface;
 extern const struct wl_interface zwp_text_input_manager_v3_interface;
+extern const struct wl_interface xdg_toplevel_icon_v1_interface;
+extern const struct wl_interface xdg_toplevel_icon_manager_v1_interface;
 # pragma GCC visibility pop
 # include "pugl-extra/wayland-protocols/text-input-unstable-v3-protocol.c"
+# include "pugl-extra/wayland-protocols/xdg-toplevel-icon-v1-protocol.c"
 }
 # if defined(__GNUC__)
 #  pragma GCC diagnostic pop
@@ -280,6 +284,7 @@ extern const struct wl_interface zwp_text_input_manager_v3_interface;
 # include "pugl-extra/wayland-protocols/fractional-scale-v1-client-protocol.h"
 # include "pugl-extra/wayland-protocols/xdg-foreign-unstable-v2-client-protocol.h"
 # include "pugl-extra/wayland-protocols/text-input-unstable-v3-client-protocol.h"
+# include "pugl-extra/wayland-protocols/xdg-toplevel-icon-v1-client-protocol.h"
 # ifdef DGL_CAIRO
 #  include <cairo.h>
 # endif

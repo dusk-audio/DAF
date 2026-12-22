@@ -18,6 +18,7 @@
 #define DGL_WINDOW_HPP_INCLUDED
 
 #include "Geometry.hpp"
+#include "WindowIcon.hpp"
 
 #ifdef DGL_USE_FILE_BROWSER
 # include "FileBrowserDialog.hpp"
@@ -496,6 +497,35 @@ public:
       This only makes sense for non-embedded windows.
     */
     void setTitle(const char* title);
+
+   /**
+      Set the icon of this window, as shown in its title bar, the taskbar and window switchers.
+
+      Give the same picture in several sizes, such as 16, 24, 32, 48, 64 and 128 pixels, and the system
+      picks the ones it needs. There can be 64 of them, square and at most 1024 pixels. The pixels are copied.
+      An empty list goes back to the default icon, see setDefaultIcon().
+
+      The icon belongs to this window only and can change while the window is open. The icon that a
+      file manager, a dock or a launcher shows for the application comes from the files it is
+      installed with, see daf_add_application() in the CMake module.
+
+      Returns false, leaving the icon as it was, when a size is not valid, and false for an embedded
+      window. Also returns false where windows have no icon of their own, which are macOS, the web, Haiku
+      and Wayland compositors without the xdg-toplevel-icon protocol; those show the application's icon.
+    */
+    bool setIcon(const std::vector<WindowIcon>& sizes);
+
+   /**
+      Set the icon of every window that this process makes from now on and gives none of its own.
+
+      Windows that are there already keep the icon they have. Without a call, on Windows, a window of a
+      standalone application has icon number 1 of the executable. An application made with
+      daf_add_application() and an ICON does not need to call this.
+      The pixels are copied. An empty list removes the default icon.
+
+      Returns false, leaving the default icon as it was, when a size is not valid.
+    */
+    static bool setDefaultIcon(const std::vector<WindowIcon>& sizes);
 
    /**
       Check if key repeat events are ignored.

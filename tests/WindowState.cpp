@@ -28,6 +28,8 @@
 # include <windows.h>
 #endif
 
+#include "WindowIconChecks.hpp"
+
 namespace {
 
 using namespace DGL_NAMESPACE;
@@ -347,6 +349,7 @@ int main()
     }
     assert(primaryCount == 1);
     checkFrameCallbacks(app);
+    WindowIconChecks::check(app);
 
     StateWindow window(app);
     assert(window.getNativeWindowHandle());

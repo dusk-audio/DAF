@@ -669,10 +669,59 @@ const char* Window::getTitle() const noexcept
     return pData->view != nullptr ? puglGetViewString(pData->view, PUGL_WINDOW_TITLE) : "";
 }
 
+static bool isValidIcon(const std::vector<WindowIcon>& sizes) noexcept
+{
+    for (const WindowIcon& size : sizes)
+        if (size.pixels == nullptr || size.width == 0 || size.width > 1024 || size.height != size.width)
+            return false;
+
+    return sizes.size() <= 64;
+}
+
 void Window::setTitle(const char* const title)
 {
     if (pData->view != nullptr)
         puglSetViewString(pData->view, PUGL_WINDOW_TITLE, title);
+}
+
+bool Window::setIcon(const std::vector<WindowIcon>& sizes)
+{
+    if (pData->view == nullptr || pData->isEmbed)
+        return false;
+    if (sizes.empty())
+    {
+        const bool cleared = puglSetIcon(pData->view, nullptr, 0) == PUGL_SUCCESS;
+        pData->applyDefaultIcon();
+        return cleared;
+    }
+
+    return isValidIcon(sizes) && puglSetIcon(pData->view, sizes.data(), sizes.size()) == PUGL_SUCCESS;
+}
+
+bool Window::setDefaultIcon(const std::vector<WindowIcon>& sizes)
+{
+    if (! isValidIcon(sizes))
+        return false;
+
+    PrivateData::DefaultIcon& icon(PrivateData::getDefaultIcon());
+
+    size_t length = 0;
+    for (const WindowIcon& size : sizes)
+        length += static_cast<size_t>(size.width) * size.height * 4;
+
+    std::vector<uchar> pixels;
+    pixels.reserve(length);
+    std::vector<WindowIcon> copies(sizes);
+    for (WindowIcon& copy : copies)
+    {
+        const size_t offset = pixels.size();
+        pixels.insert(pixels.end(), copy.pixels, copy.pixels + static_cast<size_t>(copy.width) * copy.height * 4);
+        copy.pixels = pixels.data() + offset;
+    }
+
+    icon.pixels.swap(pixels);
+    icon.sizes.swap(copies);
+    return true;
 }
 
 bool Window::isIgnoringKeyRepeat() const noexcept
