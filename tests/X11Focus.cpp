@@ -31,8 +31,9 @@
 
 #include <X11/Xlib.h>
 
-// Stands in for an input method server without a use for the keys it is given.
+// Stands in for an input method server without a use for the keys it is given, or only for the releases.
 static bool inputMethodServer = false;
+static bool inputMethodTakesReleases = false;
 
 static Bool testFilterEvent(XEvent* const event, const ::Window window)
 {
@@ -41,6 +42,8 @@ static Bool testFilterEvent(XEvent* const event, const ::Window window)
         return XFilterEvent(event, window);
     if (event->type == sent.type && event->xkey.keycode == sent.keycode && event->xkey.time == sent.time)
         return False;
+    if (event->type == KeyRelease && inputMethodTakesReleases)
+        return True;
     sent = event->xkey;
     XPutBackEvent(event->xany.display, event);
     return True;
@@ -158,6 +161,21 @@ static int checkKeys(DGL_NAMESPACE::PuglView* const view, Display* const host, c
     key(KeyPress);
     key(KeyRelease);
     DAF_ASSERT_EQUAL(takeKeys(), std::string("PcrcR"), "a key that an input method hands back is not pressed again");
+
+    // Text input leaves the keys to the input method until it hands them back.
+    puglSetTextInput(view, true, {});
+    key(KeyPress);
+    key(KeyPress);
+    key(KeyRelease);
+    DAF_ASSERT_EQUAL(takeKeys(), std::string("PrR"), "with text input the view only gets the keys handed back");
+    inputMethodTakesReleases = true;
+    key(KeyPress);
+    key(KeyRelease);
+    key(KeyPress);
+    key(KeyRelease);
+    DAF_ASSERT_EQUAL(takeKeys(), std::string("PP"), "a key is up even if the input method keeps that to itself");
+    inputMethodTakesReleases = false;
+    puglSetTextInput(view, false, {});
     inputMethodServer = false;
 
     // Another client had the keyboard when the key went up.

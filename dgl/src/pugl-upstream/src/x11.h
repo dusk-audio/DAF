@@ -73,12 +73,13 @@ typedef struct {
   PuglBlob      data;
 } PuglX11Clipboard;
 
-/// A key event that an input method took after the view had it
+/// A key event that an input method took, and can hand back
 typedef struct {
   int          type;
   unsigned     keycode;
   Time         time;
-  bool         ignored;
+  bool         repeat;
+  bool         dispatched; ///< Whether the view had it all the same
 } PuglX11FilteredKey;
 
 struct PuglWorldInternalsImpl {

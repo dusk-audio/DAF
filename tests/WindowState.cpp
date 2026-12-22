@@ -375,8 +375,8 @@ int main()
     checkApplicationQuitRequests();
     checkExternalEditor();
    #ifdef _WIN32
-    checkNativeClose();
     checkWindowMenu();
+    checkNativeClose();
    #endif
     Application app(true);
     const auto displays = app.getDisplays();

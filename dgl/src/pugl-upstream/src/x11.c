@@ -1560,37 +1560,34 @@ translateKey(PuglView* const view, XEvent* const xevent, PuglEvent* const event,
 {
   const unsigned state  = xevent->xkey.state;
   const bool     filter = XFilterEvent(xevent, None);
-  if (filter && view->textInputEnabled) {
-    event->type = PUGL_NOTHING;
-    return;
-  }
 
   // An input method server hands back the keys it has no use for. Without text input the view had
   // them at once, so only their text is new. A press without a key code is nothing but text.
   PuglWorldInternals* const impl     = view->world->impl;
   PuglX11FilteredKey* const returned = findFilteredKey(impl, &xevent->xkey);
-  const bool textOnly = returned || !xevent->xkey.keycode;
-  bool       ignored  = returned && returned->ignored;
+  const bool textOnly = !xevent->xkey.keycode || (returned && returned->dispatched);
+  bool       repeat   = returned && returned->repeat;
   if (returned) {
     returned->type = 0;
-  } else if (!textOnly) {
+  } else if (xevent->xkey.keycode) {
     // A host that passes on its own key events may keep the releases to itself.
     const bool press = xevent->type == KeyPress;
-    if (setKeyHeld(impl, xevent->xkey.keycode, press && !xevent->xkey.send_event) && press) {
-      event->key.flags |= PUGL_IS_REPEAT;
-      ignored = view->hints[PUGL_IGNORE_KEY_REPEAT];
-    }
+    repeat = setKeyHeld(impl, xevent->xkey.keycode, press && !xevent->xkey.send_event) && press;
   }
   if (filter) {
     PuglX11FilteredKey* const key = &impl->filteredKeys[impl->nextFilteredKey++ % 16U];
-    key->type    = xevent->type;
-    key->keycode = xevent->xkey.keycode;
-    key->time    = xevent->xkey.time;
-    key->ignored = ignored;
+    key->type       = xevent->type;
+    key->keycode    = xevent->xkey.keycode;
+    key->time       = xevent->xkey.time;
+    key->repeat     = repeat;
+    key->dispatched = !view->textInputEnabled;
   }
-  if (ignored) {
+  if ((filter && view->textInputEnabled) || (repeat && view->hints[PUGL_IGNORE_KEY_REPEAT])) {
     event->type = PUGL_NOTHING;
     return;
+  }
+  if (repeat) {
+    event->key.flags |= PUGL_IS_REPEAT;
   }
 
   event->key.keycode = xevent->xkey.keycode;
