@@ -1570,12 +1570,16 @@ translateKey(PuglView* const view, XEvent* const xevent, PuglEvent* const event,
   if (returned) {
     returned->type = 0;
   } else if (xevent->xkey.keycode) {
-    // A host that passes on its own key events may keep the releases to itself.
+    // A host that passes on its own key events may keep the releases to itself, so what the view knows of
+    // the key says nothing about a press that was sent.
     const bool press = xevent->type == KeyPress;
-    repeat = setKeyHeld(impl, xevent->xkey.keycode, press && !xevent->xkey.send_event) && press;
+    const bool held  = !(press && xevent->xkey.send_event) && setKeyHeld(impl, xevent->xkey.keycode, press);
+    repeat            = press && (held || impl->repeatedKey == xevent->xkey.keycode);
+    impl->repeatedKey = 0;
   }
   if (filter) {
-    PuglX11FilteredKey* const key = &impl->filteredKeys[impl->nextFilteredKey++ % 16U];
+    PuglX11FilteredKey* const key =
+      &impl->filteredKeys[impl->nextFilteredKey++ % (sizeof(impl->filteredKeys) / sizeof(impl->filteredKeys[0]))];
     key->type       = xevent->type;
     key->keycode    = xevent->xkey.keycode;
     key->time       = xevent->xkey.time;
@@ -2696,7 +2700,7 @@ dispatchX11Events(PuglWorld* const world)
 
     // Handle special events
     if (xevent.type == KeyRelease && isRepeatRelease(world->impl, &xevent.xkey)) {
-      setKeyHeld(world->impl, xevent.xkey.keycode, true);
+      world->impl->repeatedKey = xevent.xkey.keycode;
       continue;
     } else if (xevent.type == SelectionClear) {
       PuglX11Clipboard* const board =

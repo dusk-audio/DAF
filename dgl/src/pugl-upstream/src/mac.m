@@ -40,6 +40,18 @@ private:
   NSAutoreleasePool* const pool;
 };
 
+/// Keeps an object for the rest of a scope, in which a callback may release it
+class PuglMacKeepScope {
+public:
+  explicit PuglMacKeepScope(NSObject* const obj) : object([obj retain]) {}
+  ~PuglMacKeepScope() { [object release]; }
+  PuglMacKeepScope(const PuglMacKeepScope&) = delete;
+  PuglMacKeepScope& operator=(const PuglMacKeepScope&) = delete;
+
+private:
+  NSObject* const object;
+};
+
 typedef struct {
   const char* uti;
   const char* mimeType;
@@ -925,6 +937,8 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
     return;
   }
 
+  const PuglMacKeepScope keep(self);
+
   if (puglview->hints[PUGL_IGNORE_KEY_REPEAT] && [event isARepeat]) {
     return;
   }
@@ -981,6 +995,8 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
   if (!puglview) {
     return;
   }
+
+  const PuglMacKeepScope keep(self);
 
   const unsigned keyCode = [event keyCode];
   const PuglMacKeyUp keyUp = keyCode < sizeof(imeKeyUps) ? imeKeyUps[keyCode] : PUGL_MAC_KEY_UP_NORMAL;
@@ -1345,6 +1361,8 @@ modifierKey(const NSEvent* const event, bool* const pressed)
   if (!puglview) {
     return;
   }
+
+  const PuglMacKeepScope keep(self);
 
   bool          pressed = false;
   const PuglKey key     = modifierKey(event, &pressed);

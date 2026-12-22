@@ -1525,10 +1525,15 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     if (lParam & (1 << 30)) {
       // The key was down before.
       if (view->hints[PUGL_IGNORE_KEY_REPEAT]) {
-        break;
+        // The view left the key to the host when it was pressed, so the host needs the repeats too.
+        if (view->parent && wParam == view->impl->hostKey) {
+          forwardKeyToHost(view, message, wParam, lParam);
+        }
+        return 0;
       }
       event.any.flags |= PUGL_IS_REPEAT;
     }
+    view->impl->hostKey = 0;
     initKeyEvent(&event.key, view, true, wParam, lParam);
     break;
   case WM_KEYUP:
@@ -1593,6 +1598,7 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
   case WM_KILLFOCUS: {
     const HWND hwnd = view->impl->hwnd;
     view->impl->highSurrogate = 0;
+    view->impl->hostKey = 0;
     ++view->textInputGeneration;
     view->impl->imeComposing = false;
     puglWinClearPreedit(view, event.any.flags);
@@ -1643,6 +1649,9 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     if (view->parent) {
       // A key an embedded view does not use goes to the host, so host shortcuts
       // keep working while the view has the keyboard focus, see forwardKeyToHost
+      if (event.type == PUGL_KEY_PRESS) {
+        view->impl->hostKey = wParam;
+      }
       forwardKeyToHost(view, message, wParam, lParam);
     } else if (message == WM_SYSKEYDOWN && wParam == VK_SPACE) {
       view->impl->altSpaceUnused = true;

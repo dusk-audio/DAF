@@ -31,21 +31,33 @@
 
 #include <X11/Xlib.h>
 
+#include <vector>
+
 // Stands in for an input method server without a use for the keys it is given, or only for the releases.
 static bool inputMethodServer = false;
 static bool inputMethodTakesReleases = false;
+static bool inputMethodIsBusy = false; // It hands nothing back yet.
+static std::vector<XEvent> inputMethodKeys; // The ones that it has then.
+static XKeyEvent handedBack = {};
+
+static void handBack(XEvent event)
+{
+    handedBack = event.xkey;
+    XPutBackEvent(event.xany.display, &event);
+}
 
 static Bool testFilterEvent(XEvent* const event, const ::Window window)
 {
-    static XKeyEvent sent = {};
     if (! inputMethodServer || (event->type != KeyPress && event->type != KeyRelease))
         return XFilterEvent(event, window);
-    if (event->type == sent.type && event->xkey.keycode == sent.keycode && event->xkey.time == sent.time)
+    if (event->type == handedBack.type && event->xkey.keycode == handedBack.keycode && event->xkey.time == handedBack.time)
         return False;
     if (event->type == KeyRelease && inputMethodTakesReleases)
         return True;
-    sent = event->xkey;
-    XPutBackEvent(event->xany.display, event);
+    if (inputMethodIsBusy)
+        inputMethodKeys.push_back(*event);
+    else
+        handBack(*event);
     return True;
 }
 
@@ -161,6 +173,23 @@ static int checkKeys(DGL_NAMESPACE::PuglView* const view, Display* const host, c
     key(KeyPress);
     key(KeyRelease);
     DAF_ASSERT_EQUAL(takeKeys(), std::string("PcrcR"), "a key that an input method hands back is not pressed again");
+    inputMethodIsBusy = true;
+    for (int i = 0; i < 40; ++i)
+    {
+        key(KeyPress);
+        key(KeyRelease);
+    }
+    std::string pressed;
+    for (int i = 0; i < 40; ++i)
+        pressed += "PR";
+    DAF_ASSERT_EQUAL(takeKeys(), pressed, "the view has the keys before a busy input method hands them back");
+    inputMethodIsBusy = false;
+    for (const XEvent& event : inputMethodKeys)
+    {
+        handBack(event);
+        puglUpdate(world, 0.0);
+    }
+    DAF_ASSERT_EQUAL(takeKeys(), std::string(40, 'c'), "only their text is new, however many they are");
 
     // Text input leaves the keys to the input method until it hands them back.
     puglSetTextInput(view, true, {});
@@ -196,12 +225,20 @@ static int checkKeys(DGL_NAMESPACE::PuglView* const view, Display* const host, c
     key(KeyPress, true);
     key(KeyPress, true);
     DAF_ASSERT_EQUAL(takeKeys(), std::string("PcPc"), "a press that a client sends does not hold the key");
+    key(KeyPress);
+    takeKeys();
+    key(KeyPress, true);
+    DAF_ASSERT_EQUAL(takeKeys(), std::string("Pc"), "nor is it a repeat because the view missed the key's release");
+    key(KeyPress);
+    key(KeyRelease);
+    DAF_ASSERT_EQUAL(takeKeys(), std::string("rcR"), "nor does it end the repeats of a key that is held");
     time += 10;
     queueKey(display, window, XK_b, KeyPress, time, true);
     queueKey(display, window, XK_b, KeyRelease, time, true);
     puglUpdate(world, 0.0);
     key(KeyRelease, true);
-    DAF_ASSERT_EQUAL(takeKeys(), std::string("rcR"), "a release and a press at the same time are a repeat");
+    key(KeyPress, true);
+    DAF_ASSERT_EQUAL(takeKeys(), std::string("rcRPc"), "a release and a press at the same time are a repeat, the next press is not");
     return 0;
 }
 

@@ -129,14 +129,75 @@ static PuglStatus onEvent(PuglView* view, const PuglEvent* event)
     return PUGL_SUCCESS;
 }
 
+static void sendKey(const HWND hwnd, const UINT message, const LPARAM state)
+{
+    SendMessageW(hwnd, message, 'B', 1 | (MapVirtualKeyW('B', MAPVK_VK_TO_VSC) << 16) | (state << 30));
+}
+
 static std::string holdKey(const HWND hwnd, const UINT down, const UINT up)
 {
-    const LPARAM first = 1 | (MapVirtualKeyW('B', MAPVK_VK_TO_VSC) << 16);
     keys.clear();
-    SendMessageW(hwnd, down, 'B', first);
-    SendMessageW(hwnd, down, 'B', first | (LPARAM(1) << 30));
-    SendMessageW(hwnd, up, 'B', first | (LPARAM(3) << 30));
+    sendKey(hwnd, down, 0);
+    sendKey(hwnd, down, 1);
+    sendKey(hwnd, up, 3);
     return keys;
+}
+
+static std::string hostKeys; // The same for what an embedded view leaves to its host.
+
+static LRESULT CALLBACK recordHostKey(const HWND hwnd, const UINT message, const WPARAM wParam, const LPARAM lParam)
+{
+    if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)
+        hostKeys += (lParam & (LPARAM(1) << 30)) != 0 ? 'r' : 'P';
+    else if (message == WM_KEYUP || message == WM_SYSKEYUP)
+        hostKeys += 'R';
+    else
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    return 0;
+}
+
+static void checkEmbeddedKeys(PuglWorld* const world, void* const handle)
+{
+    const HWND host = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 320, 240, nullptr, nullptr, nullptr, nullptr);
+    assert(host);
+    SetWindowLongPtrW(host, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(recordHostKey));
+    PuglView* const view = puglNewView(world);
+    assert(view);
+    puglSetHandle(view, handle);
+    assert(puglSetBackend(view, puglStubBackend()) == PUGL_SUCCESS);
+    assert(puglSetEventFunc(view, onEvent) == PUGL_SUCCESS);
+    assert(puglSetSizeHint(view, PUGL_DEFAULT_SIZE, 320, 240) == PUGL_SUCCESS);
+    assert(puglSetParent(view, reinterpret_cast<PuglNativeView>(host)) == PUGL_SUCCESS);
+    assert(puglRealize(view) == PUGL_SUCCESS);
+    const HWND hwnd = reinterpret_cast<HWND>(puglGetNativeView(view));
+
+    const auto hold = [hwnd](const UINT down, const UINT up) {
+        hostKeys.clear();
+        const std::string viewKeys = holdKey(hwnd, down, up);
+        return viewKeys + ' ' + hostKeys;
+    };
+    for (const bool alt : {false, true})
+    {
+        const UINT down = alt ? WM_SYSKEYDOWN : WM_KEYDOWN;
+        const UINT up = alt ? WM_SYSKEYUP : WM_KEYUP;
+        usesKeys = false;
+        assert(puglSetViewHint(view, PUGL_IGNORE_KEY_REPEAT, PUGL_FALSE) == PUGL_SUCCESS);
+        assert(hold(down, up) == "PrR PrR");
+        // A view that does without the repeats still leaves them to the host with the key.
+        assert(puglSetViewHint(view, PUGL_IGNORE_KEY_REPEAT, PUGL_TRUE) == PUGL_SUCCESS);
+        assert(hold(down, up) == "PR PrR");
+        // The next press goes to another window, and the view gets the focus while the key is still down.
+        SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
+        SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+        hostKeys.clear();
+        sendKey(hwnd, down, 1);
+        assert(hostKeys.empty());
+        usesKeys = true;
+        assert(hold(down, up) == "PR ");
+    }
+
+    puglFreeView(view);
+    DestroyWindow(host);
 }
 
 static WNDPROC viewProc = nullptr;
@@ -279,6 +340,7 @@ int main()
     assert(puglSetViewHint(view, PUGL_IGNORE_KEY_REPEAT, PUGL_TRUE) == PUGL_SUCCESS);
     assert(holdKey(hwnd, WM_KEYDOWN, WM_KEYUP) == "PR");
     assert(holdKey(hwnd, WM_SYSKEYDOWN, WM_SYSKEYUP) == "PR");
+    checkEmbeddedKeys(world, &events);
 
     // Windows only closes the active window.
     assert(puglShow(view, PUGL_SHOW_PASSIVE) == PUGL_SUCCESS);
