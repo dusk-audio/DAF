@@ -69,7 +69,7 @@ inline void checkApplicationEventLoop(
     }
 
     {
-        Application app(true);
+        Application app(true, Application::kTypeAuto, primary);
         std::vector<int> order;
         const auto later = app.addTimer(30, [&] {
             order.push_back(2);

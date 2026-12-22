@@ -219,7 +219,7 @@ Window::PrivateData::PrivateData(Application& a, Window* const s,
       view(puglNewViewWithParentWindow(appData->world, parentWindowHandle)),
       topLevelWidgets(),
       isClosed(parentWindowHandle == 0),
-      isVisible(parentWindowHandle != 0),
+      isVisible(parentWindowHandle != 0 && view != nullptr),
       isEmbed(parentWindowHandle != 0),
       followsPuglScaleFactor(d_isZero(scale)),
       usesScheduledRepaints(false),
@@ -435,7 +435,12 @@ void Window::PrivateData::show()
     DGL_DBG("Window show called\n");
 
     if (view == nullptr)
+    {
+        // It counts as closed right away, or a program would wait for windows that nobody can close.
+        appData->oneWindowShown();
+        appData->oneWindowClosed();
         return;
+    }
 
     if (isClosed)
     {
@@ -624,7 +629,8 @@ void Window::PrivateData::setResizable(const bool resizable)
 
     DGL_DBG("Window setResizable called\n");
 
-    puglSetResizable(view, resizable);
+    if (view != nullptr)
+        puglSetResizable(view, resizable);
 }
 
 static uint scaleSizeLimit(const uint limit, const double factor) noexcept
@@ -864,6 +870,9 @@ bool Window::PrivateData::openFileBrowser(const FileBrowserOptions& options)
 
     FileBrowserOptions options2 = options;
 
+    if (view == nullptr)
+        return false;
+
     if (options2.title == nullptr)
         options2.title = puglGetViewString(view, PUGL_WINDOW_TITLE);
 
@@ -891,6 +900,9 @@ bool Window::PrivateData::openFileBrowser(const FileBrowserOptions& options)
 
 bool Window::PrivateData::createWebView(const char* const url, const DGL_NAMESPACE::WebViewOptions& options)
 {
+    if (view == nullptr)
+        return false;
+
     if (webViewHandle != nullptr)
     {
         webViewDestroy(webViewHandle);
@@ -933,19 +945,24 @@ void Window::PrivateData::startModal()
     DGL_DBG("Window modal loop starting...");
     DAF_SAFE_ASSERT_RETURN(modal.parent != nullptr, show());
 
-    // activate modal mode for this window
-    modal.enabled = true;
+    // Without a view nothing would open, nor end the modal mode again.
+    if (view != nullptr)
+    {
+        // activate modal mode for this window
+        modal.enabled = true;
 
-    // make parent give focus to us
-    modal.parent->stopTextInput();
-    modal.parent->modal.child = this;
+        // make parent give focus to us
+        modal.parent->stopTextInput();
+        modal.parent->modal.child = this;
+    }
 
     // make sure both parent and ourselves are visible
     modal.parent->show();
     show();
 
 #ifdef DAF_OS_MAC
-    puglMacOSAddChildWindow(modal.parent->view, view);
+    if (view != nullptr && modal.parent->view != nullptr)
+        puglMacOSAddChildWindow(modal.parent->view, view);
 #endif
 
     DGL_DBG("Ok\n");
@@ -965,7 +982,8 @@ void Window::PrivateData::stopModal()
         return;
 
 #ifdef DAF_OS_MAC
-    puglMacOSRemoveChildWindow(modal.parent->view, view);
+    if (view != nullptr && modal.parent->view != nullptr)
+        puglMacOSRemoveChildWindow(modal.parent->view, view);
 #endif
 
     // stop parent from giving focus to us, so it behaves like normal
@@ -1425,6 +1443,12 @@ void Window::PrivateData::onPuglScroll(const Widget::ScrollEvent& ev)
 
 const void* Window::PrivateData::getClipboard(size_t& dataSize)
 {
+    if (view == nullptr)
+    {
+        dataSize = 0;
+        return nullptr;
+    }
+
     clipboardTypeId = 0;
     waitingForClipboardData = true,
     waitingForClipboardEvents = true;

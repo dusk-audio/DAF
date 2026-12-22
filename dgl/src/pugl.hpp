@@ -65,7 +65,15 @@ START_NAMESPACE_DGL
 std::vector<DGL_NAMESPACE::PuglDisplayInfo> puglGetDisplays(const PuglWorld* world);
 uint64_t puglGetDisplayRevision(const PuglWorld* world) noexcept;
 bool puglWakeWorld(const PuglWorld* world) noexcept;
-void puglWaitForWorlds(PuglWorld* const* worlds, size_t count, double timeout);
+
+// Wakes puglWaitForWorlds on the thread that made it, for applications without a world.
+struct PuglWaker;
+PuglWaker* puglNewWaker();
+void puglFreeWaker(PuglWaker* waker);
+bool puglWake(const PuglWaker* waker) noexcept;
+
+// Either the worlds or the waker can be missing.
+void puglWaitForWorlds(PuglWorld* const* worlds, size_t count, PuglWaker* waker, double timeout);
 bool puglSetFrameCallbackEnabled(PuglView* view, bool enabled);
 bool puglTakeFrame(PuglView* view, double& time, double& refreshRate);
 void puglSetTextInput(PuglView* view, bool enabled, PuglRect cursor);
@@ -166,6 +174,22 @@ PuglStatus puglMacOSRemoveChildWindow(PuglView* view, PuglView* child);
 // macOS specific, center view based on parent coordinates (if there is one)
 void puglMacOSShowCentered(PuglView* view);
 
+// macOS specific, serve what is ready on this thread's run loop, as puglUpdate does where there is a world
+void puglMacRunLoopOnce();
+
+// macOS specific, an autorelease pool for as long as it lives
+class PuglMacPool
+{
+public:
+    PuglMacPool();
+    ~PuglMacPool();
+
+private:
+    void* const pool;
+    PuglMacPool(const PuglMacPool&) = delete;
+    PuglMacPool& operator=(const PuglMacPool&) = delete;
+};
+
 #elif defined(DAF_OS_WASM)
 
 // nothing here yet
@@ -177,6 +201,11 @@ void puglWin32RestoreWindow(PuglView* view);
 
 // win32 specific, center view based on parent coordinates (if there is one)
 void puglWin32ShowCentered(PuglView* view);
+
+// win32 specific, dispatch what is queued for this thread, whichever window it is for, and return whether
+// there was anything
+// For the loop of a program. The thread of a module belongs to its host.
+bool puglWin32DispatchThread();
 
 // win32 specific, whether this thread is sending a key some view declined on to its host right now
 // A host that hands such a key back through the plugin format (IPlugView::onKeyDown, effEditKeyDown)

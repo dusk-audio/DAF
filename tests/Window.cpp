@@ -14,6 +14,8 @@
  * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+#undef NDEBUG
+
 #include "tests.hpp"
 #include <functional>
 #include <memory>
@@ -95,6 +97,8 @@ END_NAMESPACE_DGL
 #undef webViewIdle
 #undef webViewResize
 #include "FrameClockChecks.hpp"
+
+#include "WithoutDisplayChecks.hpp"
 
 #ifdef DGL_OPENGL
 // ScopedGraphicsContext creates the renderer's drawing state, which lives with the renderers this test does
@@ -273,6 +277,7 @@ public:
     void setAutoScale(const double factor) { pData->autoScaling = factor != 1.0; pData->autoScaleFactor = factor; }
     void setWaitingForClipboard(const bool waiting) { pData->waitingForClipboardEvents = waiting; }
     void setModalChild(const bool modal) { pData->modal.child = modal ? pData : nullptr; }
+    bool hasModalChild() const { return pData->modal.child != nullptr; }
 
     enum GeometryState { kNormal, kLiveResize, kMaximized, kFullscreen };
 
@@ -409,6 +414,8 @@ int main()
     using DGL_NAMESPACE::ApplicationQuitter;
     using DGL_NAMESPACE::Window;
 
+    checkWindowWithoutDisplay();
+
    #if defined(DGL_USING_X11) || defined(DGL_USING_WAYLAND)
     {
         Application app(true);
@@ -455,6 +462,19 @@ int main()
         DAF_NAMESPACE::PluginWindow recovered(app, 160, 160, 1.0);
         DAF_ASSERT_NOT_EQUAL(recovered.getNativeWindowHandle(), 0u, "another window can open after failure");
         DAF_ASSERT_EQUAL(survivor.registeredViews(), 2u, "only the two healthy views remain");
+    }
+
+    {
+        Application app(true);
+        DAF_NAMESPACE::PluginWindow parent(app, 160, 160, 1.0);
+        {
+            DGL_NAMESPACE::forceRealizeFailure = true;
+            Window dialog(app, parent);
+            dialog.runAsModal(false);
+            DAF_ASSERT_EQUAL(parent.hasModalChild(), false, "a dialog that cannot open leaves its parent the input");
+        }
+        DAF_ASSERT_EQUAL(parent.isVisible(), true, "the parent shows without its dialog");
+        parent.close();
     }
 
     // A host cover holds presses and scrolling back from the widgets, and counts the presses.

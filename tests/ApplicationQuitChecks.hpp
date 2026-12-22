@@ -40,11 +40,12 @@ static HWND quitListener()
 }
 #endif
 
-inline void checkApplicationQuitRequests()
+inline void checkApplicationQuitRequests(
+    const DGL_NAMESPACE::Application::WindowSystem system = DGL_NAMESPACE::Application::kWindowSystemAuto)
 {
     using DGL_NAMESPACE::Application;
     {
-        Application app(true);
+        Application app(true, Application::kTypeAuto, system);
         unsigned requests = 0;
         app.setQuitRequestCallback([&] {
             assert(app.isMainThread());
@@ -70,8 +71,10 @@ inline void checkApplicationQuitRequests()
     }
 
 #ifdef _WIN32
+    // Windows asks only a program with a top-level window whether the session may end.
+    if (system != Application::kWindowSystemNone)
     {
-        Application app(true);
+        Application app(true, Application::kTypeAuto, system);
         const HWND listener = quitListener();
         assert(SendMessageW(listener, WM_QUERYENDSESSION, 0, ENDSESSION_LOGOFF) == TRUE);
         SendMessageW(listener, WM_ENDSESSION, FALSE, ENDSESSION_LOGOFF);
@@ -118,7 +121,7 @@ inline void checkApplicationQuitRequests()
         checkHostHandlers();
     }
     {
-        Application app(true);
+        Application app(true, Application::kTypeAuto, system);
         unsigned requests = 0;
         app.setQuitRequestCallback([&] {
             assert(app.isMainThread());
@@ -164,8 +167,8 @@ inline void checkApplicationQuitRequests()
     }
     checkHostHandlers();
     {
-        Application stopped(true);
-        Application active(true);
+        Application stopped(true, Application::kTypeAuto, system);
+        Application active(true, Application::kTypeAuto, system);
         stopped.quit();
 
         unsigned requests = 0;

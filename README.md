@@ -101,6 +101,9 @@ the clipboard and file dialogs, on native windowing for X11, Wayland, macOS and 
   scale changes reach the UI, including in AU hosts that resize the view or move it between a
   standard and a Retina display. Applications can enumerate [displays and work areas](dgl/src/displays.md)
   and listen for configuration changes.
+- **Event loop**: `Application::exec()` sleeps until there is an event, a timer (`addTimer()`) or
+  work from another thread (`post()`). It needs no window, and no display either, so command line
+  modes and helper processes can use it as well.
 - **File drag and drop**: a top-level window can receive files dragged from other applications
   (`Window::setAcceptingFileDrops()`, then `onFileDragEnter()` to `onFileDrop()`) on X11, Wayland,
   macOS and Windows, and start a drag of a file into other applications (`Window::startFileDrag()`)
@@ -423,6 +426,11 @@ without them. A standalone program prefers a running Wayland compositor and fall
 `DAF_WINDOW_BACKEND=x11` or `DAF_WINDOW_BACKEND=wayland` forces one, and an `Application` can ask for
 one itself with `kWindowSystemX11` or `kWindowSystemWayland`. A plugin UI prefers X11, since hosts
 embed editors through X11 windows, under XWayland too.
+
+A command line mode or a helper process asks for `kWindowSystemNone`, on every platform, and connects
+to no display. Its event loop works as in any other program: `exec()`, timers, `post()` and quit
+requests. A program that finds no display runs the same way, and `Application::getWindowSystem()`
+tells it so.
 
 Wayland cannot embed one process's window in another's, which decides what plugins can do there:
 
