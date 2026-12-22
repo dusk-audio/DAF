@@ -40,6 +40,7 @@
 #include <memory>
 #include <pthread.h>
 #include <thread>
+#include <vector>
 
 START_NAMESPACE_DAF
 

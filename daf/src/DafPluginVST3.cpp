@@ -809,6 +809,7 @@ public:
        #if DAF_PLUGIN_WANT_PROGRAMS
         , fCurrentProgram(0)
         , fProgramCountMinusOne(fPlugin.getProgramCount()-1)
+        , fProgramChangeNote(0)
        #endif
     {
        #if !DAF_VST3_USES_SEPARATE_CONTROLLER
@@ -1285,6 +1286,7 @@ public:
                         const int program = std::atoi(value);
                         DAF_SAFE_ASSERT_CONTINUE(program >= 0);
 
+                        fProgramChangeNote = 0;
                         fCurrentProgram = static_cast<uint32_t>(program);
                         fPlugin.loadProgram(static_cast<uint32_t>(program));
 
@@ -1725,6 +1727,7 @@ public:
                     continue;
                 const uint32_t program = d_roundToIntPositive(normalized * fProgramCountMinusOne);
                 fPlugin.loadProgram(program);
+                noteProgramChange(static_cast<int32_t>(program + 1));
                 fCurrentProgram.store(program, std::memory_order_relaxed);
                 fCachedParameterValues[kVst3InternalParameterProgram] = static_cast<float>(program);
                #if DAF_PLUGIN_HAS_UI
@@ -2453,8 +2456,14 @@ public:
             {
                 flags = V3_RESTART_PARAM_VALUES_CHANGED;
                 const uint32_t program = d_roundToIntPositive(normalized * fProgramCountMinusOne);
-                fCurrentProgram = program;
-                fPlugin.loadProgram(program);
+
+                // a program that process() has loaded for this same change stays as it is by now: loading it again
+                // would undo the automation that came with it or since
+                if (noteProgramChange(-static_cast<int32_t>(program + 1)))
+                {
+                    fCurrentProgram = program;
+                    fPlugin.loadProgram(program);
+                }
 
                 for (uint32_t i=0; i<fParameterCount; ++i)
                 {
@@ -2501,8 +2510,20 @@ public:
     }
 
    #if DAF_PLUGIN_WANT_PROGRAMS
+    // Hosts hand a program change both to process() and to the edit controller, in either order. The side that has it
+    // first leaves a note (the program's number from 1, negative from the controller), and the other takes it away.
+    // Returns whether the change is new.
+    bool noteProgramChange(const int32_t note) noexcept
+    {
+        if (fProgramChangeNote.exchange(0) == -note)
+            return false;
+        fProgramChangeNote = note;
+        return true;
+    }
+
     void syncCurrentProgram()
     {
+        fProgramChangeNote = 0;
         const int32_t program = fPlugin.getCurrentProgram();
         if (program < 0 || static_cast<uint32_t>(program) >= fPlugin.getProgramCount()) return;
         fCurrentProgram = static_cast<uint32_t>(program);
@@ -2989,6 +3010,7 @@ private:
    #if DAF_PLUGIN_WANT_PROGRAMS
     std::atomic<uint32_t> fCurrentProgram;
     const uint32_t fProgramCountMinusOne;
+    std::atomic<int32_t> fProgramChangeNote; // see noteProgramChange()
    #endif
    #if DAF_PLUGIN_WANT_STATE
     StringMap fStateMap;
