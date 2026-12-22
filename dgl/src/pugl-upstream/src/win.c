@@ -1621,9 +1621,10 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
 
   // Alt and F4 close the window even when the view uses all keys, as it does for a text field.
   // The system would open a menu for others that go with Alt.
-  const HWND hwnd   = view->impl->hwnd;
   const bool closes = message == WM_SYSKEYDOWN && wParam == VK_F4 &&
                       event.type == PUGL_KEY_PRESS && !view->parent;
+  // Whatever a timer or another message has called by now may have freed the view.
+  const HWND hwnd = closes ? view->impl->hwnd : NULL;
 
   const PuglStatus status = puglDispatchEvent(view, &event);
   if (closes) {

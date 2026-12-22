@@ -1342,6 +1342,10 @@ modifierKey(const NSEvent* const event, bool* const pressed)
 
 - (void)flagsChanged:(NSEvent*)event
 {
+  if (!puglview) {
+    return;
+  }
+
   bool          pressed = false;
   const PuglKey key     = modifierKey(event, &pressed);
   if (key == PUGL_KEY_CAPS_LOCK) {
