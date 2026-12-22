@@ -362,6 +362,7 @@ void checkWindowMenu()
         SendMessageW(hwnd, WM_SYSKEYDOWN, VK_SPACE, down);
         SendMessageW(hwnd, WM_SYSCHAR, L' ', down);
         SendMessageW(hwnd, WM_SYSKEYUP, VK_SPACE, down | (LPARAM(3) << 30));
+        app.idle();
         assert(windowMenus == (usesKeys ? 0u : 1u));
     }
     SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(viewProc));
