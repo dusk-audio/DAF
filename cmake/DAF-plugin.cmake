@@ -501,8 +501,6 @@ function(daf_add_executable NAME)
     if(LINUX AND _daf_plugin_USE_WEB_VIEW)
       target_link_libraries("${NAME}" PRIVATE "rt")
     endif()
-    # add the files containing C++17 or Objective-C classes
-    daf__add_plugin_specific_ui_sources("${NAME}" "${_daf_plugin_USE_WEB_VIEW}")
   endif()
 endfunction()
 

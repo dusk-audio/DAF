@@ -650,6 +650,11 @@ PuglStatus puglSetEmbeddedStacking(PuglView* const view, const bool top)
     return DGL_PUGL_FORWARD(view, puglSetEmbeddedStacking, top);
 }
 
+PuglStatus puglSetIcon(PuglView* const view, const DGL_NAMESPACE::WindowIcon* const sizes, const size_t count)
+{
+    return DGL_PUGL_FORWARD(view, puglSetIcon, sizes, count);
+}
+
 PuglStatus puglSetGeometryConstraints(PuglView* const view, const uint width, const uint height, const bool aspect,
                                       const uint maximumWidth, const uint maximumHeight, const bool scaleWithOutput)
 {
@@ -673,6 +678,12 @@ PuglStatus puglSetSizeAndDefault(PuglView* const view, const uint width, const u
 PuglStatus puglX11UpdateWithoutExposures(PuglWorld* const world)
 {
     return puglIsWayland(world) ? PUGL_UNSUPPORTED : pugl_x11::puglX11UpdateWithoutExposures(asX11(world));
+}
+
+void puglX11SetBuildIcon(const PuglView* const view)
+{
+    if (! puglIsWayland(view))
+        pugl_x11::puglX11SetBuildIcon(asX11(view));
 }
 
 void puglX11SetWindowType(const PuglView* const view, const bool isStandalone)

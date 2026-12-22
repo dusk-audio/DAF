@@ -566,6 +566,19 @@ puglRealize(PuglView* view)
   return puglDispatchSimpleEvent(view, PUGL_REALIZE);
 }
 
+static void
+puglWinForgetIcons(PuglInternals* const impl)
+{
+  if (impl->largeIcon) {
+    DestroyIcon(impl->largeIcon);
+    impl->largeIcon = NULL;
+  }
+  if (impl->smallIcon) {
+    DestroyIcon(impl->smallIcon);
+    impl->smallIcon = NULL;
+  }
+}
+
 PuglStatus
 puglUnrealize(PuglView* const view)
 {
@@ -593,6 +606,7 @@ puglUnrealize(PuglView* const view)
   impl->imePreedit        = false;
   impl->imeConsumedResult = false;
   const PuglStatus st = puglWinStatus(DestroyWindow(impl->hwnd));
+  puglWinForgetIcons(impl);
   impl->hwnd          = NULL;
   impl->fullscreen    = false;
   impl->changingStyle = false;
@@ -654,6 +668,7 @@ puglFreeViewInternals(PuglView* view)
 
     ReleaseDC(view->impl->hwnd, view->impl->hdc);
     DestroyWindow(view->impl->hwnd);
+    puglWinForgetIcons(view->impl);
     free(view->impl);
   }
 }

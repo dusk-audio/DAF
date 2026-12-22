@@ -938,6 +938,41 @@ bool Window::PrivateData::createWebView(const char* const url, const DGL_NAMESPA
 #endif // DGL_USE_WEB_VIEW
 
 // -----------------------------------------------------------------------
+// icon
+
+// A program can set the icon while its static objects are constructed, before any of this file's would be.
+Window::PrivateData::DefaultIcon& Window::PrivateData::getDefaultIcon()
+{
+    static DefaultIcon icon;
+    return icon;
+}
+
+void Window::PrivateData::applyDefaultIcon()
+{
+    const DefaultIcon& icon(getDefaultIcon());
+
+    if (! icon.sizes.empty())
+    {
+        puglSetIcon(view, icon.sizes.data(), icon.sizes.size());
+        return;
+    }
+
+    // the icon a standalone program was built with, which a plugin in a host has no claim to
+    if (! appData->isStandalone)
+        return;
+
+   #if defined(DAF_OS_WINDOWS)
+   # ifndef DGL_WINDOWS_ICON_ID
+   #  define DGL_WINDOWS_ICON_ID 1
+   # endif
+    puglWin32SetIconFromExecutable(view, DGL_WINDOWS_ICON_ID);
+   #elif defined(DGL_USING_X11)
+    if (DGL_VIEW_IS_X11(view))
+        puglX11SetBuildIcon(view);
+   #endif
+}
+
+// -----------------------------------------------------------------------
 // modal handling
 
 void Window::PrivateData::startModal()
@@ -1696,25 +1731,17 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
 
     ///< View realized, a #PuglRealizeEvent
     case PUGL_REALIZE:
-        if (! pData->isEmbed && ! puglGetTransientParent(view))
+        if (! pData->isEmbed)
         {
-           #if defined(DAF_OS_WINDOWS) && defined(DGL_WINDOWS_ICON_ID)
-            WNDCLASSEX wClass = {};
-            const HINSTANCE hInstance = GetModuleHandle(nullptr);
-
-            if (GetClassInfoEx(hInstance, view->world->strings[PUGL_CLASS_NAME], &wClass))
-                wClass.hIcon = LoadIcon(nullptr, MAKEINTRESOURCE(DGL_WINDOWS_ICON_ID));
-
-            SetClassLongPtr(view->impl->hwnd, GCLP_HICON, (LONG_PTR) LoadIcon(hInstance, MAKEINTRESOURCE(DGL_WINDOWS_ICON_ID)));
-           #endif
            #ifdef DGL_USING_X11
-            if (DGL_VIEW_IS_X11(view))
+            if (DGL_VIEW_IS_X11(view) && ! puglGetTransientParent(view))
                 puglX11SetWindowType(view, pData->appData->isStandalone);
            #endif
             /* NOTE: nothing to do for Wayland here. It has no window-type atoms, and the closest
                equivalent -- the xdg_toplevel app id, which compositors key window rules, task list
                grouping and desktop-file icon matching off -- is already set by puglRealize from the
                very same world class name before this event is dispatched. */
+            pData->applyDefaultIcon();
         }
         break;
 

@@ -85,6 +85,12 @@ jobs:
           cmake -S tests/displays -B build-displays -DCMAKE_BUILD_TYPE=Release -DDGL_BACKEND=x11
           cmake --build build-displays -j "$(nproc)"
           xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --test-dir build-displays -V --no-tests=error
+      - name: Test an application and its window icon
+        run: |
+          cmake -S tests/application -B build-application -DCMAKE_BUILD_TYPE=Release -DDGL_BACKEND=x11
+          cmake --build build-application -j "$(nproc)"
+          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" \
+            ctest --test-dir build-application --output-on-failure --no-tests=error
       - name: Test dummy audio device
         run: |
           cmake -S tests/audio-devices -B build-audio-tests -DCMAKE_BUILD_TYPE=Release
@@ -302,6 +308,15 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release '-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64'
       - name: Build all
         run: cmake --build build -j "$(sysctl -n hw.logicalcpu)"
+      - name: Verify the example application
+        run: |
+          plutil -lint build/bin/daf-example.app/Contents/Info.plist
+          codesign --verify --deep --strict --verbose=2 build/bin/daf-example.app
+      - name: Test the bundle and signature of an application
+        run: |
+          cmake -S tests/application -B build-application -DCMAKE_BUILD_TYPE=Release '-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64'
+          cmake --build build-application -j "$(sysctl -n hw.logicalcpu)"
+          ctest --test-dir build-application --output-on-failure --no-tests=error
       - name: Test standalone audio devices
         run: |
           cmake -S tests/audio-devices -B build-audio-tests -DCMAKE_BUILD_TYPE=Release
@@ -346,6 +361,11 @@ jobs:
     - name: Build all
       working-directory: build
       run: cmake --build . --config "Release" -j 2
+    - name: Test the resources and manifest of an application
+      run: |
+       cmake -S tests/application -B build-application -G"Visual Studio 17 2022" -A"x64"
+       cmake --build build-application --config Release
+       ctest --test-dir build-application -C Release --output-on-failure --no-tests=error
     - name: Test standalone audio devices
       # The audio test project uses an in-process ASIO driver when the SDK path is empty.
       env:

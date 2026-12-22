@@ -19,6 +19,7 @@
 
 #include "../Base.hpp"
 #include "../WaylandInput.hpp"
+#include "../WindowIcon.hpp"
 #include "PuglDisplayInfo.hpp"
 
 // we will include all header files used in pugl.h in their C++ friendly form, then pugl stuff in custom namespace
@@ -140,6 +141,10 @@ void puglRaiseWindow(PuglView* view);
 // its own world made on the same parent, and the order takes effect when the parent is next committed.
 PuglStatus puglSetEmbeddedStacking(PuglView* view, bool top);
 
+// DGL specific, set the icon of a realized view, given in square sizes of 1 to 1024 pixels, or none to clear it
+// PUGL_UNSUPPORTED for an embedded view, and wherever a window has no icon of its own.
+PuglStatus puglSetIcon(PuglView* view, const DGL_NAMESPACE::WindowIcon* sizes, size_t count);
+
 // Apply the minimum, maximum and fixed aspect together, with a zero maximum clearing the limit.
 PuglStatus puglSetGeometryConstraints(PuglView* view, uint width, uint height, bool aspect,
                                       uint maximumWidth, uint maximumHeight, bool scaleWithOutput);
@@ -198,6 +203,9 @@ private:
 
 // win32 specific, call ShowWindow with SW_RESTORE
 void puglWin32RestoreWindow(PuglView* view);
+
+// win32 specific, set the icon of a realized view from an icon resource of this process's executable
+PuglStatus puglWin32SetIconFromExecutable(PuglView* view, uint id);
 
 // win32 specific, center view based on parent coordinates (if there is one)
 void puglWin32ShowCentered(PuglView* view);
@@ -286,6 +294,9 @@ PuglWorld* puglNewWorldOnSystem(PuglWorldType type, PuglWorldFlags flags, bool x
 
 // X11 specific, update world without triggering exposure events
 PuglStatus puglX11UpdateWithoutExposures(PuglWorld* world);
+
+// X11 specific, set the icon that DGL was built with, see X11_WINDOW_ICON_NAME in Makefile.base.mk
+void puglX11SetBuildIcon(const PuglView* view);
 
 // X11 specific, set dialog window type
 void puglX11SetWindowType(const PuglView* view, bool isStandalone);
