@@ -24,15 +24,20 @@
 #include "plugin-text/TextTestPlugin.hpp"
 #include "daf/DafPluginMain.cpp"
 
-#include "plugin-text/CommaLocale.hpp"
+#include "plugin-text/DecimalSeparator.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <string>
 
 static int checkText(v3_edit_controller_cpp** const controller)
 {
     for (const TypedText& typed : kTypedTexts)
     {
+        // the wrapper's strings are ASCII only (strncpy_utf8)
+        if (std::strstr(typed.text, "\xD9\xAB") != nullptr)
+            continue;
+
         const v3_param_id id = static_cast<v3_param_id>(kVst3InternalParameterCount + typed.parameter);
         v3_str_128 text = {};
         strncpy_utf16(text, typed.text, 128);
@@ -57,6 +62,8 @@ static int checkText(v3_edit_controller_cpp** const controller)
     DAF_ASSERT_EQUAL(textOf(kParamThreshold, -12.5) == "-12.5", true, "a number must be shown with a decimal point");
     DAF_ASSERT_EQUAL(textOf(kParamThreshold, -12.0) == "-12", true, "a whole number must be shown without one");
     DAF_ASSERT_EQUAL(textOf(kParamAttack, 1.0) == "0.3 ms", true, "a list must be shown by its labels");
+    DAF_ASSERT_EQUAL(textOf(kParamRelease, 0.0) == "Auto", true, "a value with a label must be shown by it");
+    DAF_ASSERT_EQUAL(textOf(kParamRelease, 2.5) == "2.5", true, "a value without one must be shown as a number");
     return 0;
 }
 
@@ -84,9 +91,7 @@ int main()
     DAF_ASSERT_EQUAL(v3_cpp_obj_query_interface(component, v3_edit_controller_iid, &controller), V3_OK,
                      "the component must have an edit controller");
 
-    int failed = checkText(controller);
-    if (failed == 0 && setCommaLocale())
-        failed = checkText(controller);
+    const int failed = checkWithDecimalSeparators([controller] { return checkText(controller); });
 
     v3_cpp_obj_unref(controller);
     v3_cpp_obj_terminate(component);

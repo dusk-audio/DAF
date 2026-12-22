@@ -39,6 +39,8 @@ enum TextTestParameters {
     kParamThreshold, // -60..20 dB
     kParamTime,      // 100..4000, a unit of its own
     kParamVoices,    // an integer without labels, 1..16
+    kParamRelease,   // 0..1000 ms, whose 0 has a label
+    kParamFactor,    // a list whose labels start with the values, and which skips some
     kParamCount
 };
 
@@ -54,6 +56,8 @@ static constexpr const TextTestList kTextTestLists[] = {
     { kParamMode,   3, { "Opto", "FET Black", "Bus" } },
     { kParamSwitch, 2, { "Off", "On" } },
 };
+
+static constexpr const uint8_t kFactors[] = { 1, 2, 4, 8 };
 
 struct TypedText {
     uint32_t parameter;
@@ -90,13 +94,28 @@ static constexpr const TypedText kTypedTexts[] = {
     { kParamThreshold, "abc",       false, 0.0 },
     { kParamThreshold, "-",         false, 0.0 },
     { kParamThreshold, "inf",       false, 0.0 },
-    // numbers, with either decimal separator and whatever follows
+    // numbers, with any decimal separator and whatever follows
     { kParamThreshold, "-12.5",     true,  -12.5 },
     { kParamThreshold, "-12,5 dB",  true,  -12.5 },
+    { kParamThreshold, "-12\xD9\xAB" "5", true, -12.5 },
     { kParamThreshold, " +3 dB",    true,  3.0 },
+    { kParamThreshold, "1.5e1",     true,  15.0 },
     { kParamTime,      "250 units", true,  250.0 },
     { kParamVoices,    "7",         true,  7.0 },
     { kParamVoices,    "6.8",       true,  7.0 },
+    // or the end of the range they are past
+    { kParamThreshold, "1000",      true,  20.0 },
+    { kParamThreshold, "-1000",     true,  -60.0 },
+    { kParamVoices,    "0",         true,  1.0 },
+    // a range with a label for one value has numbers too
+    { kParamRelease,   "auto",      true,  0.0 },
+    { kParamRelease,   "250 ms",    true,  250.0 },
+    { kParamRelease,   "2000",      true,  1000.0 },
+    // where the labels start with the values, a number is one
+    { kParamFactor,    "4X",        true,  4.0 },
+    { kParamFactor,    "4",         true,  4.0 },
+    { kParamFactor,    "3",         true,  3.0 },
+    { kParamFactor,    "9",         false, 0.0 },
 };
 
 class TextTestPlugin : public Plugin
@@ -117,7 +136,7 @@ protected:
     void initParameter(const uint32_t index, Parameter& parameter) override
     {
         static constexpr const char* const kNames[kParamCount] = {
-            "ratio", "attack", "mode", "switch", "threshold", "time", "voices"
+            "ratio", "attack", "mode", "switch", "threshold", "time", "voices", "release", "factor"
         };
         parameter.name = parameter.symbol = kNames[index];
         parameter.hints = kParameterIsAutomatable;
@@ -153,6 +172,24 @@ protected:
             parameter.hints |= kParameterIsInteger;
             parameter.ranges.min = parameter.ranges.def = 1.0f;
             parameter.ranges.max = 16.0f;
+            break;
+        case kParamRelease:
+            parameter.unit = "ms";
+            parameter.ranges.max = 1000.0f;
+            parameter.enumValues.count = 1;
+            parameter.enumValues.values = new ParameterEnumerationValue[1];
+            parameter.enumValues.values[0] = ParameterEnumerationValue(0.0f, "Auto");
+            break;
+        case kParamFactor:
+            parameter.hints |= kParameterIsInteger;
+            parameter.ranges.min = parameter.ranges.def = 1.0f;
+            parameter.ranges.max = 8.0f;
+            parameter.enumValues.count = ARRAY_SIZE(kFactors);
+            parameter.enumValues.restrictedMode = true;
+            parameter.enumValues.values = new ParameterEnumerationValue[ARRAY_SIZE(kFactors)];
+            for (uint8_t i = 0; i < ARRAY_SIZE(kFactors); ++i)
+                parameter.enumValues.values[i] = ParameterEnumerationValue(static_cast<float>(kFactors[i]),
+                                                                           String(static_cast<int>(kFactors[i])) + "x");
             break;
         }
     }

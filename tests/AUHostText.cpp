@@ -26,7 +26,7 @@
 #include "plugin-text/TextTestPlugin.hpp"
 #include "daf/DafPluginMain.cpp"
 
-#include "plugin-text/CommaLocale.hpp"
+#include "plugin-text/DecimalSeparator.hpp"
 
 #include <string>
 
@@ -84,18 +84,28 @@ static std::string textOf(AudioUnit unit, const uint32_t index, const float valu
     return text;
 }
 
-static int checkTypedTexts(AudioUnit unit)
+static int checkTexts(AudioUnit unit)
 {
+    // between the labels the unit has to show numbers itself, with their unit: the parameter's values have strings
+    DAF_ASSERT_EQUAL(textOf(unit, kParamRelease, 0.0f) == "Auto", true, "a value with a label must be shown by it");
+    DAF_ASSERT_EQUAL(textOf(unit, kParamRelease, 2.5f) == "2.5 ms", true, "a value without one must be shown as a number");
+    DAF_ASSERT_EQUAL(textOf(unit, kParamFactor, 4.0f) == "4x", true, "a value must be shown by its label");
+    DAF_ASSERT_EQUAL(textOf(unit, kParamFactor, 3.0f) == "3", true, "a value the list skips must be shown as a number");
+    DAF_ASSERT_EQUAL(textOf(unit, kParamSwitch, 0.4f) == "Off", true, "a switch must be shown at the end it is nearer to");
+    DAF_ASSERT_EQUAL(textOf(unit, kParamSwitch, 0.6f) == "On", true, "a switch must be shown at the end it is nearer to");
+
     for (const TypedText& typed : kTypedTexts)
     {
+        // the host shows and reads the numbers of a parameter whose values have no strings
+        const bool named = typed.named && Info(unit, typed.parameter).valuesHaveStrings();
         AudioUnitParameterValueFromString request = { typed.parameter, nullptr, -1000.0f };
         request.inString = CFStringCreateWithCString(nullptr, typed.text, kCFStringEncodingUTF8);
         UInt32 size = sizeof(request);
         const OSStatus status = AudioUnitGetProperty(unit, kAudioUnitProperty_ParameterValueFromString,
                                                      kAudioUnitScope_Global, 0, &request, &size);
         CFRelease(request.inString);
-        DAF_ASSERT_EQUAL(status == noErr, typed.named, typed.text);
-        if (typed.named)
+        DAF_ASSERT_EQUAL(status == noErr, named, typed.text);
+        if (named)
             DAF_ASSERT_EQUAL(request.outValue, static_cast<float>(typed.value), typed.text);
     }
     return 0;
@@ -142,6 +152,7 @@ int main()
     // numbers: the unit, and no text of the plugin's for a value
     {
         const Info threshold(unit, kParamThreshold), time(unit, kParamTime), voices(unit, kParamVoices);
+        const Info release(unit, kParamRelease), factor(unit, kParamFactor);
         DAF_ASSERT_EQUAL(threshold.info.unit, static_cast<AudioUnitParameterUnit>(kAudioUnitParameterUnit_Decibels),
                          "a unit the format has must be reported as that");
         DAF_ASSERT_EQUAL(time.info.unit, static_cast<AudioUnitParameterUnit>(kAudioUnitParameterUnit_CustomUnit),
@@ -153,15 +164,17 @@ int main()
                          "a parameter without labels must not say that its values have names");
         DAF_ASSERT_EQUAL(threshold.info.minValue, -60.0f, "the range must be the parameter's");
         DAF_ASSERT_EQUAL(threshold.info.maxValue, 20.0f, "the range must be the parameter's");
+        DAF_ASSERT_EQUAL(release.valuesHaveStrings() && factor.valuesHaveStrings(), true,
+                         "a parameter with a label for some values must say that its values have names");
         CFArrayRef strings = nullptr;
         DAF_ASSERT_NOT_EQUAL(getValueStrings(unit, kParamVoices, strings), noErr,
                              "an integer without labels must have no list of names");
+        DAF_ASSERT_NOT_EQUAL(getValueStrings(unit, kParamFactor, strings), noErr,
+                             "nor must one that has labels for some of its steps");
         DAF_ASSERT_EQUAL(textOf(unit, kParamThreshold, -12.5f) == "(none)", true, "the host shows a number itself");
     }
 
-    int failed = checkTypedTexts(unit);
-    if (failed == 0 && setCommaLocale())
-        failed = checkTypedTexts(unit);
+    const int failed = checkWithDecimalSeparators([unit] { return checkTexts(unit); });
     AudioComponentInstanceDispose(unit);
     return failed;
 }

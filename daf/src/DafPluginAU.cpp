@@ -1146,7 +1146,9 @@ public:
 
         case kAudioUnitProperty_ParameterValueStrings:
             *static_cast<CFArrayRef*>(outData) = createParameterValueStrings(inElement);
-            return *static_cast<CFArrayRef*>(outData) != nullptr ? noErr : kAudio_ParamError;
+            if (*static_cast<CFArrayRef*>(outData) == nullptr)
+                return kAudio_ParamError;
+            return noErr;
 
         case kAudioUnitProperty_ParameterStringFromValue:
             {
@@ -1154,18 +1156,10 @@ public:
                 if (request == nullptr || request->inParamID >= fParameterCount)
                     return kAudio_ParamError;
 
-                char custom[256];
-                const char* text = nullptr;
+                char text[256];
                 const float value = request->inValue != nullptr
                                   ? *request->inValue : fPlugin.getParameterValue(request->inParamID);
-                if (fPlugin.hasCustomParameterText(request->inParamID))
-                    text = fPlugin.getParameterValueText(request->inParamID, value, custom, sizeof(custom)) ? custom
-                                                                                                          : nullptr;
-                else
-                    text = fPlugin.getParameterValueLabel(request->inParamID,
-                                                          fPlugin.isParameterInteger(request->inParamID)
-                                                              ? std::round(value) : value);
-                if (text == nullptr)
+                if (!getParameterStringForValue(request->inParamID, value, text, sizeof(text)))
                     return kAudioUnitErr_InvalidPropertyValue;
                 request->outString = CFStringCreateWithCString(nullptr, text, kCFStringEncodingUTF8);
                 if (request->outString == nullptr)
@@ -1190,6 +1184,8 @@ public:
                     request->outValue = value;
                     return noErr;
                 }
+                if (fPlugin.getParameterEnumValues(request->inParamID).count == 0)
+                    return kAudioUnitErr_InvalidPropertyValue; // the host reads a number itself, as it shows one
                 double value;
                 if (!parse_param_value(text, fPlugin.getParameterEnumValues(request->inParamID),
                                        fPlugin.getParameterRanges(request->inParamID),
@@ -3586,6 +3582,33 @@ private:
         info.unitName = CFStringCreateWithCString(nullptr, unit, kCFStringEncodingUTF8);
         if (info.unitName != nullptr)
             info.unit = kAudioUnitParameterUnit_CustomUnit;
+    }
+
+    // The text the plugin has for a value of a parameter whose values have strings
+    // (kAudioUnitParameterFlag_ValuesHaveStrings): its own text, or the value's label. A value between the labels has
+    // none, and is a number with the parameter's unit. False for any other parameter: the host shows its numbers.
+    bool getParameterStringForValue(const uint32_t index, float value, char* const text, const uint32_t size) const
+    {
+        if (fPlugin.hasCustomParameterText(index))
+            return fPlugin.getParameterValueText(index, value, text, size);
+        if (fPlugin.getParameterEnumValues(index).count == 0)
+            return false;
+
+        const ParameterRanges& ranges(fPlugin.getParameterRanges(index));
+        const uint32_t hints = fPlugin.getParameterHints(index);
+        if (hints & kParameterIsBoolean)
+            value = value > ranges.min + (ranges.max - ranges.min) * 0.5f ? ranges.max : ranges.min;
+        else if (hints & kParameterIsInteger)
+            value = std::round(value);
+
+        if (const char* const label = fPlugin.getParameterValueLabel(index, value))
+        {
+            d_strncpy(text, label, size);
+            return true;
+        }
+        snprintf_param_value(text, value, ranges.min, ranges.max, size);
+        append_param_unit(text, fPlugin.getParameterUnit(index), size);
+        return true;
     }
 
     // Whether every step of an integer parameter has a label: kAudioUnitProperty_ParameterValueStrings names them all.

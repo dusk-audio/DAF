@@ -26,7 +26,7 @@
 #include "plugin-text/TextTestPlugin.hpp"
 #include "daf/DafPluginMain.cpp"
 
-#include "plugin-text/CommaLocale.hpp"
+#include "plugin-text/DecimalSeparator.hpp"
 
 #include <string>
 
@@ -50,6 +50,8 @@ static int checkText(const clap_plugin_t* const plugin, const clap_plugin_params
     DAF_ASSERT_EQUAL(textOf(kParamThreshold, -12.5) == "-12.5 dB", true, "a number must be shown with a decimal point");
     DAF_ASSERT_EQUAL(textOf(kParamThreshold, -12.0) == "-12 dB", true, "a whole number must be shown without one");
     DAF_ASSERT_EQUAL(textOf(kParamAttack, 1.0) == "0.3 ms", true, "a list must be shown by its labels");
+    DAF_ASSERT_EQUAL(textOf(kParamRelease, 0.0) == "Auto", true, "a value with a label must be shown by it");
+    DAF_ASSERT_EQUAL(textOf(kParamRelease, 2.5) == "2.5 ms", true, "a value without one must be shown as a number");
     return 0;
 }
 
@@ -72,9 +74,7 @@ int main()
         static_cast<const clap_plugin_params_t*>(plugin->get_extension(plugin, CLAP_EXT_PARAMS));
     DAF_ASSERT_NOT_EQUAL(params, nullptr, "the plugin must have parameters");
 
-    int failed = checkText(plugin, params);
-    if (failed == 0 && setCommaLocale())
-        failed = checkText(plugin, params);
+    const int failed = checkWithDecimalSeparators([plugin, params] { return checkText(plugin, params); });
 
     plugin->destroy(plugin);
     clap_entry.deinit();

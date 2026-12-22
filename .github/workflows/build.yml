@@ -167,7 +167,7 @@ jobs:
         ./build/tests/AUMidiPacketList
         ./build/tests/AUMissingParameters
         ./build/tests/AUMissingParametersLegacy
-        # the last two run on Linux too, but only here is a locale with a decimal comma sure to be installed
+        # the last three run on Linux too, but only here are locales without a decimal point sure to be installed
         ./build/tests/AUHostText
         ./build/tests/CLAPHostText
         ./build/tests/VST3HostText

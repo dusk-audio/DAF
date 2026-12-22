@@ -1793,14 +1793,7 @@ public:
 
         // CLAP has no unit field, so the text carries it. Custom text (returned
         // above) already does.
-        const String& unit(fPlugin.getParameterUnit(param_id));
-        const size_t used = std::strlen(display);
-        if (unit.isNotEmpty() && used + 1 + unit.length() < size)
-        {
-            display[used] = ' ';
-            std::memcpy(display + used + 1, unit.buffer(), unit.length() + 1);
-        }
-
+        append_param_unit(display, fPlugin.getParameterUnit(param_id), size);
         return true;
     }
 
