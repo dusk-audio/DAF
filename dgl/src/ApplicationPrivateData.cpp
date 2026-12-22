@@ -31,7 +31,6 @@
 START_NAMESPACE_DGL
 
 typedef std::list<DGL_NAMESPACE::Window*>::iterator WindowListIterator;
-typedef std::list<DGL_NAMESPACE::Window*>::reverse_iterator WindowListReverseIterator;
 
 static d_ThreadHandle getCurrentThreadHandle() noexcept
 {
@@ -604,10 +603,12 @@ void Application::PrivateData::quit()
         return;
 
    #ifndef DAF_TEST_APPLICATION_CPP
-    for (WindowListReverseIterator rit = windows.rbegin(), rite = windows.rend(); rit != rite; ++rit)
+    // A window can be gone once it is closed, and another one with it.
+    const std::list<DGL_NAMESPACE::Window*> windowsToClose(windows.rbegin(), windows.rend());
+    for (DGL_NAMESPACE::Window* const window : windowsToClose)
     {
-        DGL_NAMESPACE::Window* const window(*rit);
-        window->close();
+        if (std::find(windows.begin(), windows.end(), window) != windows.end())
+            window->close();
     }
    #endif
 }

@@ -556,9 +556,11 @@ static void checkPortal(const char* const busAddress)
     portal.answer({ {}, 0 });
     options.multiple = false;
     options.initialFilter = 1;
+    options.parentHandle = "x11:1a2b";
     choice = finish(fileBrowserCreate(false, 0, 1.0, options));
     request = takeRequest();
     assert(request.options["current_filter"] == compressed && request.options.count("multiple") == 0);
+    assert(request.parentWindow == "x11:1a2b");
     assert(choice.paths.empty() && choice.filter == 1);
 
     // Folders have no filters.
@@ -629,6 +631,34 @@ static void checkPortal(const char* const busAddress)
     choice = finish(fileBrowserCreate(false, 0, 1.0, options));
     assert(takeRequest().options["filters"] == "[('All files', [(0, '*')])]");
     assert((choice.paths == std::vector<std::string>{ folder.path + "notes" }) && choice.filter == 0);
+
+    // Next to another filter, that is up to the one that the user picks.
+    const FileBrowserOptions::Filter waveOrAnything[] = { kSoundFilters[0], anything };
+    options.filters = waveOrAnything;
+    options.numFilters = 2;
+    for (const int picked : { 0, 1 })
+    {
+        portal.answer({ { uri + "Take%203.1" }, picked });
+        choice = finish(fileBrowserCreate(false, 0, 1.0, options));
+        takeRequest();
+        assert((choice.paths == std::vector<std::string>{ folder.path + (picked == 0 ? "Take 3.1.wav" : "Take 3.1") }));
+        assert(choice.filter == picked);
+    }
+
+    // A program in a sandbox can only write to the file that the portal returns.
+    const char* const inSandbox[][2] = {
+        { "/run/user/1000/doc/1a2b3c4d/Take", "/run/user/1000/doc/1a2b3c4d/Take" },
+        { "/run/flatpak/doc/1a2b3c4d/Take", "/run/flatpak/doc/1a2b3c4d/Take" },
+        { "/run/user/1000/other/doc/Take", "/run/user/1000/other/doc/Take.wav" },
+        { "/run/user/1000", "/run/user/1000.wav" },
+    };
+    for (const auto& path : inSandbox)
+    {
+        portal.answer({ { std::string("file://") + path[0] }, 0 });
+        choice = finish(fileBrowserCreate(false, 0, 1.0, options));
+        takeRequest();
+        assert((choice.paths == std::vector<std::string>{ path[1] }) && choice.filter == 0);
+    }
 
     // Filters with the same label are told apart by their patterns, in which only * and ? have a meaning.
     const FileBrowserOptions::Filter twins[] = { { "Take", "*.wav;[1]*.aif" }, { "Take", "*.wav;a\\b.ogg" } };
@@ -705,10 +735,17 @@ static void checkX11Dialog()
     const Choice choice = finish(browser);
     assert((choice.paths == std::vector<std::string>{ folder.path + "b.OGG" }) && choice.filter == 1);
 
-    // The next dialog starts with its filter again, or lists everything if it has none.
-    browser = fileBrowserCreate(false, 0, 1.0, options);
-    assert(browser != nullptr && (listedFiles() == std::vector<std::string>{ "a.wav", "b.OGG" }));
-    fileBrowserClose(browser);
+    // The next dialog starts with its filter again, unless its button is checked, or lists everything if it has none.
+    for (const FileBrowserOptions::ButtonState state : { FileBrowserOptions::kButtonVisibleUnchecked,
+                                                         FileBrowserOptions::kButtonVisibleChecked,
+                                                         FileBrowserOptions::kButtonInvisible })
+    {
+        options.buttons.listAllFiles = state;
+        browser = fileBrowserCreate(false, 0, 1.0, options);
+        assert(browser != nullptr);
+        assert(listedFiles().size() == (state == FileBrowserOptions::kButtonVisibleChecked ? 3 : 2));
+        fileBrowserClose(browser);
+    }
     options.filters = nullptr;
     browser = fileBrowserCreate(false, 0, 1.0, options);
     assert(browser != nullptr && listedFiles().size() == 3);
@@ -762,7 +799,7 @@ int main()
         {
             assert(portal.start(bus.address.c_str()));
             checkX11Dialog();
-            assert(portal.takeRequests().size() == 3);
+            assert(portal.takeRequests().size() == 5);
         }
        #endif
     }

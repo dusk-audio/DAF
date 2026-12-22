@@ -21,6 +21,7 @@
 #include "../ExternalEditorWindow.hpp"
 
 #include <cstdio>
+#include <cstring>
 
 START_NAMESPACE_DGL
 
@@ -887,8 +888,10 @@ bool Window::openFileBrowser(const FileBrowserOptions& options,
                              std::function<void(const FileBrowserResult& result)> callback)
 {
     FileBrowserOptions windowOptions = options;
-    if (windowOptions.parentHandle == nullptr)
-        windowOptions.parentHandle = getPortalParentHandle();
+    // On X11 the dialog finds its parent itself, which for an embedded window is the top-level one around it.
+    const char* const handle = getPortalParentHandle();
+    if (windowOptions.parentHandle == nullptr || std::strcmp(windowOptions.parentHandle, handle) == 0)
+        windowOptions.parentHandle = std::strncmp(handle, "wayland:", 8) == 0 ? handle : nullptr;
     return pData->openFileBrowser(windowOptions, std::move(callback));
 }
 #endif

@@ -82,6 +82,13 @@ public:
         }
 
         pid = fork();
+        if (pid < 0)
+        {
+            for (const int fd : { fds[0], fds[1], test[0], test[1] })
+                close(fd);
+            removeFolder();
+            return false;
+        }
         if (pid == 0)
         {
             close(fds[0]);
@@ -386,7 +393,7 @@ private:
             }
         }
 
-        const std::string token = request.options["handle_token"];
+        const std::string token = request.options.at("handle_token");
         bool answered = false;
         Answer answer;
         {

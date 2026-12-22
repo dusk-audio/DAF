@@ -73,7 +73,8 @@ struct FileBrowserOptions {
     /** Whether the user chooses folders instead of files, when opening */
     bool folders;
 
-    /** Handle of the parent window for xdg-desktop-portal, see Window::getPortalParentHandle() */
+    /** Handle of the parent window for xdg-desktop-portal, see Window::getPortalParentHandle(), or null for the
+        window that opens the dialog */
     const char* parentHandle;
 
    /**
@@ -100,7 +101,7 @@ struct FileBrowserOptions {
 
       /** Constructor for default values */
       Buttons()
-            : listAllFiles(kButtonVisibleChecked),
+            : listAllFiles(kButtonVisibleUnchecked),
               showHidden(kButtonVisibleUnchecked),
               showPlaces(kButtonVisibleChecked) {}
     } buttons;
@@ -148,9 +149,10 @@ struct FileBrowserResult {
   Returns null if the system cannot show a dialog for these options, so that the caller can offer something else.
   Without a portal, the X11 dialog opens a single file and nothing more.
 
-  When saving, a name that fits none of the filters gets the extension of the chosen filter's first pattern. If the
-  user picks another filter, the extension of the one before is replaced. On Windows, a name that only fits another
-  filter gets the extension as well. On macOS, the dialog asks about a name that only fits a pattern such as "*.aif?".
+  When saving, a name that fits none of the filters gets the extension of the chosen filter's first pattern. A filter
+  for all files only counts if the user picks it. If the user picks another filter, the extension of the one before is
+  replaced. On Windows, a name that only fits another filter gets the extension as well. On macOS, the dialog asks about
+  a name that only fits a pattern such as "*.aif?". In a sandbox, the name stays as the portal returns it.
   The dialog asks before the user replaces a file.
 */
 FileBrowserHandle fileBrowserCreate(bool isEmbed,

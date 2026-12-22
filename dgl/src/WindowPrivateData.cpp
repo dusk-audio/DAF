@@ -311,11 +311,12 @@ Window::PrivateData::~PrivateData()
     if (view == nullptr)
         return;
 
+   #ifdef DGL_USE_FILE_BROWSER
+    closeFileBrowser();
+   #endif
+
     if (isEmbed)
     {
-       #ifdef DGL_USE_FILE_BROWSER
-        closeFileBrowser();
-       #endif
        #ifdef DGL_USE_WEB_VIEW
         // An embedded view's hide dispatches a configure on macOS, which resizes the web view.
         if (webViewHandle != nullptr)
@@ -404,6 +405,13 @@ void Window::PrivateData::close()
     if (isEmbed || isClosed)
         return;
 
+   #ifdef DGL_USE_FILE_BROWSER
+    // this Window can go with it, but has to count as closed if that is only up to the callback
+    const auto alive = idleAlive;
+    const FileBrowserCallback callback(closeFileBrowser());
+    if (!*alive || isClosed)
+        return;
+   #endif
     isClosed = true;
     hide();
     appData->oneWindowClosed();
@@ -486,7 +494,11 @@ void Window::PrivateData::hide()
         stopModal();
 
    #ifdef DGL_USE_FILE_BROWSER
+    // this Window can go with it
+    const auto alive = idleAlive;
     closeFileBrowser();
+    if (!*alive)
+        return;
    #endif
 
    #ifdef DGL_USE_WEB_VIEW
@@ -784,15 +796,19 @@ void Window::PrivateData::idleCallback()
         if (!ready) appData->needsTimedIdle = true;
         if (ready)
         {
-            // The paths belong to the dialog. The callback can open another one, or destroy this Window.
-            const std::unique_ptr<FileBrowserData, void(*)(FileBrowserHandle)> browser(fileBrowserHandle, fileBrowserClose);
-            const std::function<void(const FileBrowserResult&)> callback(std::move(fileBrowserCallback));
-            fileBrowserHandle = nullptr;
-            fileBrowserCallback = nullptr;
-            if (callback)
-                callback(fileBrowserGetResult(browser.get()));
-            else
-                self->onFileSelected(fileBrowserGetPath(browser.get()));
+            {
+                // The paths belong to the dialog. The callback can open another one or destroy this Window, which can
+                // also go with it.
+                const std::unique_ptr<FileBrowserData, void(*)(FileBrowserHandle)> browser(fileBrowserHandle,
+                                                                                           fileBrowserClose);
+                FileBrowserCallback callback;
+                callback.swap(fileBrowserCallback);
+                fileBrowserHandle = nullptr;
+                if (callback)
+                    callback(fileBrowserGetResult(browser.get()));
+                else
+                    self->onFileSelected(fileBrowserGetPath(browser.get()));
+            }
             if (!*alive) return;
         }
     }
@@ -847,10 +863,15 @@ bool Window::PrivateData::removeIdleCallback(IdleCallback* const callback)
 // -----------------------------------------------------------------------
 // file browser dialog
 
-bool Window::PrivateData::openFileBrowser(const FileBrowserOptions& options,
-                                          std::function<void(const FileBrowserResult&)> callback)
+bool Window::PrivateData::openFileBrowser(const FileBrowserOptions& options, FileBrowserCallback callback)
 {
+    // This Window can go with the last dialog. On Windows, closing one and making one also let other threads and
+    // programs send it messages. What comes of those can destroy or close it, or open another dialog, which then stays.
+    const auto alive = idleAlive;
+    const uint request = fileBrowserRequest + 1; // what closeFileBrowser() makes it
     closeFileBrowser();
+    if (!*alive || request != fileBrowserRequest)
+        return false;
 
     FileBrowserOptions options2 = options;
 
@@ -859,31 +880,43 @@ bool Window::PrivateData::openFileBrowser(const FileBrowserOptions& options,
 
     options2.className = puglGetViewString(view, PUGL_CLASS_NAME);
 
-    fileBrowserHandle = fileBrowserCreate(isEmbed,
-                                          puglGetNativeView(view),
-                                          autoScaling ? autoScaleFactor : scaleFactor,
-                                          options2
-                                         #ifdef DGL_RUNTIME_BACKEND
-                                          , DGL_VIEW_IS_X11(view)
-                                         #endif
-                                          );
+    const FileBrowserHandle browser = fileBrowserCreate(isEmbed,
+                                                        puglGetNativeView(view),
+                                                        autoScaling ? autoScaleFactor : scaleFactor,
+                                                        options2
+                                                       #ifdef DGL_RUNTIME_BACKEND
+                                                        , DGL_VIEW_IS_X11(view)
+                                                       #endif
+                                                        );
 
-    if (fileBrowserHandle == nullptr)
+    if (browser == nullptr)
         return false;
 
+    if (!*alive || request != fileBrowserRequest)
+    {
+        fileBrowserClose(browser);
+        return false;
+    }
+
+    fileBrowserHandle = browser;
     fileBrowserCallback = std::move(callback);
     appData->needsTimedIdle = true;
     return true;
 }
 
-void Window::PrivateData::closeFileBrowser()
+Window::PrivateData::FileBrowserCallback Window::PrivateData::closeFileBrowser()
 {
-    if (fileBrowserHandle == nullptr)
-        return;
+    FileBrowserCallback callback;
+    callback.swap(fileBrowserCallback);
+    ++fileBrowserRequest;
 
-    fileBrowserClose(fileBrowserHandle);
-    fileBrowserHandle = nullptr;
-    fileBrowserCallback = nullptr;
+    if (const FileBrowserHandle browser = fileBrowserHandle)
+    {
+        fileBrowserHandle = nullptr;
+        fileBrowserClose(browser);
+    }
+
+    return callback;
 }
 #endif // DGL_USE_FILE_BROWSER
 

@@ -20,6 +20,10 @@
 
 #include "tests.hpp"
 
+// The code of a plugin's editor comes first, as in DafUIMain.cpp.
+#ifdef DAF_TEST_STATIC_TARGET_RUNTIME
+# include "daf/src/DafUI.cpp"
+#endif
 #include "daf/src/DafUIInternal.hpp"
 
 #include <type_traits>
@@ -39,7 +43,6 @@ static_assert(std::is_same<decltype(&DAF_NAMESPACE::UIExporter::setWindowEmbedde
               "a static-target host must be able to supply Wayland surface coordinates");
 
 #ifdef DAF_TEST_STATIC_TARGET_RUNTIME
-#include "daf/src/DafUI.cpp"
 #include "dgl/OpenGL.hpp"
 #include "dgl/StandaloneWindow.hpp"
 
@@ -50,6 +53,10 @@ static_assert(std::is_same<decltype(&DAF_NAMESPACE::UIExporter::setWindowEmbedde
 #include <memory>
 #include <string>
 #include <unistd.h>
+
+#ifdef HAVE_DBUS
+# include "StandInPortal.hpp"
+#endif
 
 START_NAMESPACE_DAF
 
@@ -65,6 +72,7 @@ class TestUI : public UI
 {
 public:
     bool useCustomDrawingState = false;
+    std::string selectedFile, changedState;
 
     TestUI() : UI(160, 120)
     {
@@ -80,6 +88,8 @@ public:
 
 protected:
     void parameterChanged(uint32_t, float) override { getWindow().close(); }
+    void stateChanged(const char* key, const char* value) override { changedState = std::string(key) + "=" + value; }
+    void uiFileBrowserSelected(const char* filename) override { selectedFile = filename != nullptr ? filename : "none"; }
     void uiIdle() override { ++uiIdleCalls; }
     void onDisplay() override
     {
@@ -232,6 +242,47 @@ int main()
     DAF_ASSERT_EQUAL(pumpUntil(app, host, [&] {
         return second->getCompletedDisplayCount() > beforeDraw;
     }), true, "sibling must draw after editor destruction");
+
+   #ifdef HAVE_DBUS
+    // The file for a state comes from the dialog for that state, whatever became of it.
+    PrivateSessionBus bus;
+    if (bus.start())
+    {
+        setenv("DBUS_SESSION_BUS_ADDRESS", bus.address.c_str(), 1);
+        StandInFileChooser portal;
+        DAF_ASSERT_EQUAL(portal.start(bus.address.c_str()), true, "the stand-in portal starts");
+
+        std::string chosen;
+        DAF_ASSERT_EQUAL(secondUI->requestStateFile("sample"), true, "a dialog opens for a state");
+        portal.answer({ { "file:///for/callback.wav" }, -1 });
+        DAF_ASSERT_EQUAL(secondUI->openFileBrowser(DAF_NAMESPACE::FileBrowserOptions(),
+                                                   [&](const DAF_NAMESPACE::FileBrowserResult& result) {
+            chosen = result.numPaths != 0 ? result.paths[0] : "none";
+        }), true, "another dialog takes its place");
+        DAF_ASSERT_EQUAL(pumpUntil(app, host, [&] { return ! chosen.empty(); }), true, "the callback has an answer");
+        DAF_ASSERT_EQUAL(chosen == "/for/callback.wav", true, "the callback gets its own answer");
+
+        portal.answer({ { "file:///for/editor.wav" }, -1 });
+        DAF_ASSERT_EQUAL(secondUI->openFileBrowser(), true, "a dialog opens for the editor");
+        DAF_ASSERT_EQUAL(pumpUntil(app, host, [&] { return ! secondUI->selectedFile.empty(); }), true,
+                         "the editor has an answer");
+        DAF_ASSERT_EQUAL(secondUI->selectedFile == "/for/editor.wav" && secondUI->changedState.empty(), true,
+                         "no other answer changes the state");
+
+        portal.answer({ {}, -1 });
+        DAF_ASSERT_EQUAL(secondUI->requestStateFile("sample"), true, "a dialog opens for the state again");
+        unsigned int rounds = 0;
+        pumpUntil(app, host, [&] { return ++rounds == 40; });
+        DAF_ASSERT_EQUAL(secondUI->changedState.empty(), true, "a cancelled dialog leaves the state alone");
+
+        portal.answer({ { "file:///for/state.wav" }, -1 });
+        DAF_ASSERT_EQUAL(secondUI->requestStateFile("sample"), true, "and does not keep the next one from opening");
+        DAF_ASSERT_EQUAL(pumpUntil(app, host, [&] { return ! secondUI->changedState.empty(); }), true,
+                         "the state has an answer");
+        DAF_ASSERT_EQUAL(secondUI->changedState == "sample=/for/state.wav", true, "the state gets its own answer");
+        DAF_ASSERT_EQUAL(secondUI->selectedFile == "/for/editor.wav", true, "the editor hears nothing of it");
+    }
+   #endif
 
     // A host cover darkens everything the editor drew, and lifting it brings the editor's colours back.
     const char* const scratch = std::getenv("TMPDIR");

@@ -183,6 +183,11 @@ struct FileBrowserFilter {
         return false;
     }
 
+    bool matchesAll() const noexcept
+    {
+        return std::find(patterns.begin(), patterns.end(), "*") != patterns.end();
+    }
+
     // What a pattern such as "*.wav" asks a name to end with, or nothing for any other pattern
     static std::string extensionOf(const std::string& pattern)
     {
@@ -741,13 +746,14 @@ struct FileBrowserData {
 #endif
     }
 
-    // The filter that a file name goes with, which is the chosen one if it can be, or -1
+    // The filter that a file name goes with, which is the chosen one if it can be, or -1. Every name fits a filter
+    // for all files, so that one has to be chosen.
     int filterOf(const std::string& name) const noexcept
     {
         if (filter < 0 || filters[static_cast<size_t>(filter)].matches(name))
             return filter;
         for (size_t i = 0; i < filters.size(); ++i)
-            if (filters[i].matches(name))
+            if (filters[i].matches(name) && ! filters[i].matchesAll())
                 return static_cast<int>(i);
         return -1;
     }
@@ -1088,6 +1094,15 @@ static void readPortalResponse(FileBrowserData& browser, DBusMessage* const msg)
     }
 }
 
+// Where a program in a sandbox gets the file that the user chose, /run/user/UID/doc/ID/NAME or /run/flatpak/doc/ID/NAME.
+// A file of any other name does not reach the user.
+static bool isInDocumentStore(const std::string& path) noexcept
+{
+    if (path.compare(0, 10, "/run/user/") == 0)
+        return path.compare(std::min(path.find('/', 10), path.size()), 5, "/doc/") == 0;
+    return path.compare(0, 17, "/run/flatpak/doc/") == 0;
+}
+
 // The portal asks before it replaces a file, but knows nothing of the extension that a name still needs.
 // If there is such a file, show the dialog again with the full name for the user to decide.
 static void takePortalResponse(FileBrowserData& browser, DBusMessage* const msg)
@@ -1095,7 +1110,7 @@ static void takePortalResponse(FileBrowserData& browser, DBusMessage* const msg)
     const int firstFilter = browser.filter;
     readPortalResponse(browser, msg);
 
-    if (browser.saving && !browser.paths.empty() && browser.filter >= 0)
+    if (browser.saving && !browser.paths.empty() && browser.filter >= 0 && !isInDocumentStore(browser.paths.front()))
     {
         std::string& path = browser.paths.front();
         const size_t nameStart = path.rfind('/') + 1;
@@ -1393,7 +1408,7 @@ FileBrowserHandle fileBrowserCreate(const bool isEmbed,
 #endif
 
 #ifdef DAF_OS_WASM
-    if (options.saving)
+    if (handle->saving)
     {
         DAF_SAFE_ASSERT_RETURN(!handle->defaultName.empty(), nullptr);
 
@@ -1449,9 +1464,9 @@ FileBrowserHandle fileBrowserCreate(const bool isEmbed,
 #endif
 
 #ifdef HAVE_DBUS
-    // On Wayland the parent is a handle that the window has asked the compositor for. An X11 window is known by
-    // its number, and only a top-level one can be a parent.
-    if (options.parentHandle != nullptr && std::strncmp(options.parentHandle, "wayland:", 8) == 0)
+    // A Wayland window only has the handle that its owner asked the compositor for. An X11 window is known by its
+    // number, and only a top-level one can be a parent.
+    if (options.parentHandle != nullptr && options.parentHandle[0] != '\0')
         handle->portalParent = options.parentHandle;
    #ifdef HAVE_X11
     else if (x11ParentWindow != 0)
@@ -1496,10 +1511,10 @@ FileBrowserHandle fileBrowserCreate(const bool isEmbed,
     x_fib_cfg_buttons(1, button1);
     x_fib_cfg_buttons(2, button2);
 
-    // the filter applies at first, and the button turns it off
+    // libsofd is told whether the filter applies, not whether all files are listed
     x11Filters = &handle->filters;
     x_fib_cfg_filter_callback(handle->filters.empty() ? nullptr : x11ListsFile);
-    x_fib_cfg_buttons(3, 1);
+    x_fib_cfg_buttons(3, options.buttons.listAllFiles == FileBrowserOptions::kButtonVisibleChecked ? 0 : 1);
     if (options.buttons.listAllFiles == FileBrowserOptions::kButtonInvisible)
         x_fib_cfg_buttons(3, -1);
 
