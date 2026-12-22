@@ -52,6 +52,79 @@ puglX11Intersect(const DGL_NAMESPACE::PuglDisplayInfo::Rectangle& rect,
     return {x, y, static_cast<int>(right - x), static_cast<int>(bottom - y)};
 }
 
+#if defined(HAVE_XRANDR) && defined(X_RRGetScreenResourcesCurrent)
+using PuglX11ScreenResources = std::unique_ptr<XRRScreenResources, decltype(&XRRFreeScreenResources)>;
+using PuglX11Crtc = std::unique_ptr<XRRCrtcInfo, decltype(&XRRFreeCrtcInfo)>;
+
+/// How often a mode shows a new picture, or zero when it has no usable timings.
+static double puglX11ModeRefreshRate(const XRRModeInfo& mode)
+{
+    const double lines = mode.vTotal * (mode.modeFlags & RR_DoubleScan ? 2.0 : 1.0)
+                                     / (mode.modeFlags & RR_Interlace ? 2.0 : 1.0);
+    const double pixels = mode.hTotal * lines;
+    const double rate = pixels > 0.0 ? mode.dotClock / pixels : 0.0;
+    return rate >= 1.0 && rate <= 1000.0 ? rate : 0.0;
+}
+
+/// A CRTC that is scanning out part of the screen, or null.
+static PuglX11Crtc puglX11ActiveCrtc(Display* const display, XRRScreenResources* const resources, const RRCrtc id)
+{
+    PuglX11Crtc crtc(XRRGetCrtcInfo(display, resources, id), XRRFreeCrtcInfo);
+    if (crtc && (crtc->mode == None || crtc->width == 0 || crtc->height == 0 ||
+                 crtc->width > INT_MAX || crtc->height > INT_MAX))
+        crtc.reset();
+    return crtc;
+}
+#endif
+
+/// The refresh rate of the display with most of the window, or zero when the server reports none.
+static double puglX11RefreshRate(const PuglWorldInternals* const impl, const Window window,
+                                 const XWindowAttributes& attrs)
+{
+   #if defined(HAVE_XRANDR) && defined(X_RRGetScreenResourcesCurrent)
+    int x = 0, y = 0;
+    Window child = None;
+    if (!puglX11HasRandRVersion(impl, 3) ||
+        !XTranslateCoordinates(impl->display, window, attrs.root, 0, 0, &x, &y, &child))
+        return 0.0;
+
+    const PuglX11ScreenResources resources(XRRGetScreenResourcesCurrent(impl->display, attrs.root),
+                                           XRRFreeScreenResources);
+    if (!resources)
+        return 0.0;
+
+    RRMode shown = None;
+    int64_t largest = 0;
+    for (int i = 0; i < resources->ncrtc; ++i)
+    {
+        const PuglX11Crtc crtc = puglX11ActiveCrtc(impl->display, resources.get(), resources->crtcs[i]);
+        if (!crtc)
+            continue;
+
+        const DGL_NAMESPACE::PuglDisplayInfo::Rectangle overlap = puglX11Intersect(
+            {x, y, attrs.width, attrs.height},
+            {crtc->x, crtc->y, static_cast<int>(crtc->width), static_cast<int>(crtc->height)});
+        const int64_t area = int64_t(overlap.width) * overlap.height;
+        if (area > largest)
+        {
+            largest = area;
+            shown = crtc->mode;
+        }
+    }
+
+    for (int i = 0; i < resources->nmode; ++i)
+    {
+        if (resources->modes[i].id == shown)
+            return puglX11ModeRefreshRate(resources->modes[i]);
+    }
+   #else
+    (void)impl;
+    (void)window;
+    (void)attrs;
+   #endif
+    return 0.0;
+}
+
 #ifdef HAVE_XRANDR
 static std::vector<DGL_NAMESPACE::PuglDisplayInfo> puglX11RandRDisplays(const PuglWorldInternals* const impl,
                                                                       const Window root)
@@ -87,17 +160,14 @@ static std::vector<DGL_NAMESPACE::PuglDisplayInfo> puglX11RandRDisplays(const Pu
     if (displays.empty() && puglX11HasRandRVersion(impl, 3))
     {
         // RandR before 1.5 has no monitor objects. Use the active scanout rectangles without re-probing outputs.
-        const std::unique_ptr<XRRScreenResources, decltype(&XRRFreeScreenResources)> resources(
-            XRRGetScreenResourcesCurrent(display, root), XRRFreeScreenResources);
+        const PuglX11ScreenResources resources(XRRGetScreenResourcesCurrent(display, root), XRRFreeScreenResources);
         if (resources)
         {
             const RROutput primary = XRRGetOutputPrimary(display, root);
             for (int i = 0; i < resources->ncrtc; ++i)
             {
-                const std::unique_ptr<XRRCrtcInfo, decltype(&XRRFreeCrtcInfo)> crtc(
-                    XRRGetCrtcInfo(display, resources.get(), resources->crtcs[i]), XRRFreeCrtcInfo);
-                if (!crtc || crtc->mode == None || crtc->width == 0 || crtc->height == 0 ||
-                    crtc->width > INT_MAX || crtc->height > INT_MAX)
+                const PuglX11Crtc crtc = puglX11ActiveCrtc(display, resources.get(), resources->crtcs[i]);
+                if (!crtc)
                     continue;
 
                 DGL_NAMESPACE::PuglDisplayInfo info;

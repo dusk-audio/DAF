@@ -555,9 +555,33 @@ puglX11FrameVisible(const PuglInternals* const impl)
          !impl->frameObscured;
 }
 
-#if defined(DGL_OPENGL) && defined(GLX_OML_sync_control)
+// Paces callbacks when the server does not report the display's refresh rate
+#define PUGL_X11_DEFAULT_FRAME_RATE 60.0
+
+static double
+puglX11RefreshRate(const PuglWorldInternals* impl, Window window, const XWindowAttributes& attrs);
+
+#if defined(DGL_OPENGL) && defined(GLX_OML_sync_control) && defined(GLX_SGI_video_sync)
 static GLXContext puglX11GlContext(const PuglView* view);
 #endif
+
+static PuglX11FrameClock
+puglX11ChooseFrameClock(const PuglView* const view)
+{
+#if defined(DGL_OPENGL) && defined(GLX_OML_sync_control) && defined(GLX_SGI_video_sync)
+  const char* const extensions = puglX11GlContext(view)
+    ? glXQueryExtensionsString(view->world->impl->display, view->impl->screen) : NULL;
+  if (extensions && strstr(extensions, "GLX_OML_sync_control")) {
+    return PUGL_X11_FRAME_SYNC_CONTROL;
+  }
+  if (extensions && strstr(extensions, "GLX_SGI_video_sync")) {
+    return PUGL_X11_FRAME_VIDEO_SYNC;
+  }
+#else
+  (void)view;
+#endif
+  return PUGL_X11_FRAME_TIMER;
+}
 
 static bool
 puglPlatformSetFrameCallback(PuglView* const view, const bool enabled)
@@ -566,47 +590,55 @@ puglPlatformSetFrameCallback(PuglView* const view, const bool enabled)
   if (impl->frameRequested == enabled) {
     return true;
   }
-  if (enabled) {
-#if defined(DGL_OPENGL) && defined(GLX_OML_sync_control)
-    const char* const extensions =
-      glXQueryExtensionsString(view->world->impl->display, impl->screen);
-    if (!extensions || !strstr(extensions, "GLX_OML_sync_control") || !puglX11GlContext(view)) {
-      return false;
-    }
-#else
-    return false;
-#endif
-  }
 
+  if (enabled) {
+    impl->frameClock = puglX11ChooseFrameClock(view);
+  }
   impl->frameRequested = enabled;
+  impl->frameViewable = false;
   impl->frameSequenceKnown = false;
+  impl->frameFailures = 0U;
   impl->frameProbeTime = 0.0;
-  impl->frameRateProbeTime = 0.0;
+  impl->frameDisplayProbeTime = 0.0;
   impl->frameRate = 0.0;
   return true;
 }
 
-static bool
-puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
+/// Look up what the callbacks depend on that can change without an event for the view
+static void
+puglX11ProbeFrameDisplay(PuglView* const view, const double now)
 {
-#if defined(DGL_OPENGL) && defined(GLX_OML_sync_control)
-  PuglInternals* const impl = view->impl;
-  if (!puglX11FrameVisible(impl)) {
-    impl->frameSequenceKnown = false;
-    return false;
-  }
+  PuglInternals* const impl    = view->impl;
+  Display* const       display = view->world->impl->display;
+  XWindowAttributes    attrs   = PUGL_INIT_STRUCT;
 
-  const double now = puglGetTime(view->world);
-  if (now < impl->frameProbeTime) {
-    return false;
-  }
+  PuglX11ErrorTrap trap;
+  puglX11BeginErrorTrap(&trap, display);
+  // An embedded view stays mapped while its host hides or iconifies the window around it.
+  impl->frameViewable = XGetWindowAttributes(display, impl->win, &attrs) &&
+                        attrs.map_state == IsViewable;
+  impl->frameRate = impl->frameViewable
+                      ? puglX11RefreshRate(view->world->impl, impl->win, attrs) : 0.0;
+  puglX11EndErrorTrap(&trap);
 
+  impl->frameDisplayProbeTime = now + (impl->frameViewable ? 1.0 : 0.25);
+}
+
+#if defined(DGL_OPENGL) && defined(GLX_OML_sync_control) && defined(GLX_SGI_video_sync)
+/// Read the display's frame counter through the view's context, which need not be current
+static bool
+puglX11ReadFrameCounter(PuglView* const view, int64_t& counter)
+{
   static const auto getSyncValues =
     (PFNGLXGETSYNCVALUESOMLPROC)glXGetProcAddress((const GLubyte*)"glXGetSyncValuesOML");
   static const auto getMscRate =
     (PFNGLXGETMSCRATEOMLPROC)glXGetProcAddress((const GLubyte*)"glXGetMscRateOML");
-  Display* const display = view->world->impl->display;
-  const GLXContext context = puglX11GlContext(view);
+  static const auto getVideoSync =
+    (PFNGLXGETVIDEOSYNCSGIPROC)glXGetProcAddress((const GLubyte*)"glXGetVideoSyncSGI");
+
+  PuglInternals* const impl    = view->impl;
+  Display* const       display = view->world->impl->display;
+  const GLXContext     context = puglX11GlContext(view);
   if (!context) {
     return false;
   }
@@ -618,42 +650,110 @@ puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
   const bool switchContext = previousContext != context || previousDisplay != display ||
                              previousDraw != impl->win || previousRead != impl->win;
 
-  // A wait for MSC would block native event dispatch. Probe at most twice per refresh and
-  // signal only a real counter advance. An unknown rate still never creates timer-only ticks.
-  int64_t ust = 0, msc = 0, sbc = 0;
   PuglX11ErrorTrap trap;
   puglX11BeginErrorTrap(&trap, display);
   const bool bound = !switchContext || glXMakeContextCurrent(display, impl->win, impl->win, context);
-  const bool sampled = bound && getSyncValues && getSyncValues(display, impl->win, &ust, &msc, &sbc);
-  if (sampled && now >= impl->frameRateProbeTime) {
+  bool sampled = false;
+  if (bound && impl->frameClock == PUGL_X11_FRAME_SYNC_CONTROL) {
+    int64_t ust = 0, msc = 0, sbc = 0;
+    sampled = getSyncValues && getSyncValues(display, impl->win, &ust, &msc, &sbc);
+    counter = msc;
+
+    // Drivers answer for the screen's first display, so RandR's rate for the view's own is better.
     int32_t numerator = 0, denominator = 0;
-    impl->frameRate = getMscRate && getMscRate(display, impl->win, &numerator, &denominator) &&
-                          numerator > 0 && denominator > 0
-                        ? (double)numerator / denominator : 0.0;
-    impl->frameRateProbeTime = now + 1.0;
+    if (sampled && impl->frameRate <= 0.0 && getMscRate &&
+        getMscRate(display, impl->win, &numerator, &denominator) && numerator > 0 && denominator > 0) {
+      impl->frameRate = (double)numerator / denominator;
+    }
+  } else if (bound) {
+    unsigned count = 0U;
+    sampled = getVideoSync && getVideoSync(&count) == 0;
+    counter = count;
   }
   const bool restored = !switchContext || !bound ||
     (previousContext ? glXMakeContextCurrent(previousDisplay, previousDraw, previousRead, previousContext)
                      : glXMakeContextCurrent(display, None, None, NULL));
-  const bool failed = puglX11EndErrorTrap(&trap, false) || !sampled || !restored;
-  impl->frameProbeTime = now + (failed ? 0.25 : 0.5 / MAX(60.0, impl->frameRate));
-  if (failed) {
+  return !puglX11EndErrorTrap(&trap, false) && sampled && restored;
+}
+
+static bool
+puglX11TakeCounterFrame(PuglView* const view, const double now, double& time)
+{
+  // A driver that fails this often in a row has no counter to follow after all.
+  static const unsigned maxFailures = 4U;
+
+  PuglInternals* const impl = view->impl;
+  int64_t counter = 0;
+  if (!puglX11ReadFrameCounter(view, counter)) {
+    impl->frameSequenceKnown = false;
+    impl->frameProbeTime = now + 0.25;
+    if (++impl->frameFailures >= maxFailures) {
+      impl->frameClock = PUGL_X11_FRAME_TIMER;
+    }
+    return false;
+  }
+
+  // Waiting for the counter would block native event dispatch. Probe at most twice per refresh and
+  // signal only a real advance. An unknown rate still never creates timer-only ticks here.
+  const bool ready = impl->frameSequenceKnown && counter > impl->frameSequence;
+  impl->frameFailures = 0U;
+  impl->frameSequence = counter;
+  impl->frameSequenceKnown = true;
+  impl->frameProbeTime = now + 0.5 / MAX(PUGL_X11_DEFAULT_FRAME_RATE, impl->frameRate);
+  time = now;
+  return ready;
+}
+#endif
+
+/// Take the timer's most recent tick, skipping those that have already been missed
+static bool
+puglX11TakeTimerFrame(PuglInternals* const impl, const double now, double& time)
+{
+  const double period = 1.0 / (impl->frameRate > 0.0 ? impl->frameRate : PUGL_X11_DEFAULT_FRAME_RATE);
+  if (!impl->frameSequenceKnown) {
+    impl->frameSequenceKnown = true;
+    impl->frameProbeTime = now + period;
+    return false;
+  }
+
+  // Later ticks keep to the same schedule, however late this one is taken.
+  time = impl->frameProbeTime + floor((now - impl->frameProbeTime) / period) * period;
+  impl->frameProbeTime = time + period;
+  return true;
+}
+
+static bool
+puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
+{
+  PuglInternals* const impl = view->impl;
+  if (!puglX11FrameVisible(impl)) {
     impl->frameSequenceKnown = false;
     return false;
   }
 
-  const bool ready = impl->frameSequenceKnown && msc > impl->frameSequence;
-  impl->frameSequence = msc;
-  impl->frameSequenceKnown = true;
-  time = now;
+  const double now = puglGetTime(view->world);
+  if (now < impl->frameProbeTime) {
+    return false;
+  }
+
+  if (now >= impl->frameDisplayProbeTime) {
+    puglX11ProbeFrameDisplay(view, now);
+  }
+  if (!impl->frameViewable) {
+    impl->frameSequenceKnown = false;
+    impl->frameProbeTime = impl->frameDisplayProbeTime;
+    return false;
+  }
+
+#if defined(DGL_OPENGL) && defined(GLX_OML_sync_control) && defined(GLX_SGI_video_sync)
+  const bool ready = impl->frameClock == PUGL_X11_FRAME_TIMER
+                       ? puglX11TakeTimerFrame(impl, now, time)
+                       : puglX11TakeCounterFrame(view, now, time);
+#else
+  const bool ready = puglX11TakeTimerFrame(impl, now, time);
+#endif
   refreshRate = impl->frameRate;
   return ready;
-#else
-  (void)view;
-  (void)time;
-  (void)refreshRate;
-  return false;
-#endif
 }
 
 static double
@@ -1886,6 +1986,10 @@ translateEvent(PuglView* const view, XEvent xevent,
     break;
   case VisibilityNotify:
     view->impl->frameObscured = xevent.xvisibility.state == VisibilityFullyObscured;
+    if (!view->impl->frameViewable) {
+      // An ancestor of the view may just have been shown again.
+      view->impl->frameProbeTime = view->impl->frameDisplayProbeTime = 0.0;
+    }
     event = getCurrentConfiguration(view, &xevent);
     break;
   case MapNotify:

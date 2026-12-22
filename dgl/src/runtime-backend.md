@@ -266,7 +266,7 @@ fails the test rather than turn it into a check that nothing opens.
   `headless-wayland.sh` also gives Weston's output, a Wayland window has to follow that output to
   scale N, and an X11 window to keep the X server's.
 
-`tests/Wayland.cpp` and `tests/X11Focus.cpp` drive each backend's half of a `both` build directly.
+`tests/Wayland.cpp`, `tests/X11Focus.cpp` and `tests/X11Frames.cpp` drive each backend's half of a `both` build directly.
 `tests/WaylandDrop.cpp` uses a socket-pair compositor for file drops and activation: launcher-token
 ownership, source/target separation, input serials, asynchronous replies, one-use grants, mapping
 order, and cancellation at hide/destruction. These protocol checks do not prove that a real
@@ -300,7 +300,7 @@ wherever Weston runs, and be refused at `create()` under Xvfb alone.
 `XDG_RUNTIME_DIR`. CI uses it for Wayland alone and, under `xvfb-run`, for both servers at once:
 
     env -u DISPLAY LIBGL_ALWAYS_SOFTWARE=1 \
-        tests/headless-wayland.sh make -C tests run DGL_BACKEND=both SKIP_UNIT_TESTS="X11Drop X11Focus"
+        tests/headless-wayland.sh make -C tests run DGL_BACKEND=both SKIP_UNIT_TESTS="X11Drop X11Focus X11Frames"
     xvfb-run -a tests/headless-wayland.sh build/tests/RuntimeBackend
 
 `build.yml` runs the `both` suite under Xvfb alone. `wayland.yml` runs it under Weston alone, runs

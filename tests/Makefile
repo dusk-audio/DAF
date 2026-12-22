@@ -252,6 +252,11 @@ ifeq ($(LINUX),true)
 ifeq ($(HAVE_X11),true)
 UNIT_TESTS   += X11Drop
 UNIT_TESTS   += X11Focus
+UNIT_TESTS   += X11Frames
+ifeq ($(HAVE_OPENGL),true)
+../build/tests/X11Frames.cpp.o: BUILD_CXX_FLAGS += $(OPENGL_FLAGS) -DDGL_OPENGL
+../build/tests/X11Frames$(APP_EXT): LINK_FLAGS += $(OPENGL_LIBS)
+endif
 ifneq ($(DGL_BACKEND_WAYLAND),true)
 ifeq ($(HAVE_OPENGL),true)
 UNIT_TESTS   += WindowState.opengl
@@ -260,7 +265,7 @@ endif
 endif
 endif
 
-# leaves out tests the environment cannot run, e.g. SKIP_UNIT_TESTS="X11Drop X11Focus" under a Wayland compositor
+# leaves out tests the environment cannot run, e.g. SKIP_UNIT_TESTS="X11Drop X11Focus X11Frames" under a Wayland compositor
 # with no X server (see headless-wayland.sh)
 UNIT_TESTS    := $(filter-out $(SKIP_UNIT_TESTS),$(UNIT_TESTS))
 
