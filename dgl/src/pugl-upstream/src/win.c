@@ -2111,6 +2111,13 @@ private:
   unsigned compositionFailures_ = 0;
 };
 
+static bool
+puglWinIsCloaked(const HWND window)
+{
+  DWORD cloaked = 0;
+  return SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked;
+}
+
 // Works out whether anything of a view can be seen. No message tells a window what covers it, or
 // that its desktop has cloaked it, so the worker has to look. Used on that thread only.
 class PuglWinCoverage {
@@ -2144,7 +2151,7 @@ public:
     if (!root_ || !visible_ || !other_ || !GetWindowRect(view, &bounds)) {
       return false;
     }
-    if (isCloaked(root_)) {
+    if (puglWinIsCloaked(root_)) {
       return true;
     }
 
@@ -2167,12 +2174,6 @@ public:
   }
 
 private:
-  static bool isCloaked(const HWND window)
-  {
-    DWORD cloaked = 0;
-    return SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked;
-  }
-
   static BOOL CALLBACK
   addDisplay(HMONITOR, HDC, RECT* const bounds, const LPARAM data)
   {
@@ -2203,7 +2204,7 @@ private:
   /// frame too many costs less than a view that stands still in plain sight.
   bool getOpaqueBounds(const HWND window, RECT& bounds) const
   {
-    if (!IsWindowVisible(window) || IsIconic(window) || isCloaked(window)) {
+    if (!IsWindowVisible(window) || IsIconic(window) || puglWinIsCloaked(window)) {
       return false;
     }
 
@@ -2223,21 +2224,16 @@ private:
 
     RECT      shape;
     const int region = GetWindowRgnBox(window, &shape);
+    if (region == ERROR) {
+      // The window rectangle can include borders for resizing that are not drawn, which only DWM knows.
+      return physical_ && SUCCEEDED(DwmGetWindowAttribute(
+                            window, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds)));
+    }
     if (region == COMPLEXREGION || !GetWindowRect(window, &bounds)) {
       return false;
     }
-    if (region != ERROR) {
-      OffsetRect(&shape, bounds.left, bounds.top);
-      return IntersectRect(&bounds, &bounds, &shape);
-    }
-
-    // The window rectangle includes borders for resizing that are not drawn.
-    RECT frame;
-    if (physical_ && SUCCEEDED(DwmGetWindowAttribute(
-                       window, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame)))) {
-      bounds = frame;
-    }
-    return true;
+    OffsetRect(&shape, bounds.left, bounds.top);
+    return IntersectRect(&bounds, &bounds, &shape);
   }
 
   const HRGN visible_;
@@ -2302,6 +2298,7 @@ puglWinRunFrameClock(PuglWinFrameClock* const clock)
       if (hidden) {
         source.pause();
         lock.lock();
+        clock->time = 0.0;
         clock->changed.wait_for(lock, std::chrono::milliseconds(100), [clock, generation] {
           return clock->stop || generation != clock->visibilityGeneration;
         });
@@ -2392,7 +2389,8 @@ puglPlatformTakeFrame(PuglView* const view, double& time, double& refreshRate)
   time = clock->time;
   refreshRate = clock->rate;
   clock->time = 0.0;
-  return time != 0.0;
+  // The worker takes a moment to notice a cloak, and has to go on to notice its end.
+  return time != 0.0 && !puglWinIsCloaked(root);
 }
 
 static void

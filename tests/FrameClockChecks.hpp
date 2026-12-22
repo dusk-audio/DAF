@@ -18,6 +18,7 @@
 
 #ifdef _WIN32
 # include <windows.h>
+# include <dwmapi.h>
 #endif
 
 // Whether the frames of about a second come at the rate that is reported with them.
@@ -64,7 +65,11 @@ static bool measureFrameCadence(DGL_NAMESPACE::Application& app)
     if (refreshRate > 0.0)
         return std::abs(measured - refreshRate) <= refreshRate * 0.30;
 
-    // Only a display that is not real should have no refresh rate, Xvfb's for one. Frames then come at 60 Hz, or
+    // A Wayland window has no single rate while it is on displays that differ, and can get the frames of either.
+    if (app.getWindowSystem() == DGL_NAMESPACE::Application::kWindowSystemWayland)
+        return true;
+
+    // Otherwise only a display that is not real should have none, Xvfb's for one. Frames then come at 60 Hz, or
     // more often if the driver can still count those of a faster display.
    #if !defined(_WIN32)
     assert(app.getWindowSystem() == DGL_NAMESPACE::Application::kWindowSystemX11);
@@ -82,8 +87,8 @@ static void checkFrameCadence(DGL_NAMESPACE::Application& app)
 }
 
 #ifdef _WIN32
-// A window that another one hides entirely gets no frames, and nobody tells it when that ends: the
-// callbacks have to come back by themselves, to an event loop that is asleep.
+// A window that another one hides entirely, or its desktop, gets no frames, and nobody tells it when that ends:
+// the callbacks have to come back by themselves, to an event loop that is asleep.
 static void checkCoveredWindow(DGL_NAMESPACE::Application& app)
 {
     using Clock = std::chrono::steady_clock;
@@ -124,6 +129,15 @@ static void checkCoveredWindow(DGL_NAMESPACE::Application& app)
         return frames != before;
     };
     assert(framesWithin(seconds(3)));
+
+    const auto cloak = [hwnd](const BOOL cloaked) {
+        return SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloaked, sizeof(cloaked)));
+    };
+    assert(cloak(TRUE));
+    assert(!framesWithin(milliseconds(500)));
+    assert(cloak(FALSE));
+    assert(framesWithin(seconds(3)));
+
     // Without a rate from the display, it takes a while to measure one.
     const auto measuredBy = Clock::now() + milliseconds(700);
     while (Clock::now() < measuredBy)
@@ -156,12 +170,9 @@ static void checkCoveredWindow(DGL_NAMESPACE::Application& app)
     while (!covered)
         std::this_thread::sleep_for(milliseconds(1));
 
-    const auto deadline = Clock::now() + seconds(3);
-    bool stopped = false;
-    while (!stopped && Clock::now() < deadline)
-        stopped = !framesWithin(milliseconds(300));
-    // Frames that only come more slowly do not stop.
-    stopped = stopped && !framesWithin(milliseconds(700));
+    // A busy loop leaves a frame waiting, which goes as well once the cover is noticed.
+    std::this_thread::sleep_for(seconds(1));
+    const bool stopped = !framesWithin(seconds(1));
 
     const auto watchdog = app.addTimer(4000, [&] { app.quit(); });
     uncover = true;
@@ -179,6 +190,12 @@ static void checkCoveredWindow(DGL_NAMESPACE::Application& app)
 
 static void checkFrameCallbacks(DGL_NAMESPACE::Application& app)
 {
+   #if !defined(DGL_CAIRO) && !defined(DGL_OPENGL)
+    // A compositor times the frames of a window that shows something, which a window that draws nothing never does.
+    if (app.getWindowSystem() == DGL_NAMESPACE::Application::kWindowSystemWayland)
+        return;
+   #endif
+
     checkFrameCadence(app);
 
     using Clock = std::chrono::steady_clock;

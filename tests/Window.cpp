@@ -546,14 +546,19 @@ int main()
             DAF_ASSERT_EQUAL(restoredBounds == bounds, true, "fullscreen geometry leaves the normal bounds intact");
         }
 
-        // Zooming on macOS is animated: a live resize that ends in the maximized state.
+        // Zooming on macOS is animated: a live resize that ends in the maximized state. A Wayland window can get there
+        // from a resize by the user as well, without having heard of its end.
         win.reportGeometry(DAF_NAMESPACE::PluginWindow::kNormal, 300, 200);
         win.reportGeometry(DAF_NAMESPACE::PluginWindow::kLiveResize, 304, 202);
         DAF_ASSERT_EQUAL(win.getRestoredSize(restoredSize), true, "the normal size is available during a live resize");
         DAF_ASSERT_EQUAL(restoredSize == Size<uint>(304, 202), true, "the normal size follows a live resize");
         win.reportGeometry(DAF_NAMESPACE::PluginWindow::kMaximized, 1024, 768);
         DAF_ASSERT_EQUAL(win.getRestoredSize(restoredSize), true, "the normal size is available while maximized");
+       #ifdef DAF_OS_MAC
         DAF_ASSERT_EQUAL(restoredSize == Size<uint>(300, 200), true, "steps of an animated zoom are not restored");
+       #else
+        DAF_ASSERT_EQUAL(restoredSize == Size<uint>(304, 202), true, "the last normal size before maximizing is restored");
+       #endif
         win.reportGeometry(DAF_NAMESPACE::PluginWindow::kLiveResize, 320, 220);
         win.reportGeometry(DAF_NAMESPACE::PluginWindow::kNormal, 320, 220);
         win.reportGeometry(DAF_NAMESPACE::PluginWindow::kMaximized, 1024, 768);
@@ -948,11 +953,7 @@ int main()
 
     {
         Application app(true);
-       #if !defined(DGL_CAIRO) && !defined(DGL_OPENGL)
-        // A compositor times the frames of a window that shows something, which a window that draws nothing never does.
-        if (app.getWindowSystem() != Application::kWindowSystemWayland)
-       #endif
-            checkFrameCallbacks(app);
+        checkFrameCallbacks(app);
     }
 
     // TODO
