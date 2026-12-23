@@ -313,6 +313,9 @@ struct Window::PrivateData : IdleCallback {
         Returns false, doing nothing, if the factor is unchanged. */
     bool setScaleFactor(double scaleFactor);
 
+    /** Call onScaleFactorChanged for a change that the windowing system has made. The callback can delete the Window. */
+    void reportScaleChange();
+
     const GraphicsContext& getGraphicsContext() const noexcept;
 
     // idle callback stuff
