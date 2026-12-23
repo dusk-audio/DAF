@@ -1089,6 +1089,9 @@ public:
                 std::memset(info, 0, sizeof(*info));
 
                 const ParameterRanges& ranges(fPlugin.getParameterRanges(inElement));
+                // hosts show the unit after a text too: one that the text has in it is not reported
+                const bool valuesHaveStrings = fPlugin.hasCustomParameterText(inElement)
+                                            || fPlugin.getParameterEnumValues(inElement).count != 0;
 
                 info->flags = kAudioUnitParameterFlag_IsHighResolution
                             | kAudioUnitParameterFlag_IsReadable
@@ -1124,7 +1127,7 @@ public:
                         info->unit = kAudioUnitParameterUnit_Boolean;
                     else if (hints & kParameterIsInteger)
                         info->unit = kAudioUnitParameterUnit_Indexed;
-                    else if (fPlugin.hasCustomParameterText(inElement)) // which has the unit in it
+                    else if (valuesHaveStrings)
                         info->unit = kAudioUnitParameterUnit_Generic;
                     else
                         setParameterUnit(*info, fPlugin.getParameterUnit(inElement));
@@ -1134,7 +1137,7 @@ public:
                     info->cfNameString = CFStringCreateWithCString(nullptr, name, kCFStringEncodingUTF8);
                 }
 
-                if (fPlugin.hasCustomParameterText(inElement) || fPlugin.getParameterEnumValues(inElement).count != 0)
+                if (valuesHaveStrings)
                     info->flags |= kAudioUnitParameterFlag_ValuesHaveStrings;
 
                 info->minValue = ranges.min;

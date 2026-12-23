@@ -166,6 +166,8 @@ int main()
         DAF_ASSERT_EQUAL(threshold.info.maxValue, 20.0f, "the range must be the parameter's");
         DAF_ASSERT_EQUAL(release.valuesHaveStrings() && factor.valuesHaveStrings(), true,
                          "a parameter with a label for some values must say that its values have names");
+        DAF_ASSERT_EQUAL(release.info.unit, static_cast<AudioUnitParameterUnit>(kAudioUnitParameterUnit_Generic),
+                         "a unit that the texts of the values have in them must not be reported again");
         CFArrayRef strings = nullptr;
         DAF_ASSERT_NOT_EQUAL(getValueStrings(unit, kParamVoices, strings), noErr,
                              "an integer without labels must have no list of names");
