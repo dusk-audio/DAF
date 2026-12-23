@@ -73,11 +73,26 @@ typedef struct {
   PuglBlob      data;
 } PuglX11Clipboard;
 
+/// A key event that an input method took, and can hand back
+typedef struct {
+  int          type;
+  unsigned     keycode;
+  Time         time;
+  bool         repeat;
+  bool         dispatched; ///< Whether the view had it all the same
+} PuglX11FilteredKey;
+
 struct PuglWorldInternalsImpl {
   Display*     display;
   int          wakeFds[2];
   PuglX11Atoms atoms;
   XIM          xim;
+  bool         detectableRepeat; ///< Whether the server leaves out the releases of a key that is held
+  char         heldKeys[32]; ///< A bit for each key that is down, as in XKeymapEvent
+  int          keymapMode; ///< The mode of the FocusIn or EnterNotify that the next XKeymapEvent follows
+  unsigned     repeatedKey; ///< The key code of the next press if its release was left out as a repeat, or zero
+  PuglX11FilteredKey filteredKeys[256]; ///< The most recent ones, in no order. A slow input method can have many.
+  unsigned     nextFilteredKey;
   double       scaleFactor;
   uint64_t     displayRevision;
 #ifdef HAVE_XRANDR

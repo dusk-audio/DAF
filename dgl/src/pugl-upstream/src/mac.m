@@ -40,6 +40,18 @@ private:
   NSAutoreleasePool* const pool;
 };
 
+/// Keeps an object for the rest of a scope, in which a callback may release it
+class PuglMacKeepScope {
+public:
+  explicit PuglMacKeepScope(NSObject* const obj) : object([obj retain]) {}
+  ~PuglMacKeepScope() { [object release]; }
+  PuglMacKeepScope(const PuglMacKeepScope&) = delete;
+  PuglMacKeepScope& operator=(const PuglMacKeepScope&) = delete;
+
+private:
+  NSObject* const object;
+};
+
 typedef struct {
   const char* uti;
   const char* mimeType;
@@ -866,12 +878,13 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
   const NSPoint wloc = [self eventLocation:event];
   const NSPoint rloc = [NSEvent mouseLocation];
 
-  double dx = -[event scrollingDeltaX];
-  double dy = [event scrollingDeltaY];
-  if ([event hasPreciseScrollingDeltas]) {
-    dx /= 20.0;
-    dy /= 20.0;
-  }
+  // A touchpad's distance is in points, and a wheel's in lines.
+  const bool   precise = [event hasPreciseScrollingDeltas];
+  const double deltaX  = -[event scrollingDeltaX];
+  const double deltaY  = [event scrollingDeltaY];
+  const double dx      = precise ? deltaX / 20.0 : deltaX;
+  const double dy      = precise ? deltaY / 20.0 : deltaY;
+  const double scale   = precise ? viewScaleFactor(puglview) : 0.0;
 
   const PuglScrollDirection dir =
     ((dx == 0.0 && dy > 0.0)
@@ -885,7 +898,7 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
 
   const PuglScrollEvent ev = {
     PUGL_SCROLL,
-    0U,
+    [event momentumPhase] != NSEventPhaseNone ? PUGL_IS_MOMENTUM : 0U,
     [event timestamp],
     wloc.x,
     wloc.y,
@@ -895,6 +908,9 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
     dir,
     dx,
     dy,
+    precise,
+    deltaX * scale,
+    deltaY * scale,
   };
 
   PuglEvent scrollEvent;
@@ -921,6 +937,8 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
     return;
   }
 
+  const PuglMacKeepScope keep(self);
+
   if (puglview->hints[PUGL_IGNORE_KEY_REPEAT] && [event isARepeat]) {
     return;
   }
@@ -940,7 +958,7 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
 
   const PuglKeyEvent ev = {
     PUGL_KEY_PRESS,
-    0U,
+    [event isARepeat] ? PUGL_IS_REPEAT : 0U,
     [event timestamp],
     wloc.x,
     wloc.y,
@@ -977,6 +995,8 @@ handleCrossing(PuglWrapperView* view, NSEvent* event, const PuglEventType type)
   if (!puglview) {
     return;
   }
+
+  const PuglMacKeepScope keep(self);
 
   const unsigned keyCode = [event keyCode];
   const PuglMacKeyUp keyUp = keyCode < sizeof(imeKeyUps) ? imeKeyUps[keyCode] : PUGL_MAC_KEY_UP_NORMAL;
@@ -1236,6 +1256,8 @@ puglMacSendTextInput(PuglView* const view, PuglEventType type,
   [self clearMarkedText];
   const NSPoint wloc = [self eventLocation:event];
   const NSPoint rloc = [NSEvent mouseLocation];
+  // The character viewer and the accent menu insert text during other events, which throw when asked for a key.
+  const uint32_t keycode = [event type] == NSEventTypeKeyDown ? [event keyCode] : 0U;
   [self retain];
   for (size_t offset = 0; offset < utf8.size();) {
     const char* const bytes = utf8.c_str() + offset;
@@ -1253,7 +1275,7 @@ puglMacSendTextInput(PuglView* const view, PuglEventType type,
       rloc.x,
       [[NSScreen mainScreen] frame].size.height - rloc.y,
       getModifiers(event),
-      [event keyCode],
+      keycode,
       puglDecodeUTF8((const uint8_t*)bytes),
       { 0, 0, 0, 0, 0, 0, 0, 0 },
     };
@@ -1271,10 +1293,67 @@ puglMacSendTextInput(PuglView* const view, PuglEventType type,
   [self release];
 }
 
-static bool
-flagDiffers(const uint32_t lhs, const uint32_t rhs, const uint32_t mask)
+/// Find the modifier key that a change of flags is for, and whether it is down now
+static PuglKey
+modifierKey(const NSEvent* const event, bool* const pressed)
 {
-  return (lhs & mask) != (rhs & mask);
+  // Flags have one bit for the modifier, and one for the key on each side, which synthetic events leave out
+  static const struct {
+    uint16_t keyCode;
+    PuglKey  key;
+    uint32_t modifier;
+    uint32_t thisSide;
+    uint32_t otherSide;
+  } keys[] = {
+    {0x38, PUGL_KEY_SHIFT_L, NX_SHIFTMASK, NX_DEVICELSHIFTKEYMASK, NX_DEVICERSHIFTKEYMASK},
+    {0x3C, PUGL_KEY_SHIFT_R, NX_SHIFTMASK, NX_DEVICERSHIFTKEYMASK, NX_DEVICELSHIFTKEYMASK},
+    {0x3B, PUGL_KEY_CTRL_L, NX_CONTROLMASK, NX_DEVICELCTLKEYMASK, NX_DEVICERCTLKEYMASK},
+    {0x3E, PUGL_KEY_CTRL_R, NX_CONTROLMASK, NX_DEVICERCTLKEYMASK, NX_DEVICELCTLKEYMASK},
+    {0x3A, PUGL_KEY_ALT_L, NX_ALTERNATEMASK, NX_DEVICELALTKEYMASK, NX_DEVICERALTKEYMASK},
+    {0x3D, PUGL_KEY_ALT_R, NX_ALTERNATEMASK, NX_DEVICERALTKEYMASK, NX_DEVICELALTKEYMASK},
+    {0x37, PUGL_KEY_SUPER_L, NX_COMMANDMASK, NX_DEVICELCMDKEYMASK, NX_DEVICERCMDKEYMASK},
+    {0x36, PUGL_KEY_SUPER_R, NX_COMMANDMASK, NX_DEVICERCMDKEYMASK, NX_DEVICELCMDKEYMASK},
+    {0x39, PUGL_KEY_CAPS_LOCK, NX_ALPHASHIFTMASK, 0U, 0U},
+  };
+
+  const uint16_t             keyCode = [event keyCode];
+  const NSEventModifierFlags flags   = [event modifierFlags];
+  for (size_t i = 0U; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+    if (keys[i].keyCode == keyCode) {
+      *pressed = (flags & keys[i].modifier) &&
+                 ((flags & keys[i].thisSide) || !(flags & keys[i].otherSide));
+      return keys[i].key;
+    }
+  }
+
+  return PUGL_KEY_NONE;
+}
+
+- (void)dispatchModifierKey:(PuglKey)key type:(PuglEventType)type event:(NSEvent*)event
+{
+  if (!puglview) {
+    return;
+  }
+
+  const NSPoint wloc = [self eventLocation:event];
+  const NSPoint rloc = [NSEvent mouseLocation];
+
+  const PuglKeyEvent ev = {
+    type,
+    0U,
+    [event timestamp],
+    wloc.x,
+    wloc.y,
+    rloc.x,
+    [[NSScreen mainScreen] frame].size.height - rloc.y,
+    puglFilterMods(getModifiers(event), key),
+    [event keyCode],
+    key,
+  };
+
+  PuglEvent keyEvent;
+  keyEvent.key = ev;
+  puglDispatchEvent(puglview, &keyEvent);
 }
 
 - (void)flagsChanged:(NSEvent*)event
@@ -1283,45 +1362,16 @@ flagDiffers(const uint32_t lhs, const uint32_t rhs, const uint32_t mask)
     return;
   }
 
-  const uint32_t mods    = getModifiers(event);
-  PuglKey        special = PUGL_KEY_NONE;
+  const PuglMacKeepScope keep(self);
 
-  const uint16_t keyCode = [event keyCode];
-  if (flagDiffers(mods, puglview->impl->mods, PUGL_MOD_SHIFT)) {
-    special = (keyCode == 0x3C) ? PUGL_KEY_SHIFT_R : PUGL_KEY_SHIFT_L;
-  } else if (flagDiffers(mods, puglview->impl->mods, PUGL_MOD_CTRL)) {
-    special = (keyCode == 0x3E) ? PUGL_KEY_CTRL_R : PUGL_KEY_CTRL_L;
-  } else if (flagDiffers(mods, puglview->impl->mods, PUGL_MOD_ALT)) {
-    special = (keyCode == 0x3D) ? PUGL_KEY_ALT_R : PUGL_KEY_ALT_L;
-  } else if (flagDiffers(mods, puglview->impl->mods, PUGL_MOD_SUPER)) {
-    special = PUGL_KEY_SUPER_L; // Left and right command are identical
-  } else if (flagDiffers(mods, puglview->impl->mods, PUGL_MOD_CAPS_LOCK)) {
-    special = PUGL_KEY_CAPS_LOCK;
-  }
-
-  if (special != 0) {
-    const NSPoint wloc    = [self eventLocation:event];
-    const NSPoint rloc    = [NSEvent mouseLocation];
-    const bool    release = [event type] == NSEventTypeKeyUp;
-
-    const PuglKeyEvent ev = {release ? PUGL_KEY_RELEASE : PUGL_KEY_PRESS,
-                             0U,
-                             [event timestamp],
-                             wloc.x,
-                             wloc.y,
-                             rloc.x,
-                             [[NSScreen mainScreen] frame].size.height - rloc.y,
-                             puglFilterMods(mods, special),
-                             [event keyCode],
-                             special};
-
-    PuglEvent keyEvent;
-    keyEvent.key = ev;
-    puglDispatchEvent(puglview, &keyEvent);
-  }
-
-  if (puglview) {
-    puglview->impl->mods = mods;
+  bool          pressed = false;
+  const PuglKey key     = modifierKey(event, &pressed);
+  if (key == PUGL_KEY_CAPS_LOCK) {
+    // The system says that it was switched on or off, and not when the key goes up
+    [self dispatchModifierKey:key type:PUGL_KEY_PRESS event:event];
+    [self dispatchModifierKey:key type:PUGL_KEY_RELEASE event:event];
+  } else if (key) {
+    [self dispatchModifierKey:key type:(pressed ? PUGL_KEY_PRESS : PUGL_KEY_RELEASE) event:event];
   }
 }
 
@@ -2253,6 +2303,25 @@ puglPlatformWait(PuglWorld* const* const worlds, const size_t count, const doubl
   }
 }
 
+/// Send the release of a key to the view that has the focus, if the application is not going to
+static bool
+puglMacSendKeyUp(const PuglWorldInternals* const impl, NSEvent* const event)
+{
+  NSResponder* const responder = [[event window] firstResponder];
+  if (!([event modifierFlags] & NSEventModifierFlagCommand) ||
+      ![responder isKindOfClass:[PuglWrapperView class]]) {
+    return false;
+  }
+
+  PuglWrapperView* const wrapper = (PuglWrapperView*)responder;
+  if (!wrapper->puglview || wrapper->puglview->world->impl != impl) {
+    return false;
+  }
+
+  [wrapper keyUp:event];
+  return true;
+}
+
 PuglWorldInternals*
 puglInitWorldInternals(PuglWorldType type, PuglWorldFlags PUGL_UNUSED(flags))
 {
@@ -2288,6 +2357,13 @@ puglInitWorldInternals(PuglWorldType type, PuglWorldFlags PUGL_UNUSED(flags))
     puglMacRegisterProgram(impl);
   }
 
+  // The application keeps the release of a key to itself while Command is down.
+  impl->keyUpMonitor = [[NSEvent
+    addLocalMonitorForEventsMatchingMask:NSEventMaskKeyUp
+                                 handler:^NSEvent*(NSEvent* const event) {
+                                   return puglMacSendKeyUp(impl, event) ? nil : event;
+                                 }] retain];
+
   impl->screenParametersObserver = [[[NSNotificationCenter defaultCenter]
     addObserverForName:NSApplicationDidChangeScreenParametersNotification
                 object:impl->app
@@ -2317,6 +2393,11 @@ puglFreeWorldInternals(PuglWorld* world)
     CFRunLoopSourceInvalidate(world->impl->wakeSource);
     CFRelease(world->impl->wakeSource);
     CFRelease(world->impl->runLoop);
+  }
+
+  if (world->impl->keyUpMonitor) {
+    [NSEvent removeMonitor:world->impl->keyUpMonitor];
+    [world->impl->keyUpMonitor release];
   }
 
   [[NSNotificationCenter defaultCenter] removeObserver:world->impl->screenParametersObserver];

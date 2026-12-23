@@ -89,6 +89,62 @@ int main()
         DAF_ASSERT_EQUAL(knob.getValue() > 1.9f, false, "scrolling up stays below the maximum");
     }
 
+   #if !defined(DAF_OS_MAC) && !defined(DAF_OS_WASM)
+    // a high-resolution wheel sends a notch in parts, which turn the knob as far as a whole one
+    {
+        KnobEventHandler knob(&widget);
+        knob.setRange(0.0f, 100.0f);
+        knob.setValue(50.0f);
+
+        Widget::ScrollEvent scroll;
+        scroll.pos = DGL_NAMESPACE::Point<double>(50, 50);
+        const auto turn = [&](const double part, const int parts) {
+            scroll.delta = DGL_NAMESPACE::Point<double>(0, part);
+            for (int i = 0; i < parts; ++i)
+                DAF_ASSERT_EQUAL(knob.scrollEvent(scroll), true, "knob takes the scroll");
+            return 0;
+        };
+
+        if (turn(1.0, 1) != 0)
+            return 1;
+        const float notch = knob.getValue() - 50.0f;
+        DAF_ASSERT_EQUAL(notch > 0.0f, true, "a notch turns the knob");
+        knob.setValue(50.0f);
+        if (turn(0.125, 7) != 0)
+            return 1;
+        DAF_ASSERT_SAFE_EQUAL(knob.getValue(), 50.0f, "a part of a notch does not turn it");
+        if (turn(0.125, 1) != 0)
+            return 1;
+        DAF_ASSERT_SAFE_EQUAL(knob.getValue(), 50.0f + notch, "all parts of a notch turn it once");
+        if (turn(0.125, 4) != 0 || turn(-0.125, 8) != 0)
+            return 1;
+        DAF_ASSERT_SAFE_EQUAL(knob.getValue(), 50.0f, "a notch the other way starts anew");
+        if (turn(0.6, 5) != 0)
+            return 1;
+        DAF_ASSERT_SAFE_EQUAL(knob.getValue(), 50.0f + 3.0f * notch, "parts that make three notches turn it three times");
+        knob.setValue(50.0f);
+        if (turn(0.5, 1) != 0 || turn(1.0, 1) != 0)
+            return 1;
+        DAF_ASSERT_SAFE_EQUAL(knob.getValue(), 50.0f + notch, "a whole notch after a part turns it once");
+        if (turn(0.5, 1) != 0)
+            return 1;
+        DAF_ASSERT_SAFE_EQUAL(knob.getValue(), 50.0f + 2.0f * notch, "and leaves the part for the next notch");
+        if (turn(1.5, 1) != 0 || turn(0.5, 1) != 0)
+            return 1;
+        DAF_ASSERT_SAFE_EQUAL(knob.getValue(), 50.0f + 4.0f * notch, "what one event has beyond a notch counts as well");
+        if (turn(0.5, 1) != 0)
+            return 1;
+        scroll.precise = true;
+        if (turn(0.5, 1) != 0)
+            return 1;
+        scroll.precise = false;
+        DAF_ASSERT_SAFE_EQUAL(knob.getValue(), 50.0f + 5.0f * notch, "a touchpad turns it at once");
+        if (turn(0.5, 1) != 0)
+            return 1;
+        DAF_ASSERT_SAFE_EQUAL(knob.getValue(), 50.0f + 5.0f * notch, "and leaves nothing for the wheel");
+    }
+   #endif
+
     return 0;
 }
 

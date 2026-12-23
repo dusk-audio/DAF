@@ -1857,15 +1857,19 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
 
         // An embedded UI that has no use for a key hands it to the host, so host shortcuts
         // keep working while the UI has the keyboard or, on X11, sits under the pointer.
-        if (! pData->onPuglKey(ev) && pData->isEmbed)
+        if (! pData->onPuglKey(ev))
         {
-           #if defined(DGL_USING_X11)
-            if (DGL_VIEW_IS_X11(view))
-                puglX11ForwardKeyToParent(view, ev.press, event->key.keycode, event->key.state, ev.time);
-           #elif defined(DAF_OS_MAC) || defined(DAF_OS_WINDOWS)
-            // The Cocoa view passes the NSEvent up its responder chain on this status,
-            // and the Win32 view sends the key message on to the host's top-level window.
+           #if defined(DAF_OS_WINDOWS)
+            // The Win32 view sends the key message on to the host's top-level window. In a window
+            // of our own, Alt and Space open the window's menu.
             return PUGL_UNSUPPORTED;
+           #elif defined(DGL_USING_X11)
+            if (pData->isEmbed && DGL_VIEW_IS_X11(view))
+                puglX11ForwardKeyToParent(view, ev.press, ev.isRepeat(), event->key.keycode, event->key.state, ev.time);
+           #elif defined(DAF_OS_MAC)
+            // The Cocoa view passes the NSEvent up its responder chain on this status.
+            if (pData->isEmbed)
+                return PUGL_UNSUPPORTED;
            #endif
         }
         break;
@@ -2014,6 +2018,8 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
             ev.delta = Point<double>(event->scroll.dx, event->scroll.dy);
         }
         ev.direction = static_cast<ScrollDirection>(event->scroll.direction);
+        ev.precise = event->scroll.precise;
+        ev.pixels = Point<double>(event->scroll.pixelX, event->scroll.pixelY);
         ev.absolutePos = ev.pos;
         pData->onPuglScroll(ev);
         break;

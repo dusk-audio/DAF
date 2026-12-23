@@ -267,6 +267,7 @@ puglKeyCallback(const int eventType, const EmscriptenKeyboardEvent* const keyEve
 
   PuglEvent event = {{PUGL_NOTHING, 0}};
   event.key.type = eventType == EMSCRIPTEN_EVENT_KEYDOWN ? PUGL_KEY_PRESS : PUGL_KEY_RELEASE;
+  event.key.flags = keyEvent->repeat ? PUGL_IS_REPEAT : 0U;
   event.key.time = keyEvent->timestamp / 1e3;
   // event.key.x     = xevent.xkey.x;
   // event.key.y     = xevent.xkey.y;
@@ -306,6 +307,7 @@ puglKeyCallback(const int eventType, const EmscriptenKeyboardEvent* const keyEve
       d_debug("resulting string is '%s'", str);
 
       event.text.type      = PUGL_TEXT;
+      event.text.flags     = 0U;
       event.text.character = event.key.key;
       memcpy(event.text.string, str, sizeof(event.text.string));
       st1 = puglDispatchEventWithContext(view, &event);
@@ -624,18 +626,6 @@ puglWheelCallback(const int eventType, const EmscriptenWheelEvent* const wheelEv
     return EM_FALSE;
   }
 
-  double scaleFactor = view->world->impl->scaleFactor;
-#ifdef __MOD_DEVICES__
-  if (!view->impl->isFullscreen) {
-    scaleFactor /= EM_ASM_DOUBLE({
-      return parseFloat(
-        RegExp('^scale\\\((.*)\\\)$')
-        .exec(document.getElementById("pedalboard-dashboard").style.transform)[1]
-      );
-    }) * MOD_SCALE_FACTOR_MULT;
-  }
-#endif
-
 #ifdef __MOD_DEVICES__
   const long canvasX = wheelEvent->mouse.canvasX;
   const long canvasY = wheelEvent->mouse.canvasY;
@@ -663,8 +653,13 @@ puglWheelCallback(const int eventType, const EmscriptenWheelEvent* const wheelEv
                                           wheelEvent->mouse.metaKey);
   event.scroll.direction = PUGL_SCROLL_SMOOTH;
   // FIXME handle wheelEvent->deltaMode
-  event.scroll.dx = wheelEvent->deltaX * 0.01 * scaleFactor;
-  event.scroll.dy = -wheelEvent->deltaY * 0.01 * scaleFactor;
+  // The page's pixels are as long at any scale, and so is a notch.
+  event.scroll.dx = wheelEvent->deltaX * 0.01;
+  event.scroll.dy = -wheelEvent->deltaY * 0.01;
+  // The initializer of a union only has to clear its first member.
+  event.scroll.precise = false;
+  event.scroll.pixelX = 0.0;
+  event.scroll.pixelY = 0.0;
 
   return puglDispatchEventWithContext(view, &event) == PUGL_SUCCESS ? EM_TRUE : EM_FALSE;
 }

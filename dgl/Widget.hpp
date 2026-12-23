@@ -87,6 +87,9 @@ public:
       Alternatively, the raw @a keycode can be used to work directly with physical keys,
       but note that this value is not portable and differs between platforms and hardware.
 
+      While a key is held, the system can send further presses for it, see isRepeat().
+      There is one release, when the key goes up.
+
       @see onKeyboard
     */
     struct KeyboardEvent : BaseEvent {
@@ -103,6 +106,10 @@ public:
               press(false),
               key(0),
               keycode(0) {}
+
+        /** Whether this press comes from a key that is held down, and not from pressing it again.
+            A VST2 or VST3 host that passes on a key itself cannot say so, and each of its presses looks new. */
+        bool isRepeat() const noexcept { return (flags & kFlagIsRepeat) != 0; }
     };
 
    /**
@@ -222,6 +229,10 @@ public:
       Some systems and devices support finer resolution and/or higher values for fast scrolls,
       so programs should handle any value gracefully.
 
+      A touchpad measures how far the fingers have moved. On macOS and Wayland that distance is
+      in @a pixels, for a view that follows the fingers. Windows and X11 only report a touchpad's
+      movement as lines, the same as a wheel's.
+
       @see onScroll
     */
     struct ScrollEvent : BaseEvent {
@@ -233,6 +244,10 @@ public:
         Point<double> delta;
         /** The direction of the scroll or "smooth". */
         ScrollDirection direction;
+        /** Whether the device measured the distance, so that @a pixels has it. */
+        bool precise;
+        /** The scroll distance in pixels if @a precise, or zero. Its signs are those of @a delta. */
+        Point<double> pixels;
 
         /** Constructor for default/null values */
         ScrollEvent() noexcept
@@ -240,7 +255,12 @@ public:
               pos(0.0, 0.0),
               absolutePos(0.0, 0.0),
               delta(0.0, 0.0),
-              direction(kScrollSmooth) {}
+              direction(kScrollSmooth),
+              precise(false),
+              pixels(0.0, 0.0) {}
+
+        /** Whether macOS goes on scrolling after the fingers have left the touchpad. */
+        bool isMomentum() const noexcept { return (flags & kFlagIsMomentum) != 0; }
     };
 
    /**

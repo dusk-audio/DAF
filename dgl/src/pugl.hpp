@@ -307,7 +307,7 @@ PuglStatus puglX11RequestViewStyle(PuglView* view, PuglViewStyleFlags flags, Pug
 // X11 specific, hand a key event no widget used to the window this view is embedded in
 // Core X11 delivers a key to the child under the pointer, so without this an embedded UI
 // swallows host shortcuts whenever the pointer rests on it.
-void puglX11ForwardKeyToParent(const PuglView* view, bool press, uint keycode, uint mods, uint time);
+void puglX11ForwardKeyToParent(const PuglView* view, bool press, bool repeat, uint keycode, uint mods, uint time);
 
 #endif // DGL_USING_X11
 

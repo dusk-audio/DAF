@@ -838,6 +838,10 @@ initScrollEvent(PuglEvent* event, PuglView* view, LPARAM lParam)
   event->scroll.state = getModifiers();
   event->scroll.dx    = 0;
   event->scroll.dy    = 0;
+  // The initializer of a union only has to clear its first member.
+  event->scroll.precise = false;
+  event->scroll.pixelX  = 0.0;
+  event->scroll.pixelY  = 0.0;
 }
 
 /// Return the code point for buf, or the replacement character on error
@@ -863,6 +867,22 @@ puglDecodeUTF16(const wchar_t* buf, const int len)
   }
 
   return c0 >= 0xDC00U && c0 <= 0xDFFFU ? 0xFFFD : c0;
+}
+
+/// The bits of a key message that say that the key was down and goes up
+static const LPARAM keyUp = (LPARAM)0xC0000000UL;
+
+/// The keys that open the window's menu, in the order of PuglInternals::menuKeys
+static const WPARAM menuKeyCodes[] = {VK_SPACE, VK_MENU};
+
+static void
+forgetMenuKey(PuglInternals* const impl, const WPARAM key)
+{
+  for (unsigned i = 0U; i < 2U; ++i) {
+    if (menuKeyCodes[i] == key) {
+      impl->menuKeys[i] = 0;
+    }
+  }
 }
 
 static void
@@ -909,6 +929,23 @@ initKeyEvent(PuglKeyEvent* event,
 
     event->key = puglDecodeUTF16(
       buf, ToUnicode(vkey, vcode, keyboardState, buf, 4, 1 << 2));
+  }
+}
+
+/// Make up for the releases that went to the window's menu while it was open
+static void
+releaseMenuKeys(PuglView* const view, const HWND hwnd)
+{
+  // Whatever an event calls may free the view.
+  for (unsigned i = 0U; i < 2U && (PuglView*)GetWindowLongPtrW(hwnd, GWLP_USERDATA) == view; ++i) {
+    const LPARAM release = view->impl->menuKeys[i];
+    // One that is still down sends its release as usual.
+    if (release && GetKeyState((int)menuKeyCodes[i]) >= 0) {
+      PuglEvent event = {{PUGL_NOTHING, 0U}};
+      view->impl->menuKeys[i] = 0;
+      initKeyEvent(&event.key, view, false, menuKeyCodes[i], release);
+      puglDispatchEvent(view, &event);
+    }
   }
 }
 
@@ -1129,12 +1166,6 @@ puglWinHandleImeComposition(PuglView* const view,
   free(result);
   free(preedit);
   return 0;
-}
-
-static bool
-ignoreKeyEvent(PuglView* view, LPARAM lParam)
-{
-  return view->hints[PUGL_IGNORE_KEY_REPEAT] && (lParam & (1 << 30));
 }
 
 static bool
@@ -1433,9 +1464,12 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     puglDispatchSimpleEvent(view, PUGL_LOOP_LEAVE);
     handleConfigure(view, &event);
     break;
-  case WM_EXITMENULOOP:
+  case WM_EXITMENULOOP: {
+    const HWND hwnd = view->impl->hwnd;
     puglDispatchSimpleEvent(view, PUGL_LOOP_LEAVE);
-    break;
+    releaseMenuKeys(view, hwnd);
+    return 0;
+  }
   case WM_GETMINMAXINFO: {
     // Track sizes include the frame and title bar, while Pugl size hints describe the client.
     mmi = (MINMAXINFO*)lParam;
@@ -1541,11 +1575,26 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
       (event.scroll.dx > 0 ? PUGL_SCROLL_RIGHT : PUGL_SCROLL_LEFT);
     break;
   case WM_KEYDOWN:
-    if (!ignoreKeyEvent(view, lParam)) {
-      initKeyEvent(&event.key, view, true, wParam, lParam);
+  case WM_SYSKEYDOWN:
+    if (lParam & (1 << 30)) {
+      // The key was down before.
+      if (view->hints[PUGL_IGNORE_KEY_REPEAT]) {
+        // The view left the key to the host when it was pressed, so the host needs the repeats too.
+        if (view->parent && view->impl->hostKeys[wParam & 0xFF]) {
+          forwardKeyToHost(view, message, wParam, lParam);
+        }
+        return 0;
+      }
+      event.any.flags |= PUGL_IS_REPEAT;
+    } else {
+      forgetMenuKey(view->impl, wParam);
     }
+    view->impl->hostKeys[wParam & 0xFF] = false;
+    initKeyEvent(&event.key, view, true, wParam, lParam);
     break;
   case WM_KEYUP:
+    view->impl->hostKeys[wParam & 0xFF] = false;
+    forgetMenuKey(view->impl, wParam);
     initKeyEvent(&event.key, view, false, wParam, lParam);
     break;
   case WM_IME_SETCONTEXT:
@@ -1607,6 +1656,8 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
   case WM_KILLFOCUS: {
     const HWND hwnd = view->impl->hwnd;
     view->impl->highSurrogate = 0;
+    memset(view->impl->hostKeys, 0, sizeof(view->impl->hostKeys));
+    memset(view->impl->menuKeys, 0, sizeof(view->impl->menuKeys));
     ++view->textInputGeneration;
     view->impl->imeComposing = false;
     puglWinClearPreedit(view, event.any.flags);
@@ -1616,10 +1667,9 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     event.type = PUGL_FOCUS_OUT;
     break;
   }
-  case WM_SYSKEYDOWN:
-    initKeyEvent(&event.key, view, true, wParam, lParam);
-    break;
   case WM_SYSKEYUP:
+    view->impl->hostKeys[wParam & 0xFF] = false;
+    forgetMenuKey(view->impl, wParam);
     initKeyEvent(&event.key, view, false, wParam, lParam);
     break;
   case WM_SYSCHAR:
@@ -1641,11 +1691,36 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     return 0;
   }
 
-  // A key an embedded view does not use goes to the host, so host shortcuts
-  // keep working while the view has the keyboard focus, see forwardKeyToHost
-  if (puglDispatchEvent(view, &event) == PUGL_UNSUPPORTED && view->parent &&
+  // Alt and F4 close the window even when the view uses all keys, as it does for a text field.
+  // The system would open a menu for others that go with Alt.
+  const bool closes = message == WM_SYSKEYDOWN && wParam == VK_F4 &&
+                      event.type == PUGL_KEY_PRESS && !view->parent;
+  // Whatever a timer or another message has called by now may have freed the view.
+  const HWND hwnd = closes ? view->impl->hwnd : NULL;
+
+  const PuglStatus status = puglDispatchEvent(view, &event);
+  if (closes) {
+    // Windows closes the active window. That is another one if the view has closed or hidden its own.
+    return GetActiveWindow() == hwnd ? DefWindowProcW(hwnd, message, wParam, lParam) : 0;
+  }
+
+  if (status == PUGL_UNSUPPORTED &&
       (event.type == PUGL_KEY_PRESS || event.type == PUGL_KEY_RELEASE)) {
-    forwardKeyToHost(view, message, wParam, lParam);
+    if (view->parent) {
+      // A key an embedded view does not use goes to the host, so host shortcuts
+      // keep working while the view has the keyboard focus, see forwardKeyToHost
+      if (event.type == PUGL_KEY_PRESS) {
+        view->impl->hostKeys[wParam & 0xFF] = true;
+      }
+      forwardKeyToHost(view, message, wParam, lParam);
+    } else if (message == WM_SYSKEYDOWN && wParam == VK_SPACE && (lParam & (1 << 29))) {
+      // Alt and Space open the window's menu. Windows does that for their character, which does not
+      // show whether the view has used the keys.
+      const LPARAM altIsRight = GetKeyState(VK_RMENU) < 0;
+      view->impl->menuKeys[0] = lParam | keyUp;
+      view->impl->menuKeys[1] = keyUp | 1 | ((LPARAM)MapVirtualKey(VK_MENU, MAPVK_VK_TO_VSC) << 16) | (altIsRight << 24);
+      PostMessageW(view->impl->hwnd, WM_SYSCOMMAND, SC_KEYMENU, L' ');
+    }
   }
 
   return 0;

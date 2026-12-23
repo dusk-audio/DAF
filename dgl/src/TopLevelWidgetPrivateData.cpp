@@ -132,8 +132,9 @@ bool TopLevelWidget::PrivateData::scrollEvent(const ScrollEvent& ev)
         rev.pos.setY(ev.pos.getY() / autoScaleFactor);
         rev.absolutePos.setX(ev.absolutePos.getX() / autoScaleFactor);
         rev.absolutePos.setY(ev.absolutePos.getY() / autoScaleFactor);
-        rev.delta.setX(ev.delta.getX() / autoScaleFactor);
-        rev.delta.setY(ev.delta.getY() / autoScaleFactor);
+        // The delta is in lines, so a notch of a wheel is one at any scale.
+        rev.pixels.setX(ev.pixels.getX() / autoScaleFactor);
+        rev.pixels.setY(ev.pixels.getY() / autoScaleFactor);
     }
 
     // propagate event to all subwidgets recursively

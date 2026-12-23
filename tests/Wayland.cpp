@@ -763,6 +763,7 @@ static void testHostFocus()
     assert(!input.hasKeyboardFocus(input.data));
     struct FocusLog {
         std::vector<std::pair<DGL_NAMESPACE::PuglView*, PuglEventType>> events;
+        std::vector<PuglEventFlags> keyFlags;
         wl::PuglView* redirect = nullptr;
         wl_surface* leaveParent = nullptr;
         bool hideOnKey = false;
@@ -783,6 +784,8 @@ static void testHostFocus()
                 event->type == PUGL_BUTTON_RELEASE || event->type == PUGL_KEY_PRESS ||
                 event->type == PUGL_KEY_RELEASE || event->type == PUGL_TEXT)
                 log->events.emplace_back(view, event->type);
+            if (event->type == PUGL_KEY_PRESS || event->type == PUGL_KEY_RELEASE)
+                log->keyFlags.push_back(event->key.flags);
             if (event->type == PUGL_KEY_PRESS && log->hideOnKey)
             {
                 assert(DGL_NAMESPACE::puglHide(view) == PUGL_SUCCESS);
@@ -877,6 +880,7 @@ static void testHostFocus()
     assert(wl::puglShow(views[1], PUGL_SHOW_PASSIVE) == PUGL_SUCCESS);
     assert(wl::puglGrabFocus(views[1]) == PUGL_SUCCESS);
     log.events.clear();
+    log.keyFlags.clear();
     int repeatPipe[2];
     assert(pipe(repeatPipe) == 0);
     const uint64_t expirations = 3;
@@ -890,6 +894,7 @@ static void testHostFocus()
     close(repeatPipe[0]);
     close(repeatPipe[1]);
     assert(log.events.size() == 2 && !impl->repeat.view);
+    assert(log.keyFlags == std::vector<PuglEventFlags>{PUGL_IS_REPEAT});
     log.hideOnKey = false;
     assert(wl::puglShow(views[1], PUGL_SHOW_PASSIVE) == PUGL_SUCCESS);
     assert(wl::puglGrabFocus(views[1]) == PUGL_SUCCESS);
@@ -912,7 +917,9 @@ static void testHostFocus()
         return input.consumed(input.data);
     };
     log.events.clear();
+    log.keyFlags.clear();
     assert(key(30, true) && repeated(30) && repeated(30) && key(30, false));
+    assert((log.keyFlags == std::vector<PuglEventFlags>{0U, PUGL_IS_REPEAT, PUGL_IS_REPEAT, 0U}));
     assert(log.events.size() == 7 && impl->heldKeys.count == 0);
     for (size_t i = 0; i < 6; ++i)
         assert(log.events[i].first == views[1] && log.events[i].second != PUGL_KEY_RELEASE);
@@ -1021,6 +1028,7 @@ static void testHostPointer()
     struct PointerLog {
         std::vector<std::pair<DGL_NAMESPACE::PuglView*, PuglEventType>> events;
         double x = 0, y = 0;
+        PuglScrollEvent scroll = {};
         bool hideOnScroll = false;
     } log;
     wl_pointer_set_user_data(pointer, &log);
@@ -1042,6 +1050,8 @@ static void testHostPointer()
                 log->x = event->motion.x;
                 log->y = event->motion.y;
             }
+            if (event->type == PUGL_SCROLL)
+                log->scroll = event->scroll;
             if (event->type == PUGL_SCROLL && log->hideOnScroll)
                 assert(DGL_NAMESPACE::puglHide(view) == PUGL_SUCCESS);
             return PUGL_SUCCESS;
@@ -1054,6 +1064,71 @@ static void testHostPointer()
     assert(wl::puglSetCursor(views[0], PUGL_CURSOR_NONE) == PUGL_SUCCESS);
     wl::puglWaylandPointerMotion(impl, pointer, 100, wl_fixed_from_int(12), wl_fixed_from_int(8));
     assert(std::abs(log.x - 18.0) < 1e-9 && std::abs(log.y - 12.0) < 1e-9);
+
+    // A frame of scrolling, where a compositor's notch is 15 units long
+    const auto scroll = [&](const uint32_t source, const uint32_t axis, const double value, const int32_t value120) {
+        log.scroll = PuglScrollEvent();
+        wl::puglWaylandPointerAxisSource(impl, pointer, source);
+        if (value120 != 0)
+        {
+           #if defined(WL_POINTER_AXIS_VALUE120_SINCE_VERSION)
+            wl::puglWaylandPointerAxisValue120(impl, pointer, axis, value120);
+           #else
+            wl::puglWaylandPointerAxisDiscrete(impl, pointer, axis, value120 / 120);
+           #endif
+        }
+        wl::puglWaylandPointerAxis(impl, pointer, 101, axis, wl_fixed_from_double(value));
+        wl::puglWaylandPointerFrame(impl, pointer);
+        return log.scroll;
+    };
+    const auto near = [](const double a, const double b) { return std::abs(a - b) < 1e-6; };
+    PuglScrollEvent event = scroll(WL_POINTER_AXIS_SOURCE_FINGER, WL_POINTER_AXIS_VERTICAL_SCROLL, 6.0, 0);
+    assert(event.precise && near(event.pixelY, -9.0) && near(event.pixelX, 0.0));
+    assert(near(event.dy, -0.6) && event.direction == PUGL_SCROLL_SMOOTH);
+    event = scroll(WL_POINTER_AXIS_SOURCE_CONTINUOUS, WL_POINTER_AXIS_HORIZONTAL_SCROLL, 4.0, 0);
+    assert(event.precise && near(event.pixelX, 6.0) && near(event.dx, 0.4) && near(event.dy, 0.0));
+    event = scroll(WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_VERTICAL_SCROLL, 15.0, 120);
+    assert(!event.precise && near(event.pixelX, 0.0) && near(event.pixelY, 0.0) && event.direction == PUGL_SCROLL_DOWN);
+    assert(near(event.dy, -1.0));
+
+    // Before version 8 of the pointer there is only a count of whole notches.
+    const auto click = [&](const uint32_t axis, const double value, const int32_t count) {
+        wl::puglWaylandPointerAxisDiscrete(impl, pointer, axis, count);
+        return scroll(WL_POINTER_AXIS_SOURCE_WHEEL, axis, value, 0);
+    };
+    event = click(WL_POINTER_AXIS_VERTICAL_SCROLL, 15.0, 1);
+    assert(!event.precise && near(event.dy, -1.0) && event.direction == PUGL_SCROLL_DOWN);
+    event = click(WL_POINTER_AXIS_VERTICAL_SCROLL, -30.0, -2);
+    assert(near(event.dy, 2.0) && event.direction == PUGL_SCROLL_UP);
+    event = click(WL_POINTER_AXIS_HORIZONTAL_SCROLL, 15.0, 1);
+    assert(near(event.dx, 1.0) && near(event.dy, 0.0) && event.direction == PUGL_SCROLL_RIGHT);
+    // A high-resolution wheel can send it with the last part of a notch.
+    event = click(WL_POINTER_AXIS_VERTICAL_SCROLL, 2.5, 1);
+    assert(near(event.dy, -0.25) && event.direction == PUGL_SCROLL_DOWN);
+   #if defined(WL_POINTER_AXIS_VALUE120_SINCE_VERSION)
+    event = scroll(WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_VERTICAL_SCROLL, -3.75, -30);
+    assert(!event.precise && near(event.dy, 0.25) && event.direction == PUGL_SCROLL_UP);
+
+    // The notches can come without a distance.
+    log.scroll = PuglScrollEvent();
+    wl::puglWaylandPointerAxisValue120(impl, pointer, WL_POINTER_AXIS_VERTICAL_SCROLL, 60);
+    wl::puglWaylandPointerFrame(impl, pointer);
+    assert(!log.scroll.precise && near(log.scroll.dy, -0.5) && log.scroll.direction == PUGL_SCROLL_DOWN);
+   #endif
+    event = scroll(WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_VERTICAL_SCROLL, 10.0, 0);
+    assert(!event.precise && near(event.dy, -1.0) && event.direction == PUGL_SCROLL_DOWN);
+
+    // The end of a touchpad's movement says nothing about the frame after it, whose source is unknown.
+    log.events.clear();
+    wl::puglWaylandPointerAxisSource(impl, pointer, WL_POINTER_AXIS_SOURCE_FINGER);
+    wl::puglWaylandPointerAxisStop(impl, pointer, 101, WL_POINTER_AXIS_VERTICAL_SCROLL);
+    wl::puglWaylandPointerFrame(impl, pointer);
+    assert(log.events.empty());
+    log.scroll = PuglScrollEvent();
+    wl::puglWaylandPointerAxis(impl, pointer, 101, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(10));
+    wl::puglWaylandPointerFrame(impl, pointer);
+    assert(near(log.scroll.dy, -1.0) && !log.scroll.precise && near(log.scroll.pixelY, 0.0));
+
     log.events.clear();
     wl::puglWaylandPointerAxis(impl, pointer, 101, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(10));
     wl::puglWaylandPointerLeave(impl, pointer, 42, views[0]->impl->wlSurface);

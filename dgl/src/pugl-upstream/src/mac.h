@@ -45,6 +45,7 @@ struct PuglMacActionHandler {
 struct PuglWorldInternalsImpl {
   NSApplication*            app;
   id                        screenParametersObserver;
+  id                        keyUpMonitor;
   uint64_t                  displayRevision;
   CFRunLoopRef              runLoop;
   CFRunLoopSourceRef        wakeSource;
@@ -69,7 +70,6 @@ struct PuglInternalsImpl {
   PuglWindow*      window;
   NSEvent*         fileDragEvent;
   PuglMacFrameClock* frameClock;
-  uint32_t         mods;
   bool             fullscreen;
   bool             mouseTracked;
   bool             lastDispatchedFocus;

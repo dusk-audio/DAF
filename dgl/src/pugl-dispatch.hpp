@@ -701,11 +701,11 @@ PuglStatus puglX11RequestViewStyle(PuglView* const view,
          : pugl_x11::puglX11RequestViewStyle(asX11(view), flags, requested);
 }
 
-void puglX11ForwardKeyToParent(const PuglView* const view,
-                               const bool press, const uint keycode, const uint mods, const uint time)
+void puglX11ForwardKeyToParent(const PuglView* const view, const bool press, const bool repeat,
+                               const uint keycode, const uint mods, const uint time)
 {
     if (! puglIsWayland(view))
-        pugl_x11::puglX11ForwardKeyToParent(asX11(view), press, keycode, mods, time);
+        pugl_x11::puglX11ForwardKeyToParent(asX11(view), press, repeat, keycode, mods, time);
 }
 
 PuglStatus puglWaylandUpdateWithoutExposures(PuglWorld* const world)

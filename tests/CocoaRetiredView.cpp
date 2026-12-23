@@ -21,6 +21,8 @@
 
 #ifdef DAF_OS_MAC
 
+#include <objc/runtime.h>
+
 // Control key status without requiring foreground activation in a build session.
 @interface FocusTestWindow : NSWindow {
 @public
@@ -178,7 +180,8 @@ static int runRetirement(const bool unrealize)
 
 enum class RetiringCallback { Flags, KeyDown, KeyUp, Text, Expose };
 
-static NSEvent* keyEvent(const NSEventType type, const NSEventModifierFlags modifiers = 0)
+static NSEvent* keyEvent(const NSEventType type, const NSEventModifierFlags modifiers = 0,
+                         const unsigned short modifierKey = 0x38)
 {
     return [NSEvent keyEventWithType:type
                            location:NSMakePoint(10, 10)
@@ -189,7 +192,7 @@ static NSEvent* keyEvent(const NSEventType type, const NSEventModifierFlags modi
                          characters:@"a"
         charactersIgnoringModifiers:@"a"
                           isARepeat:NO
-                            keyCode:type == NSEventTypeFlagsChanged ? 0x38 : 0];
+                            keyCode:type == NSEventTypeFlagsChanged ? modifierKey : 0];
 }
 
 static int runRetiringCallback(const RetiringCallback which)
@@ -245,6 +248,78 @@ static int runRetiringCallback(const RetiringCallback which)
     [wrapper mouseEntered:crossingEvent()];
     DAF_ASSERT_EQUAL(counts.total, before + 2, "the retired wrapper stays harmless after C view free");
     [wrapper release];
+    [parent release];
+    puglFreeWorld(world);
+    return 0;
+}
+
+static bool wrapperGone;
+
+// Goes with the wrapper that it is attached to.
+@interface LifetimeWitness : NSObject
+@end
+
+@implementation LifetimeWitness
+- (void)dealloc
+{
+    wrapperGone = true;
+    [super dealloc];
+}
+@end
+
+struct FreeingCallback {
+    PuglEventType freeOn;
+    unsigned events;
+    bool goneInCallback;
+};
+
+static PuglStatus onFreeingEvent(PuglView* const view, const PuglEvent* const event)
+{
+    FreeingCallback& state = *static_cast<FreeingCallback*>(puglGetHandle(view));
+    if (event->type != state.freeOn)
+        return PUGL_SUCCESS;
+    ++state.events;
+    wrapperGone = false;
+    puglFreeView(view);
+    state.goneInCallback = wrapperGone;
+    return PUGL_UNSUPPORTED;
+}
+
+// The key methods of a wrapper look at it again after a callback. That callback can free the view, and
+// nothing else has to keep the wrapper.
+static int runFreeingCallback(const RetiringCallback which, const bool embedded)
+{
+    static const char kWitness = 0;
+    PuglWorld* const world = puglNewWorld(PUGL_MODULE, 0);
+    DAF_ASSERT_NOT_EQUAL(world, nullptr, "world of a freed view exists");
+    NSView* const parent = embedded ? [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 320, 240)] : nil;
+    PuglView* const view = puglNewView(world);
+    DAF_ASSERT_NOT_EQUAL(view, nullptr, "view to free exists");
+    FreeingCallback state = { which == RetiringCallback::KeyUp ? PUGL_KEY_RELEASE : PUGL_KEY_PRESS, 0, false };
+    puglSetHandle(view, &state);
+    puglSetEventFunc(view, onFreeingEvent);
+    puglSetBackend(view, puglStubBackend());
+    puglSetSizeHint(view, PUGL_DEFAULT_SIZE, 320, 240);
+    if (parent)
+        puglSetParent(view, reinterpret_cast<PuglNativeView>(parent));
+    DAF_ASSERT_EQUAL(puglRealize(view), PUGL_SUCCESS, "view to free realizes");
+
+    PuglWrapperView* const wrapper = view->impl->wrapperView;
+    LifetimeWitness* const witness = [LifetimeWitness new];
+    objc_setAssociatedObject(wrapper, &kWitness, witness, OBJC_ASSOCIATION_RETAIN);
+    [witness release];
+
+    @autoreleasepool
+    {
+        if (which == RetiringCallback::KeyDown)
+            [wrapper keyDown:keyEvent(NSEventTypeKeyDown)];
+        else if (which == RetiringCallback::KeyUp)
+            [wrapper keyUp:keyEvent(NSEventTypeKeyUp)];
+        else // Caps Lock is a press and a release in one call
+            [wrapper flagsChanged:keyEvent(NSEventTypeFlagsChanged, NSEventModifierFlagCapsLock, 0x39)];
+    }
+    DAF_ASSERT_EQUAL(state.events, 1u, "a freed view gets no more key events");
+    DAF_ASSERT_EQUAL(state.goneInCallback, false, "a wrapper outlives the callback that frees its view");
     [parent release];
     puglFreeWorld(world);
     return 0;
@@ -477,6 +552,10 @@ int main(int argc, char** argv)
         for (const auto& callback : callbacks)
             if (runRetiringCallback(callback.which) != 0)
                 return 1;
+        for (const bool embedded : {true, false})
+            for (const RetiringCallback which : {RetiringCallback::KeyDown, RetiringCallback::KeyUp, RetiringCallback::Flags})
+                if (runFreeingCallback(which, embedded) != 0)
+                    return 1;
     }
     return 0;
 }

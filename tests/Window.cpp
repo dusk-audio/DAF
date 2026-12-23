@@ -233,6 +233,20 @@ struct PointerProbe : DGL_NAMESPACE::TopLevelWidget
     void onDisplay() override {}
 };
 
+struct ScrollProbe : DGL_NAMESPACE::SubWidget
+{
+    using SubWidget::SubWidget;
+    ScrollEvent last;
+
+    bool onScroll(const ScrollEvent& event) override
+    {
+        last = event;
+        return true;
+    }
+
+    void onDisplay() override {}
+};
+
 // --------------------------------------------------------------------------------------------------------------------
 // Window befriends the plugin wrappers' PluginWindow, which is how a host-provided scale factor reaches
 // Window::PrivateData::setScaleFactor (see UIExporter::notifyScaleFactorChanged). This translation unit
@@ -348,6 +362,18 @@ public:
             event.button.type = kind == kPointerPress ? PUGL_BUTTON_PRESS : PUGL_BUTTON_RELEASE;
             event.button.x = event.button.y = 10.0;
         }
+        Window::PrivateData::puglEventCallback(pData->view, &event);
+    }
+
+    void sendTouchpadScroll(const double pixelX, const double pixelY)
+    {
+        USE_NAMESPACE_DGL;
+        PuglEvent event = {};
+        event.scroll.type = PUGL_SCROLL;
+        event.scroll.flags = PUGL_IS_MOMENTUM;
+        event.scroll.precise = true;
+        event.scroll.pixelX = pixelX;
+        event.scroll.pixelY = pixelY;
         Window::PrivateData::puglEventCallback(pData->view, &event);
     }
 
@@ -593,6 +619,25 @@ int main()
         DAF_ASSERT_EQUAL(win.takeHostCoverPresses(), 0u, "a lifted cover lets presses through");
         DAF_ASSERT_EQUAL(pointer.presses, 2u, "a lifted cover delivers presses to the widget");
         DAF_ASSERT_EQUAL(pointer.scrolls, 1u, "a lifted cover delivers scrolls to the widget");
+    }
+
+    // A touchpad's distance reaches a widget in the pixels that the widget draws with.
+    {
+        Application app(true);
+        DAF_NAMESPACE::PluginWindow win(app, 300, 200, 0.0);
+        DGL_NAMESPACE::TopLevelWidget parent(win);
+        ScrollProbe view(&parent);
+        DAF_ASSERT_EQUAL(view.last.precise || view.last.isMomentum(), false, "an event is neither by default");
+
+        win.sendTouchpadScroll(30.0, -50.0);
+        DAF_ASSERT_EQUAL(view.last.precise && view.last.isMomentum(), true, "the widget learns what kind of scroll it is");
+        DAF_ASSERT_EQUAL(view.last.pixels == DGL_NAMESPACE::Point<double>(30.0, -50.0), true, "and its distance");
+
+        win.setAutoScale(2.0);
+        win.sendTouchpadScroll(30.0, -50.0);
+        DAF_ASSERT_EQUAL(view.last.pixels == DGL_NAMESPACE::Point<double>(15.0, -25.0), true, "auto-scaling applies to it");
+        win.sendPointer(DAF_NAMESPACE::PluginWindow::kPointerScroll);
+        DAF_ASSERT_EQUAL(view.last.delta == DGL_NAMESPACE::Point<double>(0.0, 1.0), true, "but a notch of a wheel stays one line");
     }
 
     // Top-level geometry used to save and restore a window across sessions.

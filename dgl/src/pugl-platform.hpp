@@ -1012,8 +1012,8 @@ PuglStatus puglX11UpdateWithoutExposures(PuglWorld* const world)
 // --------------------------------------------------------------------------------------------------------------------
 // X11 specific, hand a key event no widget used to the window this view is embedded in
 
-void puglX11ForwardKeyToParent(const PuglView* const view,
-                               const bool press, const uint keycode, const uint mods, const uint time)
+void puglX11ForwardKeyToParent(const PuglView* const view, const bool press, const bool repeat,
+                               const uint keycode, const uint mods, const uint time)
 {
     if (view->parent == 0 || keycode == 0)
         return;
@@ -1034,6 +1034,15 @@ void puglX11ForwardKeyToParent(const PuglView* const view,
                      | ((mods & kModifierControl) ? ControlMask : 0U)
                      | ((mods & kModifierAlt)     ? Mod1Mask    : 0U)
                      | ((mods & kModifierSuper)   ? Mod4Mask    : 0U);
+
+    // A press cannot say that it is a repeat, but a release at the same time does. That is what a client gets
+    // for a key that is held, unless it has asked the server to leave out the releases, as the view has.
+    if (repeat)
+    {
+        xkey.type = KeyRelease;
+        XSendEvent(display, xkey.window, True, KeyReleaseMask, &xevent);
+        xkey.type = KeyPress;
+    }
 
     XSendEvent(display, xkey.window, True, press ? KeyPressMask : KeyReleaseMask, &xevent);
     XFlush(display);

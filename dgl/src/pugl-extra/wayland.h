@@ -154,12 +154,16 @@ typedef struct {
   double    time;  ///< Event time of the originating press, in seconds
 } PuglWaylandKeyRepeat;
 
-/// Scroll deltas accumulated between wl_pointer.frame events
+/// What one frame of wl_pointer events says about scrolling, with Pugl's signs
 typedef struct {
-  double   dx;         ///< Horizontal distance in lines
-  double   dy;         ///< Vertical distance in lines
-  bool     any;        ///< Whether any axis event was seen in this frame
+  double   dx;         ///< Horizontal distance in surface coordinates
+  double   dy;         ///< Vertical distance in surface coordinates
+  double   notchesX;   ///< Horizontal distance in notches of a wheel, from version 8 of wl_pointer
+  double   notchesY;   ///< Vertical distance in notches of a wheel, from version 8 of wl_pointer
+  int32_t  clicksX;    ///< Horizontal count of a wheel's whole notches, before version 8 of wl_pointer
+  int32_t  clicksY;    ///< Vertical count of a wheel's whole notches, before version 8 of wl_pointer
   bool     discrete;   ///< Whether the source is a detented wheel
+  bool     measured;   ///< Whether the source is a touchpad, or something else that has no notches
   uint32_t time;       ///< Timestamp of the most recent axis event
 } PuglWaylandScroll;
 
