@@ -160,6 +160,8 @@ typedef struct {
   double   dy;         ///< Vertical distance in surface coordinates
   double   notchesX;   ///< Horizontal distance in notches of a wheel, from version 8 of wl_pointer
   double   notchesY;   ///< Vertical distance in notches of a wheel, from version 8 of wl_pointer
+  int32_t  clicksX;    ///< Horizontal count of a wheel's whole notches, before version 8 of wl_pointer
+  int32_t  clicksY;    ///< Vertical count of a wheel's whole notches, before version 8 of wl_pointer
   bool     discrete;   ///< Whether the source is a detented wheel
   bool     measured;   ///< Whether the source is a touchpad, or something else that has no notches
   uint32_t time;       ///< Timestamp of the most recent axis event

@@ -67,6 +67,7 @@ static Bool testFilterEvent(XEvent* const event, const ::Window window)
 
 #include <clocale>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 #ifdef DGL_RUNTIME_BACKEND
@@ -284,6 +285,23 @@ static int checkKeys(DGL_NAMESPACE::PuglView* const view, Display* const host, c
     key(KeyPress);
     key(KeyRelease);
     DAF_ASSERT_EQUAL(takeKeys(), std::string("PcrcrcR"), "a key that is still held after another grab is");
+
+    // A client can send that event too, which says nothing about the keyboard.
+    const auto sendKeymap = [&](const char held) {
+        XEvent event = {};
+        event.xkeymap.type = KeymapNotify;
+        std::memset(event.xkeymap.key_vector, held, sizeof(event.xkeymap.key_vector));
+        XSendEvent(host, window, False, KeymapStateMask, &event);
+        XSync(host, False);
+        XSync(display, False);
+        puglUpdate(world, 0.0);
+    };
+    sendKeymap(~0);
+    key(KeyPress);
+    sendKeymap(0);
+    key(KeyPress);
+    key(KeyRelease);
+    DAF_ASSERT_EQUAL(takeKeys(), std::string("PcrcR"), "which keys are down does not depend on what a client sends");
 
     // Clients can leave out the time of what they send.
     const auto tap = [&](const int presses) {

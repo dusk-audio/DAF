@@ -1743,6 +1743,20 @@ puglWaylandMods(const PuglWorldInternals* const impl)
   return impl->mods;
 }
 
+/// Return a scroll distance in lines. Desktops do not agree on the distance of a notch, so a count comes first.
+static double
+puglWaylandScrollLines(const double distance, const double notches, const int32_t clicks)
+{
+  if (notches != 0.0) {
+    return notches;
+  }
+
+  // The count of whole notches leaves out what a high-resolution wheel moves in between. If it comes with
+  // the last part of a notch, the distance is less than a line for each, and the other parts had theirs.
+  const double lines = distance / PUGL_WAYLAND_AXIS_PER_LINE;
+  return clicks && lines / clicks >= 1.0 ? clicks : lines;
+}
+
 static void
 puglWaylandFlushScroll(PuglWorldInternals* const impl)
 {
@@ -1752,9 +1766,8 @@ puglWaylandFlushScroll(PuglWorldInternals* const impl)
   // Nothing carries over, not even the source of a frame that only ends a movement.
   memset(&impl->scroll, 0, sizeof(impl->scroll));
 
-  // Desktops do not agree on the distance of a notch.
-  const double dx = scroll.notchesX != 0.0 ? scroll.notchesX : scroll.dx / PUGL_WAYLAND_AXIS_PER_LINE;
-  const double dy = scroll.notchesY != 0.0 ? scroll.notchesY : scroll.dy / PUGL_WAYLAND_AXIS_PER_LINE;
+  const double dx = puglWaylandScrollLines(scroll.dx, scroll.notchesX, scroll.clicksX);
+  const double dy = puglWaylandScrollLines(scroll.dy, scroll.notchesY, scroll.clicksY);
   if (!view || (dx == 0.0 && dy == 0.0)) {
     return;
   }
@@ -2054,11 +2067,17 @@ puglWaylandPointerAxisStop(void* const              PUGL_UNUSED(data),
 static void
 puglWaylandPointerAxisDiscrete(void* const              data,
                                struct wl_pointer* const PUGL_UNUSED(pointer),
-                               const uint32_t           PUGL_UNUSED(axis),
-                               const int32_t            PUGL_UNUSED(discrete))
+                               const uint32_t           axis,
+                               const int32_t            discrete)
 {
-  // The count leaves out what a high-resolution wheel moves in between.
-  ((PuglWorldInternals*)data)->scroll.discrete = true;
+  PuglWorldInternals* const impl = (PuglWorldInternals*)data;
+
+  impl->scroll.discrete = true;
+  if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+    impl->scroll.clicksY -= discrete;
+  } else {
+    impl->scroll.clicksX += discrete;
+  }
 }
 
 #if defined(WL_POINTER_AXIS_VALUE120_SINCE_VERSION)

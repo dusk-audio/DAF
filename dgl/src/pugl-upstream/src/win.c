@@ -885,18 +885,6 @@ forgetMenuKey(PuglInternals* const impl, const WPARAM key)
   }
 }
 
-/// Make up for the releases that went to the window's menu while it was open
-static void
-postMenuKeyReleases(PuglInternals* const impl)
-{
-  for (unsigned i = 0U; i < 2U; ++i) {
-    // One that is still down sends its release as usual.
-    if (impl->menuKeys[i] && GetKeyState((int)menuKeyCodes[i]) >= 0) {
-      PostMessageW(impl->hwnd, WM_KEYUP, menuKeyCodes[i], impl->menuKeys[i]);
-    }
-  }
-}
-
 static void
 initKeyEvent(PuglKeyEvent* event,
              PuglView*     view,
@@ -941,6 +929,23 @@ initKeyEvent(PuglKeyEvent* event,
 
     event->key = puglDecodeUTF16(
       buf, ToUnicode(vkey, vcode, keyboardState, buf, 4, 1 << 2));
+  }
+}
+
+/// Make up for the releases that went to the window's menu while it was open
+static void
+releaseMenuKeys(PuglView* const view, const HWND hwnd)
+{
+  // Whatever an event calls may free the view.
+  for (unsigned i = 0U; i < 2U && (PuglView*)GetWindowLongPtrW(hwnd, GWLP_USERDATA) == view; ++i) {
+    const LPARAM release = view->impl->menuKeys[i];
+    // One that is still down sends its release as usual.
+    if (release && GetKeyState((int)menuKeyCodes[i]) >= 0) {
+      PuglEvent event = {{PUGL_NOTHING, 0U}};
+      view->impl->menuKeys[i] = 0;
+      initKeyEvent(&event.key, view, false, menuKeyCodes[i], release);
+      puglDispatchEvent(view, &event);
+    }
   }
 }
 
@@ -1459,10 +1464,12 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     puglDispatchSimpleEvent(view, PUGL_LOOP_LEAVE);
     handleConfigure(view, &event);
     break;
-  case WM_EXITMENULOOP:
-    postMenuKeyReleases(view->impl);
+  case WM_EXITMENULOOP: {
+    const HWND hwnd = view->impl->hwnd;
     puglDispatchSimpleEvent(view, PUGL_LOOP_LEAVE);
-    break;
+    releaseMenuKeys(view, hwnd);
+    return 0;
+  }
   case WM_GETMINMAXINFO: {
     // Track sizes include the frame and title bar, while Pugl size hints describe the client.
     mmi = (MINMAXINFO*)lParam;
@@ -1579,6 +1586,8 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
       }
       event.any.flags |= PUGL_IS_REPEAT;
+    } else {
+      forgetMenuKey(view->impl, wParam);
     }
     view->impl->hostKeys[wParam & 0xFF] = false;
     initKeyEvent(&event.key, view, true, wParam, lParam);

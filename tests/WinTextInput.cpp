@@ -9,6 +9,7 @@
 
 #include <cassert>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -110,6 +111,7 @@ struct InputEvent {
 
 static std::string keys; // P is a press, r a repeated one and R a release
 static bool usesKeys = true;
+static std::function<void()> whenLoopEnds;
 static HWND activatedByKey = nullptr; // The window that a press makes the active one, if any
 
 static PuglStatus onEvent(PuglView* view, const PuglEvent* event)
@@ -129,6 +131,8 @@ static PuglStatus onEvent(PuglView* view, const PuglEvent* event)
             SetActiveWindow(activatedByKey);
         return usesKeys ? PUGL_SUCCESS : PUGL_UNSUPPORTED;
     }
+    else if (event->type == PUGL_LOOP_LEAVE && whenLoopEnds)
+        whenLoopEnds();
     return PUGL_SUCCESS;
 }
 
@@ -399,12 +403,28 @@ int main()
         }
         SendMessageW(hwnd, WM_ENTERMENULOOP, FALSE, 0);
         SendMessageW(hwnd, WM_EXITMENULOOP, FALSE, 0);
-        assert(puglUpdate(world, 0) == PUGL_SUCCESS && keys == "PPRR");
+        assert(keys == "PPRR"); // at once, or they could come after the next press of the keys
         SendMessageW(hwnd, WM_EXITMENULOOP, FALSE, 0);
         assert(puglUpdate(world, 0) == PUGL_SUCCESS && keys == "PPRR");
     };
     closeMenu(false);
     closeMenu(true);
+
+    // What the view calls when the menu closes can bring it the releases, or the next press of a key.
+    const auto sendWhenMenuCloses = [&](const UINT message, const LPARAM bits) {
+        SendMessageW(hwnd, WM_SYSKEYDOWN, VK_SPACE, 1 | (LPARAM(1) << 29));
+        assert(puglUpdate(world, 0) == PUGL_SUCCESS);
+        keys.clear();
+        whenLoopEnds = [=] { SendMessageW(hwnd, message, VK_SPACE, 1 | bits); };
+        SendMessageW(hwnd, WM_ENTERMENULOOP, FALSE, 0);
+        SendMessageW(hwnd, WM_EXITMENULOOP, FALSE, 0);
+        whenLoopEnds = nullptr;
+        assert(puglUpdate(world, 0) == PUGL_SUCCESS);
+        return keys;
+    };
+    assert(sendWhenMenuCloses(WM_KEYUP, LPARAM(3) << 30) == "RR"); // of Space and of Alt
+    assert(sendWhenMenuCloses(WM_KEYDOWN, 0) == "PR"); // Space stays down, Alt goes up
+    SendMessageW(hwnd, WM_KEYUP, VK_SPACE, 1 | (LPARAM(3) << 30));
 
     // A view that closes or hides its window with the keys makes another window the active one, which stays open.
     const HWND other = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 320, 240, nullptr, nullptr, nullptr, nullptr);

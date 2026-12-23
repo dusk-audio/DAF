@@ -1089,8 +1089,23 @@ static void testHostPointer()
     assert(event.precise && near(event.pixelX, 6.0) && near(event.dx, 0.4) && near(event.dy, 0.0));
     event = scroll(WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_VERTICAL_SCROLL, 15.0, 120);
     assert(!event.precise && near(event.pixelX, 0.0) && near(event.pixelY, 0.0) && event.direction == PUGL_SCROLL_DOWN);
-   #if defined(WL_POINTER_AXIS_VALUE120_SINCE_VERSION)
     assert(near(event.dy, -1.0));
+
+    // Before version 8 of the pointer there is only a count of whole notches.
+    const auto click = [&](const uint32_t axis, const double value, const int32_t count) {
+        wl::puglWaylandPointerAxisDiscrete(impl, pointer, axis, count);
+        return scroll(WL_POINTER_AXIS_SOURCE_WHEEL, axis, value, 0);
+    };
+    event = click(WL_POINTER_AXIS_VERTICAL_SCROLL, 15.0, 1);
+    assert(!event.precise && near(event.dy, -1.0) && event.direction == PUGL_SCROLL_DOWN);
+    event = click(WL_POINTER_AXIS_VERTICAL_SCROLL, -30.0, -2);
+    assert(near(event.dy, 2.0) && event.direction == PUGL_SCROLL_UP);
+    event = click(WL_POINTER_AXIS_HORIZONTAL_SCROLL, 15.0, 1);
+    assert(near(event.dx, 1.0) && near(event.dy, 0.0) && event.direction == PUGL_SCROLL_RIGHT);
+    // A high-resolution wheel can send it with the last part of a notch.
+    event = click(WL_POINTER_AXIS_VERTICAL_SCROLL, 2.5, 1);
+    assert(near(event.dy, -0.25) && event.direction == PUGL_SCROLL_DOWN);
+   #if defined(WL_POINTER_AXIS_VALUE120_SINCE_VERSION)
     event = scroll(WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_VERTICAL_SCROLL, -3.75, -30);
     assert(!event.precise && near(event.dy, 0.25) && event.direction == PUGL_SCROLL_UP);
 

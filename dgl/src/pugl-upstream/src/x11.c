@@ -2727,7 +2727,10 @@ dispatchX11Events(PuglWorld* const world)
     } else if (xevent.type == EnterNotify) {
       world->impl->keymapMode = xevent.xcrossing.mode;
     } else if (xevent.type == KeymapNotify) {
-      updateHeldKeys(world->impl, &xevent.xkeymap);
+      // One that a client sends says nothing about the keyboard, as with the keys it sends.
+      if (!xevent.xkeymap.send_event) {
+        updateHeldKeys(world->impl, &xevent.xkeymap);
+      }
       continue;
     }
 

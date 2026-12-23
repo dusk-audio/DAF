@@ -623,6 +623,45 @@ static int testKnobRightClickAndWheel()
         DAF_ASSERT_EQUAL(approx(knob.value, 3.0f, 0.0f), true, "a notch the other way starts anew");
         turn(-0.6f, 5);
         DAF_ASSERT_EQUAL(approx(knob.value, 0.0f, 0.0f), true, "parts that make three notches move three steps");
+        turn(0.5f, 1);
+        turn(1.0f, 1);
+        DAF_ASSERT_EQUAL(approx(knob.value, 1.0f, 0.0f), true, "a whole notch after a part moves one step");
+        turn(0.5f, 1);
+        DAF_ASSERT_EQUAL(approx(knob.value, 2.0f, 0.0f), true, "and leaves the part for the next notch");
+        turn(2.5f, 1);
+        turn(0.5f, 1);
+        DAF_ASSERT_EQUAL(approx(knob.value, 5.0f, 0.0f), true, "what one frame has beyond two notches counts as well");
+    }
+    // Where a notch travels nearly a step or a little more, the parts still move a step for each notch.
+    for (const float top : { 30.0f, 40.0f, 50.0f, 60.0f })
+    {
+        for (const float part : { 0.375f, 0.6f, 0.75f, 0.95f, 1.5f, 1.9f })
+        {
+            Harness gui;
+            KnobRig knob(gui, dw::Range(0.0f, top).withInterval(1.0f), 0.0f, 0.0f);
+            knob.moveTo(100.0f, 100.0f);
+            float turned = 0.0f;
+            for (; turned < 12.0f; turned += part)
+            {
+                gui.wheel(part);
+                knob.step();
+            }
+            const float least = std::floor(turned + 0.001f);
+            const float most = turned * std::max(1.0f, top * 0.02f) + 0.001f;
+            DAF_ASSERT_EQUAL(knob.value >= least && knob.value <= most, true, "no part of a notch is lost or counts twice");
+        }
+    }
+    {
+        // Whole notches of the same knob each move the nearest number of steps.
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 70.0f).withInterval(1.0f), 0.0f, 0.0f);
+        knob.moveTo(100.0f, 100.0f);
+        for (int i = 0; i < 3; ++i)
+        {
+            gui.wheel(1.0f);
+            knob.step();
+        }
+        DAF_ASSERT_EQUAL(approx(knob.value, 3.0f, 0.0f), true, "whole notches leave nothing behind");
     }
     {
         Harness gui;

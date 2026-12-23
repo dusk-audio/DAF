@@ -122,6 +122,26 @@ int main()
         if (turn(0.6, 5) != 0)
             return 1;
         DAF_ASSERT_SAFE_EQUAL(knob.getValue(), 50.0f + 3.0f * notch, "parts that make three notches turn it three times");
+        knob.setValue(50.0f);
+        if (turn(0.5, 1) != 0 || turn(1.0, 1) != 0)
+            return 1;
+        DAF_ASSERT_SAFE_EQUAL(knob.getValue(), 50.0f + notch, "a whole notch after a part turns it once");
+        if (turn(0.5, 1) != 0)
+            return 1;
+        DAF_ASSERT_SAFE_EQUAL(knob.getValue(), 50.0f + 2.0f * notch, "and leaves the part for the next notch");
+        if (turn(1.5, 1) != 0 || turn(0.5, 1) != 0)
+            return 1;
+        DAF_ASSERT_SAFE_EQUAL(knob.getValue(), 50.0f + 4.0f * notch, "what one event has beyond a notch counts as well");
+        if (turn(0.5, 1) != 0)
+            return 1;
+        scroll.precise = true;
+        if (turn(0.5, 1) != 0)
+            return 1;
+        scroll.precise = false;
+        DAF_ASSERT_SAFE_EQUAL(knob.getValue(), 50.0f + 5.0f * notch, "a touchpad turns it at once");
+        if (turn(0.5, 1) != 0)
+            return 1;
+        DAF_ASSERT_SAFE_EQUAL(knob.getValue(), 50.0f + 5.0f * notch, "and leaves nothing for the wheel");
     }
    #endif
 

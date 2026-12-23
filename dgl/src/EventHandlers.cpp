@@ -565,15 +565,18 @@ struct KnobEventHandler::PrivateData {
         // A high-resolution wheel sends fractions of a notch, and the knob turns once for all of them.
         // On macOS a fraction can be a whole notch of a wheel that turns slowly, and in a browser that
         // is up to its idea of a line.
-        const double notches = ev.delta.getY();
-        if (! ev.precise && std::abs(notches) < 1.0)
+        if (! ev.precise)
         {
+            const double notches = ev.delta.getY();
             if (wheelRest * notches < 0.0)
                 wheelRest = 0.0;
             wheelRest += notches;
-            if (std::abs(wheelRest) < 0.999)
+            // An event turns the knob once, however many whole notches it completes. What is left of
+            // the last one counts towards the next event.
+            const double whole = std::trunc(wheelRest + (notches > 0.0 ? 0.001 : -0.001));
+            if (std::abs(whole) < 1.0)
                 return true;
-            wheelRest -= notches > 0.0 ? 1.0 : -1.0;
+            wheelRest -= whole;
         }
         else
         {

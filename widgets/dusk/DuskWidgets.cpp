@@ -1004,19 +1004,29 @@ KnobResult knob(Context& ctx, const char* const id, const ImVec2 centre, const f
            #endif
             const float target = range.fromNorm(range.toNorm(result.value) + wheel * style.wheelStep);
             const float delta = target - result.value;
+            const float travel = std::fabs(delta);
+            const float notches = std::floor(std::fabs(wheel) + 0.001f);
+            float distance = std::max(range.interval * std::max(1.0f, notches), travel);
            #if defined(__APPLE__) || defined(__EMSCRIPTEN__)
             const bool collecting = false;
            #else
-            const bool collecting = std::fabs(wheel) < 0.999f && std::fabs(delta) < range.interval;
-            // What the parts have beyond the notch that they made counts towards the next one.
-            const bool madeNotch = !collecting && std::fabs(io.MouseWheel) < 0.999f && std::fabs(delta) < range.interval;
-            storage->SetFloat(wheelRest, collecting ? wheel : madeNotch ? wheel - (wheel > 0.0f ? 1.0f : -1.0f) : 0.0f);
+            const float turned = std::fabs(wheel);
+            const bool collecting = turned < 0.999f && travel < range.interval;
+            float left = collecting ? turned : 0.0f;
+            if (!collecting && range.interval > 0.0f && turned - notches > 0.001f)
+            {
+                // With a part of a notch the knob only moves by the steps that are complete, and what is
+                // left counts towards the next one. A step takes a notch, or less if a notch travels further.
+                const bool stepPerNotch = travel < range.interval * turned;
+                const float steps = stepPerNotch ? notches : std::floor(travel / range.interval + 0.001f);
+                distance = range.interval * steps;
+                left = std::max(0.0f, turned - (stepPerNotch ? steps : turned * distance / travel));
+            }
+            storage->SetFloat(wheelRest, std::copysign(left, wheel));
            #endif
             if (!collecting && differs(delta, 0.0f))
             {
-                const float notches = std::max(1.0f, std::floor(std::fabs(wheel)));
-                result.value = range.snap(result.value + std::max(range.interval * notches, std::fabs(delta))
-                                                             * (delta < 0.0f ? -1.0f : 1.0f));
+                result.value = range.snap(result.value + (delta < 0.0f ? -distance : distance));
                 // A notch while the knob is held moves the drag with it, or the next frame of
                 // the drag would put the value back.
                 if (result.dragging)
