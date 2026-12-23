@@ -3046,6 +3046,13 @@ private:
     // the lock and calls them without it. A unit disposed on another thread meanwhile waits for its own listeners to
     // return (`calls`); on the main thread, from inside one of them, it does not wait for itself, and the watch reads
     // nothing of it once its listeners have run.
+    //
+    // Known limit: a listener removed off the main thread is waited for as well, and that is a deadlock if the remover
+    // holds a lock that the listener takes. The system's own event listeners are such a pair: a host that calls
+    // AUEventListenerRemoveEventType() for a property on another thread, in the moment the main thread tells that
+    // property, hangs. For the latency it has always been so, for the bypass since the watch tells of it too. The moment
+    // is short: it takes constant automation and thousands of removals to hit it. Not to wait is no way out, and nor is
+    // to give up after a while: the listener's object is freed when the removal returns. AUListenerDispose() is fine.
     struct ListenerWatch
     {
         struct Call {
