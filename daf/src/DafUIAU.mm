@@ -245,9 +245,7 @@ public:
     // for a call in flight, so the lock adds no wait on any UI or plugin code.
     void requestPluginValues()
     {
-        std::unique_lock<std::recursive_mutex> guard;
-        if (fLink != nullptr)
-            guard = std::unique_lock<std::recursive_mutex>(fLink->lock());
+        const AUUILinkGuard guard(fLink);
 
         const AudioUnit component = fComponent.load();
         if (component == nullptr)
@@ -350,9 +348,8 @@ private:
     void idleCallback()
     {
         // under the link's lock: an instance disposed on another thread waits for this tick to end
-        std::unique_lock<std::recursive_mutex> guard;
-        if (fLink != nullptr)
-            guard = std::unique_lock<std::recursive_mutex>(fLink->lock());
+        AUUILink* const link = fLink;
+        const AUUILinkGuard guard(link);
 
         const AudioUnit component = fComponent.load();
         if (component == nullptr)
@@ -361,6 +358,10 @@ private:
         // what render left for the listeners since the last tick, this UI's meters first of all
         const uint16_t magic = 1337;
         AudioUnitSetProperty(component, 'DPFt', kAudioUnitScope_Global, 0, &magic, sizeof(uint16_t));
+
+        // the plugin UI may have run the main run loop when told, and the host closed this view in there
+        if (link != nullptr && ! link->isAttached(this))
+            return;
 
         fUI.idleFromNativeIdle();
     }
@@ -467,9 +468,7 @@ private:
 
         // On the main thread under the link's lock, as an idle tick: the unit's listener watch calls from its timer,
         // outside of any call into the unit that an instance disposed on another thread would wait for.
-        std::unique_lock<std::recursive_mutex> guard;
-        if (pthread_main_np() != 0 && self->fLink != nullptr)
-            guard = std::unique_lock<std::recursive_mutex>(self->fLink->lock());
+        const AUUILinkGuard guard(pthread_main_np() != 0 ? self->fLink : nullptr);
 
         // detached: a notification on its way when the instance was disposed (listeners are told from a copy)
         const AudioUnit unit = self->fComponent.load();

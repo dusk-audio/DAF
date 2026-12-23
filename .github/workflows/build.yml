@@ -207,8 +207,9 @@ jobs:
         ./build/tests/AULatencyWatch
         ./build/tests/AUNotifications
     # A host keeping an AU's view past its unit, on a real bundle loaded by its path. USE_WEB_VIEW=true matches the DGL
-    # library the first step built, which the bundle links. A failure's last lines also go into an annotation, which the
-    # run's summary shows without the log.
+    # library the first step built, which the bundle links. Scenario 11 runs again with guard malloc: letting go of the
+    # lock in a freed link is only seen there. A failure's last lines also go into an annotation, which the run's summary
+    # shows without the log.
     - name: AU view outliving its unit
       if: ${{ runner.os == 'macOS' }}
       env:
@@ -219,6 +220,8 @@ jobs:
         make -C tests ../build/tests/AUViewDispose USE_WEB_VIEW=false -j5
         status=0
         ./build/tests/AUViewDispose bin/d_au_view_test.component > build/tests/AUViewDispose.log 2>&1 || status=$?
+        [ "$status" -ne 0 ] || DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib ./build/tests/AUViewDispose \
+          bin/d_au_view_test.component 11 >> build/tests/AUViewDispose.log 2>&1 || status=$?
         cat build/tests/AUViewDispose.log
         if [ "$status" -ne 0 ]; then
           message=$(grep -v 'TODO Lookup' build/tests/AUViewDispose.log | tail -n 3 | tr '\n' ' ')

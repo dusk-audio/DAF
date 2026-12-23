@@ -53,6 +53,13 @@ START_NAMESPACE_DAF
    tick, the setup or the values request makes into the unit do not wait for the dispose either: AudioToolbox waits for
    a call in flight before it closes the unit, and answers new ones with an error at once.
 
+   A UI callback may run the main run loop, to show an alert for one, and the host close the view in there: the UI is
+   gone when that callback returns, and the link is as well if the unit is disposed too. So a UI takes the lock through
+   AUUILinkGuard, which holds a reference on the link, and reads nothing of its own afterwards unless isAttached(). The
+   unit cannot be disposed in there when the callback runs inside a call into the unit, though: AudioToolbox waits for
+   that call, which waits for the dispose. The host's own value and preset changes on the main thread are such calls,
+   and so is the UI's request on its idle tick for the parameters that are left for it.
+
    It does not guarantee more. A unit disposed on another thread does not wait for the plugin UI's construction, which
    comes before the attach, nor for a paint, an input event, a host resize or the UI's destruction in progress, so any
    of those can still read the plugin as it goes; waiting for them would deadlock a host whose own AppKit callbacks,
@@ -94,6 +101,16 @@ public:
     std::recursive_mutex& lock() noexcept
     {
         return fLock;
+    }
+
+    // UI side, under the lock: whether this UI is still tied to a living instance, false if either is gone. Only the
+    // pointer is compared, so the UI may have been destroyed.
+    bool isAttached(const void* const ptr) const noexcept
+    {
+        for (std::vector<Client>::const_iterator it = fClients.begin(); it != fClients.end(); ++it)
+            if (it->ptr == ptr)
+                return true;
+        return false;
     }
 
     // UI side: `detach(ptr)` is called once, under the lock and on the thread disposing the instance, unless the UI
@@ -149,6 +166,40 @@ private:
     ~AUUILink() noexcept {}
 
     DAF_DECLARE_NON_COPYABLE(AUUILink)
+};
+
+// --------------------------------------------------------------------------------------------------------------------
+
+/**
+   Holds the link's lock, and a reference on the link: the lock is still there to be let go when both the UI and the
+   instance went away meanwhile. Does nothing without a link.
+ */
+class AUUILinkGuard
+{
+public:
+    explicit AUUILinkGuard(AUUILink* const link)
+        : fLink(link)
+    {
+        if (fLink != nullptr)
+        {
+            fLink->retain();
+            fLink->lock().lock();
+        }
+    }
+
+    ~AUUILinkGuard()
+    {
+        if (fLink != nullptr)
+        {
+            fLink->lock().unlock();
+            fLink->release();
+        }
+    }
+
+private:
+    AUUILink* const fLink;
+
+    DAF_DECLARE_NON_COPYABLE(AUUILinkGuard)
 };
 
 // --------------------------------------------------------------------------------------------------------------------

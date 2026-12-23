@@ -21,7 +21,7 @@
 //
 //   AUViewDispose <path to d_au_view_test.component> [scenario]
 //
-// With a scenario number (1 to 10, in the order below), that scenario alone.
+// With a scenario number (1 to 12, in the order below), that scenario alone.
 //
 // Loads the bundle tests/au-view builds (`make -C tests/au-view au`) by its path, nothing installed. Each scenario
 // makes a unit, renders a few blocks, creates its view the way a host does (kAudioUnitProperty_CocoaUI) and runs the
@@ -41,11 +41,13 @@
 //   for: the UI it makes must start detached, with no idle timer running and no call on the unit
 // - from another thread while the unit's own timer tells the UI of a parameter that thread has changed (the UI sleeps
 //   there, plugin pointer in hand), which the dispose waits for
+// - from the main run loop that the UI runs when it is told of a parameter, as one showing an alert does, with the
+//   view closed before: by the unit's timer, or on the UI's own idle tick, where only the view closes
 // The UI exits the process, failing the test, when its idle runs or it reads its plugin after the plugin was deleted
 // (tests/au-view/ViewDisposeUI.cpp). This host fails it when one of the plugin's idle timers is still running once a
 // unit is disposed, or when the plugin calls a unit after the unit was disposed, which libAUViewDisposeWatch watches
 // (AUViewDisposeWatch.hpp). Run under AddressSanitizer as well (CI), which catches a use after free anywhere else,
-// outside the UI's own reads.
+// outside the UI's own reads, and scenario 11 with guard malloc, which catches a freed link's lock being let go.
 //
 // Not tested, as it is not guaranteed (see daf/src/DafPluginAUUILink.hpp): a unit disposed on another thread during
 // the plugin UI's construction (what it reads of the plugin then, not the detached UI it ends up as), a paint, an
@@ -662,6 +664,60 @@ void disposeOnAnotherThreadWhileTheUIIsToldOfAParameter()
     end();
 }
 
+// The host closes the view as soon as the UI is busy, and then disposes the unit if asked to.
+struct CloseWhenBusy
+{
+    AudioUnit unit;
+    NSView* view;
+    bool disposesToo, done;
+};
+
+void closeWhenBusy(CFRunLoopTimerRef, void* const arg)
+{
+    CloseWhenBusy& c = *static_cast<CloseWhenBusy*>(arg);
+    if (c.done || parameter(c.unit, kParameterUIBusy) < 0.5f)
+        return;
+    c.done = true;
+    releaseView(c.view);
+    if (c.disposesToo)
+        dispose(c.unit);
+}
+
+// The UI runs the main run loop when it is told of a parameter, and there the host closes the view, which destroys the
+// UI in its own callback: the wrapper must touch neither afterwards, nor a link that went with the unit. The unit's
+// timer tells the UI, or, with `onIdle`, the UI's own idle tick asks for it. That is a call into the unit, inside of
+// which the host cannot dispose it (see daf/src/DafPluginAUUILink.hpp).
+void closeTheViewFromTheRunLoopOfTheUI(const char* const scenario, const bool onIdle)
+{
+    begin(scenario);
+    AudioUnit const unit = newUnit();
+    setenv("DAF_TEST_AU_VIEW_SLOW", "modal", 1);
+    CloseWhenBusy c = { unit, newView(unit), ! onIdle, false };
+    unsetenv("DAF_TEST_AU_VIEW_SLOW");
+    waitForTheUI(unit);
+    auViewWatchDropIdleRequests(! onIdle);
+
+    CFRunLoopTimerContext context = {};
+    context.info = &c;
+    CFRunLoopTimerRef const timer = CFRunLoopTimerCreate(nullptr, CFAbsoluteTimeGetCurrent(), 0.001, 0, 0, closeWhenBusy,
+                                                         &context);
+    CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+    std::thread automation([unit] { AudioUnitSetParameter(unit, kParameterEdit, kAudioUnitScope_Global, 0, 1.0f, 0); });
+    automation.join();
+
+    for (int i = 0; i < 500 && ! c.done; ++i)
+        spin(0.01);
+    CFRunLoopTimerInvalidate(timer);
+    CFRelease(timer);
+    auViewWatchDropIdleRequests(false);
+    REQUIRE(c.done, "the UI must be told of the parameter");
+    if (onIdle)
+        dispose(unit);
+    requireTimersStopped();
+    spin(0.3);
+    end();
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -701,6 +757,12 @@ int main(int argc, char* argv[])
         disposeOnAnotherThreadDuringThePluginUIConstruction();
     if (only == 0 || only == 10)
         disposeOnAnotherThreadWhileTheUIIsToldOfAParameter();
+    if (only == 0 || only == 11)
+        closeTheViewFromTheRunLoopOfTheUI("a view closed and its unit disposed from the run loop of a UI told of a "
+                                          "parameter", false);
+    if (only == 0 || only == 12)
+        closeTheViewFromTheRunLoopOfTheUI("a view closed from the run loop of a UI told of a parameter on its idle tick",
+                                          true);
 
     alarm(0);
     std::fprintf(stderr, "AUViewDispose: passed\n");
