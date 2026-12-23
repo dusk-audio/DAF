@@ -304,6 +304,11 @@ public:
         return Window::getClipboardDataOfferTypes();
     }
 
+   #if DAF_PLUGIN_WANT_STATE && DAF_UI_FILE_BROWSER
+    // the answer to UI::requestStateFile() where the host has no file browser of its own
+    void onStateFileSelected(const char* key, const char* filename);
+   #endif
+
 protected:
     uint32_t onClipboardDataOffer() override
     {
@@ -401,7 +406,6 @@ struct UI::PrivateData {
     double scaleFactor;
     uintptr_t winId;
    #if DAF_PLUGIN_WANT_STATE && DAF_UI_FILE_BROWSER
-    char* uiStateFileKeyRequest;
     std::map<std::string,std::string> lastUsedDirnames;
    #endif
     char* bundlePath;
@@ -435,9 +439,6 @@ struct UI::PrivateData {
           fgColor(0xffffffff),
           scaleFactor(1.0),
           winId(0),
-         #if DAF_PLUGIN_WANT_STATE && DAF_UI_FILE_BROWSER
-          uiStateFileKeyRequest(nullptr),
-         #endif
           bundlePath(nullptr),
           initializing(true),
           callbacksPtr(nullptr),
@@ -471,9 +472,6 @@ struct UI::PrivateData {
 
     ~PrivateData() noexcept
     {
-       #if DAF_PLUGIN_WANT_STATE && DAF_UI_FILE_BROWSER
-        std::free(uiStateFileKeyRequest);
-       #endif
         std::free(bundlePath);
     }
 
@@ -534,10 +532,6 @@ inline bool UI::PrivateData::fileRequestCallback(const char* const key)
         return fileRequestCallbackFunc(callbacksPtr, key);
 
    #if DAF_PLUGIN_WANT_STATE && DAF_UI_FILE_BROWSER
-    std::free(uiStateFileKeyRequest);
-    uiStateFileKeyRequest = strdup(key);
-    DAF_SAFE_ASSERT_RETURN(uiStateFileKeyRequest != nullptr, false);
-
     char title[0xff];
     snprintf(title, sizeof(title)-1u, DAF_PLUGIN_NAME ": %s", key);
     title[sizeof(title)-1u] = '\0';
@@ -546,7 +540,12 @@ inline bool UI::PrivateData::fileRequestCallback(const char* const key)
     opts.title = title;
     if  (lastUsedDirnames.count(key))
         opts.startDir = lastUsedDirnames[key].c_str();
-    return window->openFileBrowser(opts);
+
+    const std::string stateKey(key);
+    return window->openFileBrowser(opts, [this, stateKey](const DGL_NAMESPACE::FileBrowserResult& result) {
+        if (result.numPaths != 0)
+            window->onStateFileSelected(stateKey.c_str(), result.paths[0]);
+    });
    #endif
 
     return false;
@@ -563,31 +562,25 @@ inline void PluginWindow::onFileSelected(const char* const filename)
     if (initializing)
         return;
 
-   #if DAF_PLUGIN_WANT_STATE
-    if (char* const key = ui->uiData->uiStateFileKeyRequest)
-    {
-        ui->uiData->uiStateFileKeyRequest = nullptr;
-        if (filename != nullptr)
-        {
-            // notify DSP
-            ui->setState(key, filename);
-
-            // notify UI
-            ui->stateChanged(key, filename);
-
-            // save dirname for next time
-            if (const char* const lastsep = std::strrchr(filename, DAF_OS_SEP))
-                ui->uiData->lastUsedDirnames[key] = std::string(filename, lastsep-filename);
-        }
-        std::free(key);
-        return;
-    }
-   #endif
-
-    puglBackendEnter(pData->view);
+    // this can close the UI, and with it the window
+    const ScopedGraphicsContext context(*this);
     ui->uiFileBrowserSelected(filename);
-    puglBackendLeave(pData->view);
 }
+
+#if DAF_PLUGIN_WANT_STATE
+inline void PluginWindow::onStateFileSelected(const char* const key, const char* const filename)
+{
+    // save dirname for next time
+    if (const char* const lastsep = std::strrchr(filename, DAF_OS_SEP))
+        ui->uiData->lastUsedDirnames[key] = std::string(filename, lastsep-filename);
+
+    // notify DSP
+    ui->setState(key, filename);
+
+    // notify UI
+    ui->stateChanged(key, filename);
+}
+#endif
 #endif
 
 // --------------------------------------------------------------------------------------------------------------------

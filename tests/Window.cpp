@@ -17,8 +17,11 @@
 #undef NDEBUG
 
 #include "tests.hpp"
+#include <algorithm>
 #include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 
 #define DAF_TEST_POINT_CPP
 #define DAF_TEST_WINDOW_CPP
@@ -32,7 +35,18 @@
 #include "dgl/src/TopLevelWidgetPrivateData.cpp"
 #include "dgl/src/Widget.cpp"
 #include "dgl/src/WidgetPrivateData.cpp"
+
+START_NAMESPACE_DGL
+static unsigned contextsLeft = 0;
+static bool testBackendLeave(PuglView* const view)
+{
+    ++contextsLeft;
+    return puglBackendLeave(view);
+}
+END_NAMESPACE_DGL
+#define puglBackendLeave testBackendLeave
 #include "dgl/src/Window.cpp"
+#undef puglBackendLeave
 
 START_NAMESPACE_DGL
 static bool forceRealizeFailure = false;
@@ -89,6 +103,56 @@ END_NAMESPACE_DGL
 # define webViewResize testWebViewResize
 #endif
 
+#ifdef DGL_USE_FILE_BROWSER
+// A file dialog that nobody sees. It has its answer when the test says so.
+START_NAMESPACE_DGL
+static std::vector<FileBrowserHandle> openFileBrowsers;
+static bool fileBrowserAnswered = false;
+static std::function<void()> duringFileBrowserCreate, duringFileBrowserClose;
+static void runOnce(std::function<void()>& step)
+{
+    std::function<void()> once;
+    once.swap(step);
+    if (once)
+        once();
+}
+template <class... Arguments>
+static FileBrowserHandle testFileBrowserCreate(const Arguments&...)
+{
+    static uintptr_t count = 0;
+    const FileBrowserHandle browser = reinterpret_cast<FileBrowserHandle>(++count);
+    openFileBrowsers.push_back(browser);
+    runOnce(duringFileBrowserCreate);
+    return browser;
+}
+static bool testFileBrowserIdle(FileBrowserHandle)
+{
+    return fileBrowserAnswered;
+}
+static void testFileBrowserClose(const FileBrowserHandle browser)
+{
+    openFileBrowsers.erase(std::remove(openFileBrowsers.begin(), openFileBrowsers.end(), browser),
+                           openFileBrowsers.end());
+    runOnce(duringFileBrowserClose);
+}
+static const char* testFileBrowserGetPath(FileBrowserHandle)
+{
+    return "/tmp/a.wav";
+}
+static FileBrowserResult testFileBrowserGetResult(FileBrowserHandle)
+{
+    static const char* const paths[] = { "/tmp/a.wav", "/tmp/b.wav" };
+    const FileBrowserResult result = { paths, 2, 1 };
+    return result;
+}
+END_NAMESPACE_DGL
+# define fileBrowserCreate testFileBrowserCreate
+# define fileBrowserIdle testFileBrowserIdle
+# define fileBrowserClose testFileBrowserClose
+# define fileBrowserGetPath testFileBrowserGetPath
+# define fileBrowserGetResult testFileBrowserGetResult
+#endif
+
 #define puglRealize testRealize
 #include "dgl/src/WindowPrivateData.cpp"
 #undef puglRealize
@@ -96,6 +160,11 @@ END_NAMESPACE_DGL
 #undef webViewDestroy
 #undef webViewIdle
 #undef webViewResize
+#undef fileBrowserCreate
+#undef fileBrowserIdle
+#undef fileBrowserClose
+#undef fileBrowserGetPath
+#undef fileBrowserGetResult
 #include "FrameClockChecks.hpp"
 
 #include "WithoutDisplayChecks.hpp"
@@ -230,6 +299,15 @@ public:
         return pData->appData->world->numViews;
        #endif
     }
+
+   #ifdef DGL_USE_FILE_BROWSER
+    std::string selectedFile;
+
+    void onFileSelected(const char* const filename) override
+    {
+        selectedFile = filename;
+    }
+   #endif
 
     // ----------------------------------------------------------------------------------------------------------------
     // file drops: what the Window hears of pugl's drop events
@@ -761,6 +839,161 @@ int main()
         DAF_ASSERT_EQUAL(win.get(), nullptr, "the window really went");
     }
 
+   #ifdef DGL_USE_FILE_BROWSER
+    // A window's file dialog answers once, to the callback or else to the window, and goes with the window.
+    {
+        typedef DAF_NAMESPACE::PluginWindow W;
+        using DGL_NAMESPACE::FileBrowserOptions;
+        using DGL_NAMESPACE::FileBrowserResult;
+        using DGL_NAMESPACE::openFileBrowsers;
+        Application app(false);
+        std::unique_ptr<W> win(new W(app, 200, 200, 1.0));
+        std::vector<std::string> answers;
+        DAF_ASSERT_EQUAL(win->openFileBrowser(FileBrowserOptions(), [&](const FileBrowserResult& first) {
+            answers.push_back(first.paths[first.numPaths - 1]);
+            DGL_NAMESPACE::fileBrowserAnswered = false;
+            win->openFileBrowser(FileBrowserOptions(), [&](const FileBrowserResult& second) {
+                answers.push_back(second.paths[0]);
+            });
+        }), true, "a dialog opens");
+        app.idle();
+        DAF_ASSERT_EQUAL(answers.size(), 0u, "a dialog without an answer is left alone");
+        DGL_NAMESPACE::fileBrowserAnswered = true;
+        app.idle();
+        DAF_ASSERT_EQUAL(answers.size() == 1 && answers[0] == "/tmp/b.wav", true, "the callback gets the answer");
+        DAF_ASSERT_EQUAL(openFileBrowsers.size(), 1u, "and can open the next dialog");
+        DGL_NAMESPACE::fileBrowserAnswered = true;
+        app.idle();
+        app.idle();
+        DAF_ASSERT_EQUAL(answers.size() == 2 && answers[1] == "/tmp/a.wav", true, "which has an answer of its own");
+        DAF_ASSERT_EQUAL(win->selectedFile.empty() && openFileBrowsers.empty(), true, "nothing is left to answer");
+
+        win->openFileBrowser(FileBrowserOptions());
+        app.idle();
+        DAF_ASSERT_EQUAL(win->selectedFile == "/tmp/a.wav", true, "without a callback the window gets the answer");
+
+        DGL_NAMESPACE::fileBrowserAnswered = false;
+        win->openFileBrowser(FileBrowserOptions());
+        DAF_ASSERT_EQUAL(openFileBrowsers.size(), 1u, "another dialog is open");
+        win.reset();
+        DAF_ASSERT_EQUAL(openFileBrowsers.size(), 0u, "a dialog closes when its window is destroyed");
+    }
+
+    // The callback can hold the last reference to its window, which is then gone as soon as the dialog is. That nothing
+    // uses it any more only shows with AddressSanitizer.
+    {
+        struct W : DAF_NAMESPACE::PluginWindow
+        {
+            explicit W(Application& app) : PluginWindow(app, 160, 160, 1.0) {}
+            ~W() override { close(); }
+        };
+        using DGL_NAMESPACE::FileBrowserOptions;
+        using DGL_NAMESPACE::FileBrowserResult;
+        const char* const ways[] = { "answer", "hide", "close", "another dialog", "quit" };
+        for (const char* const& way : ways)
+        {
+            const size_t index = &way - ways;
+            Application app(false);
+            W before(app);
+            std::shared_ptr<W> owned(new W(app));
+            W after(app);
+            for (W* const window : { &before, owned.get(), &after })
+                window->show();
+
+            unsigned answers = 0;
+            W& win(*owned);
+            const std::weak_ptr<W> alive(owned);
+            DGL_NAMESPACE::fileBrowserAnswered = false;
+            win.openFileBrowser(FileBrowserOptions(), [owned, &answers](const FileBrowserResult&) { ++answers; });
+            owned.reset();
+            app.idle();
+            DAF_ASSERT_EQUAL(alive.expired(), false, "a callback can keep its window alive");
+
+            DGL_NAMESPACE::fileBrowserAnswered = index == 0;
+            switch (index)
+            {
+            case 0: app.idle(); break;
+            case 1: win.hide(); break;
+            case 2: win.close(); break;
+            case 3: win.openFileBrowser(FileBrowserOptions()); break;
+            case 4: app.quit(); break;
+            }
+            DAF_ASSERT_EQUAL(alive.expired(), true, way);
+            DAF_ASSERT_EQUAL(answers, index == 0 ? 1u : 0u, way);
+            DAF_ASSERT_EQUAL(DGL_NAMESPACE::openFileBrowsers.empty(), true, way);
+            DAF_ASSERT_EQUAL(before.isVisible() == (index != 4) && after.isVisible() == (index != 4), true, way);
+        }
+
+        {
+            typedef DAF_NAMESPACE::PluginWindow Plain;
+            Application app(false);
+            std::shared_ptr<Plain> owned(new Plain(app, 160, 160, 1.0));
+            Plain& win(*owned);
+            win.show();
+            win.openFileBrowser(FileBrowserOptions(), [owned](const FileBrowserResult&) {});
+            owned.reset();
+            win.close();
+            DAF_ASSERT_EQUAL(app.isQuitting(), true, "a window that goes with its dialog counts as closed");
+        }
+
+        // Windows sends a window messages while the system makes a dialog or takes it away, and those can do anything.
+        Application app(false);
+        std::unique_ptr<W> win(new W(app));
+        unsigned answers = 0, laterAnswers = 0;
+        const auto open = [&] {
+            return win->openFileBrowser(FileBrowserOptions(), [&](const FileBrowserResult&) { ++answers; });
+        };
+        DGL_NAMESPACE::fileBrowserAnswered = false;
+        win->show();
+        DGL_NAMESPACE::duringFileBrowserCreate = [&] { win->close(); };
+        DAF_ASSERT_EQUAL(open(), false, "a window that closes meanwhile gets no dialog");
+        DAF_ASSERT_EQUAL(DGL_NAMESPACE::openFileBrowsers.empty(), true, "the dialog of a closed window goes");
+
+        const auto openLater = [&] {
+            win->openFileBrowser(FileBrowserOptions(), [&](const FileBrowserResult&) { ++laterAnswers; });
+        };
+        DGL_NAMESPACE::duringFileBrowserCreate = openLater;
+        DAF_ASSERT_EQUAL(open(), false, "another dialog can take the place of one that is not there yet");
+        DAF_ASSERT_EQUAL(DGL_NAMESPACE::openFileBrowsers.size(), 1u, "only the later dialog stays");
+        DGL_NAMESPACE::duringFileBrowserClose = openLater;
+        DAF_ASSERT_EQUAL(open(), false, "another dialog can come while the last one goes");
+        DAF_ASSERT_EQUAL(DGL_NAMESPACE::openFileBrowsers.size(), 1u, "only that one stays");
+        DGL_NAMESPACE::fileBrowserAnswered = true;
+        app.idle();
+        DAF_ASSERT_EQUAL(answers == 0 && laterAnswers == 1, true, "the later dialog has the answer");
+
+        DGL_NAMESPACE::fileBrowserAnswered = false;
+        DGL_NAMESPACE::duringFileBrowserCreate = [&] { win.reset(); };
+        DAF_ASSERT_EQUAL(open(), false, "a window that is destroyed meanwhile gets no dialog");
+        DAF_ASSERT_EQUAL(DGL_NAMESPACE::openFileBrowsers.empty(), true, "the dialog of a destroyed window goes");
+
+        for (const char* const way : { "hide", "close", "another dialog" })
+        {
+            win.reset(new W(app));
+            win->show();
+            open();
+            DGL_NAMESPACE::duringFileBrowserClose = [&] { win.reset(); };
+            if (way[0] == 'h')
+                win->hide();
+            else if (way[0] == 'c')
+                win->close();
+            else
+                DAF_ASSERT_EQUAL(open(), false, "a window that goes with its last dialog gets no other");
+            DAF_ASSERT_EQUAL(win == nullptr && DGL_NAMESPACE::openFileBrowsers.empty(), true, way);
+        }
+
+        W other(app);
+        other.show();
+        win.reset(new W(app));
+        win->show();
+        open();
+        DGL_NAMESPACE::duringFileBrowserClose = [&] { win->close(); };
+        win->close();
+        DAF_ASSERT_EQUAL(app.isQuitting(), false, "a window that closes while it is closing only counts once");
+        DAF_ASSERT_EQUAL(answers, 0u, "none of these has an answer");
+    }
+   #endif
+
    #ifdef DGL_USE_WEB_VIEW
    # if defined(DAF_OS_LINUX) && defined(DGL_USING_X11)
     {
@@ -1013,6 +1246,19 @@ int main()
             }
             DAF_ASSERT_EQUAL(parent.contextIsCurrent(), true, "different-window scope restores its caller");
         }
+    }
+
+    // What runs in a scope can destroy the window, as the answer to a file dialog can.
+    {
+        Application app(true);
+        DAF_NAMESPACE::PluginWindow* const win = new DAF_NAMESPACE::PluginWindow(app, 160, 160, 1.0);
+        const unsigned before = DGL_NAMESPACE::contextsLeft;
+        {
+            const Window::ScopedGraphicsContext scope(*win);
+            DAF_ASSERT_EQUAL(win->contextIsCurrent(), true, "the scope is in the window's context");
+            delete win;
+        }
+        DAF_ASSERT_EQUAL(DGL_NAMESPACE::contextsLeft, before, "a scope leaves a window alone that is gone");
     }
    #endif
 

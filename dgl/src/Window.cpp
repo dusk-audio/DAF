@@ -21,6 +21,7 @@
 #include "../ExternalEditorWindow.hpp"
 
 #include <cstdio>
+#include <cstring>
 
 START_NAMESPACE_DGL
 
@@ -30,6 +31,7 @@ START_NAMESPACE_DGL
 Window::ScopedGraphicsContext::ScopedGraphicsContext(Window& win)
     : window(win),
       ppData(nullptr),
+      alive(win.pData->idleAlive),
       active(false),
       reenter(false)
 {
@@ -55,6 +57,7 @@ Window::ScopedGraphicsContext::ScopedGraphicsContext(Window& win)
 Window::ScopedGraphicsContext::ScopedGraphicsContext(Window& win, Window& transientWin)
     : window(win),
       ppData(transientWin.pData),
+      alive(win.pData->idleAlive),
       active(false),
       reenter(false)
 {
@@ -76,7 +79,8 @@ void Window::ScopedGraphicsContext::done()
 {
     if (active)
     {
-        puglBackendLeave(window.pData->view);
+        if (*alive)
+            puglBackendLeave(window.pData->view);
         active = false;
     }
 
@@ -926,7 +930,18 @@ bool Window::anyWidgetWantsKeyboardFocus()
 #ifdef DGL_USE_FILE_BROWSER
 bool Window::openFileBrowser(const FileBrowserOptions& options)
 {
-    return pData->openFileBrowser(options);
+    return openFileBrowser(options, nullptr);
+}
+
+bool Window::openFileBrowser(const FileBrowserOptions& options,
+                             std::function<void(const FileBrowserResult& result)> callback)
+{
+    FileBrowserOptions windowOptions = options;
+    // On X11 the dialog finds its parent itself, which for an embedded window is the top-level one around it.
+    const char* const handle = getPortalParentHandle();
+    if (windowOptions.parentHandle == nullptr || std::strcmp(windowOptions.parentHandle, handle) == 0)
+        windowOptions.parentHandle = std::strncmp(handle, "wayland:", 8) == 0 ? handle : nullptr;
+    return pData->openFileBrowser(windowOptions, std::move(callback));
 }
 #endif
 

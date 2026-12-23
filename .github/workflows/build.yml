@@ -87,6 +87,17 @@ jobs:
       if: ${{ runner.os == 'Linux' }}
       run: |
         xvfb-run -s "-screen 0 1280x1024x24 -noreset" make -C tests run
+    # What uses a window that is gone mostly finds its memory as it was, so the run above passes all the same.
+    - name: Window tests under AddressSanitizer
+      if: ${{ runner.os == 'Linux' }}
+      env:
+        ASAN_OPTIONS: detect_leaks=0
+        CXXFLAGS: -Werror -fsanitize=address -fno-omit-frame-pointer
+        LDFLAGS: -fsanitize=address
+      run: |
+        rm build/tests/Window.stub
+        make -C tests ../build/tests/Window.stub
+        xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ./build/tests/Window.stub
     - name: Test dummy audio device on macOS
       if: ${{ runner.os == 'macOS' }}
       run: |
