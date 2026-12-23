@@ -12,6 +12,13 @@ target_link_libraries(midi-device-tests PRIVATE daf-midi)
 add_test(NAME midi-device COMMAND midi-device-tests)
 set_tests_properties(midi-device PROPERTIES TIMEOUT 15)
 
+# This one needs a device with a cable from its output to its input, so it is only built here.
+add_executable(midi-cable ../MidiCable.cpp)
+target_link_libraries(midi-cable PRIVATE daf-midi)
+if(APPLE)
+  target_link_libraries(midi-cable PRIVATE "-framework CoreFoundation")
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(PkgConfig QUIET)
   if(PkgConfig_FOUND)
