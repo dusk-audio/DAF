@@ -89,6 +89,7 @@ struct PuglWorldInternalsImpl {
   XIM          xim;
   bool         detectableRepeat; ///< Whether the server leaves out the releases of a key that is held
   char         heldKeys[32]; ///< A bit for each key that is down, as in XKeymapEvent
+  int          keymapMode; ///< The mode of the FocusIn or EnterNotify that the next XKeymapEvent follows
   unsigned     repeatedKey; ///< The key code of the next press if its release was left out as a repeat, or zero
   PuglX11FilteredKey filteredKeys[256]; ///< The most recent ones, in no order. A slow input method can have many.
   unsigned     nextFilteredKey;

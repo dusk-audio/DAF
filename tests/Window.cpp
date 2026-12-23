@@ -558,6 +558,8 @@ int main()
         win.setAutoScale(2.0);
         win.sendTouchpadScroll(30.0, -50.0);
         DAF_ASSERT_EQUAL(view.last.pixels == DGL_NAMESPACE::Point<double>(15.0, -25.0), true, "auto-scaling applies to it");
+        win.sendPointer(DAF_NAMESPACE::PluginWindow::kPointerScroll);
+        DAF_ASSERT_EQUAL(view.last.delta == DGL_NAMESPACE::Point<double>(0.0, 1.0), true, "but a notch of a wheel stays one line");
     }
 
     // Top-level geometry used to save and restore a window across sessions.

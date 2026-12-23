@@ -838,6 +838,10 @@ initScrollEvent(PuglEvent* event, PuglView* view, LPARAM lParam)
   event->scroll.state = getModifiers();
   event->scroll.dx    = 0;
   event->scroll.dy    = 0;
+  // The initializer of a union only has to clear its first member.
+  event->scroll.precise = false;
+  event->scroll.pixelX  = 0.0;
+  event->scroll.pixelY  = 0.0;
 }
 
 /// Return the code point for buf, or the replacement character on error
@@ -863,6 +867,34 @@ puglDecodeUTF16(const wchar_t* buf, const int len)
   }
 
   return c0 >= 0xDC00U && c0 <= 0xDFFFU ? 0xFFFD : c0;
+}
+
+/// The bits of a key message that say that the key was down and goes up
+static const LPARAM keyUp = (LPARAM)0xC0000000UL;
+
+/// The keys that open the window's menu, in the order of PuglInternals::menuKeys
+static const WPARAM menuKeyCodes[] = {VK_SPACE, VK_MENU};
+
+static void
+forgetMenuKey(PuglInternals* const impl, const WPARAM key)
+{
+  for (unsigned i = 0U; i < 2U; ++i) {
+    if (menuKeyCodes[i] == key) {
+      impl->menuKeys[i] = 0;
+    }
+  }
+}
+
+/// Make up for the releases that went to the window's menu while it was open
+static void
+postMenuKeyReleases(PuglInternals* const impl)
+{
+  for (unsigned i = 0U; i < 2U; ++i) {
+    // One that is still down sends its release as usual.
+    if (impl->menuKeys[i] && GetKeyState((int)menuKeyCodes[i]) >= 0) {
+      PostMessageW(impl->hwnd, WM_KEYUP, menuKeyCodes[i], impl->menuKeys[i]);
+    }
+  }
 }
 
 static void
@@ -1428,6 +1460,7 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     handleConfigure(view, &event);
     break;
   case WM_EXITMENULOOP:
+    postMenuKeyReleases(view->impl);
     puglDispatchSimpleEvent(view, PUGL_LOOP_LEAVE);
     break;
   case WM_GETMINMAXINFO: {
@@ -1552,6 +1585,7 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     break;
   case WM_KEYUP:
     view->impl->hostKeys[wParam & 0xFF] = false;
+    forgetMenuKey(view->impl, wParam);
     initKeyEvent(&event.key, view, false, wParam, lParam);
     break;
   case WM_IME_SETCONTEXT:
@@ -1614,6 +1648,7 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     const HWND hwnd = view->impl->hwnd;
     view->impl->highSurrogate = 0;
     memset(view->impl->hostKeys, 0, sizeof(view->impl->hostKeys));
+    memset(view->impl->menuKeys, 0, sizeof(view->impl->menuKeys));
     ++view->textInputGeneration;
     view->impl->imeComposing = false;
     puglWinClearPreedit(view, event.any.flags);
@@ -1625,6 +1660,7 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
   }
   case WM_SYSKEYUP:
     view->impl->hostKeys[wParam & 0xFF] = false;
+    forgetMenuKey(view->impl, wParam);
     initKeyEvent(&event.key, view, false, wParam, lParam);
     break;
   case WM_SYSCHAR:
@@ -1655,7 +1691,8 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
 
   const PuglStatus status = puglDispatchEvent(view, &event);
   if (closes) {
-    return DefWindowProcW(hwnd, message, wParam, lParam);
+    // Windows closes the active window. That is another one if the view has closed or hidden its own.
+    return GetActiveWindow() == hwnd ? DefWindowProcW(hwnd, message, wParam, lParam) : 0;
   }
 
   if (status == PUGL_UNSUPPORTED &&
@@ -1670,6 +1707,9 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     } else if (message == WM_SYSKEYDOWN && wParam == VK_SPACE && (lParam & (1 << 29))) {
       // Alt and Space open the window's menu. Windows does that for their character, which does not
       // show whether the view has used the keys.
+      const LPARAM altIsRight = GetKeyState(VK_RMENU) < 0;
+      view->impl->menuKeys[0] = lParam | keyUp;
+      view->impl->menuKeys[1] = keyUp | 1 | ((LPARAM)MapVirtualKey(VK_MENU, MAPVK_VK_TO_VSC) << 16) | (altIsRight << 24);
       PostMessageW(view->impl->hwnd, WM_SYSCOMMAND, SC_KEYMENU, L' ');
     }
   }

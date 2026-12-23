@@ -82,6 +82,7 @@ static std::string inputCommit;
 static std::string legacyText;
 static unsigned inputCommits = 0;
 static std::string keys; // P is a press, r a repeated one, R a release and c a character
+static DGL_NAMESPACE::PuglScrollEvent lastScroll;
 
 static int hostErrorHandler(Display*, XErrorEvent*)
 {
@@ -105,7 +106,34 @@ static DGL_NAMESPACE::PuglStatus onEvent(DGL_NAMESPACE::PuglView*, const DGL_NAM
         keys += (event->key.flags & DGL_NAMESPACE::PUGL_IS_REPEAT) != 0 ? 'r' : 'P';
     if (event->type == DGL_NAMESPACE::PUGL_KEY_RELEASE)
         keys += 'R';
+    if (event->type == DGL_NAMESPACE::PUGL_SCROLL)
+        lastScroll = event->scroll;
     return DGL_NAMESPACE::PUGL_SUCCESS;
+}
+
+// X11 only reports notches, so the fields for a distance have to say that there is none.
+static int checkWheel(DGL_NAMESPACE::PuglView* const view)
+{
+    using namespace DGL_NAMESPACE;
+
+    PuglWorld* const world = puglGetWorld(view);
+    Display* const display = static_cast<Display*>(puglGetNativeWorld(world));
+    for (const bool up : {true, false})
+    {
+        XEvent event = {};
+        event.xbutton.type = ButtonPress;
+        event.xbutton.display = display;
+        event.xbutton.window = static_cast<::Window>(puglGetNativeView(view));
+        event.xbutton.button = up ? 4 : 5;
+        XPutBackEvent(display, &event);
+        lastScroll.precise = true;
+        lastScroll.pixelX = lastScroll.pixelY = 1.0;
+        puglUpdate(world, 0.0);
+        DAF_ASSERT_EQUAL(lastScroll.dy, up ? 1.0 : -1.0, "a notch of the wheel is a line");
+        DAF_ASSERT_EQUAL(lastScroll.precise, false, "a wheel does not measure a distance");
+        DAF_ASSERT_EQUAL(lastScroll.pixelX == 0.0 && lastScroll.pixelY == 0.0, true, "so there is none");
+    }
+    return 0;
 }
 
 // Puts a key event in front of the queue.
@@ -220,6 +248,58 @@ static int checkKeys(DGL_NAMESPACE::PuglView* const view, Display* const host, c
     key(KeyPress);
     key(KeyRelease);
     DAF_ASSERT_EQUAL(takeKeys(), std::string("PcPcR"), "the keyboard's state is known again when the focus returns");
+
+    // A client can grab a key and pass on the press that began the grab. The key is down when the focus returns,
+    // but its press is still to come.
+    const auto endGrab = [&](const bool passesOn) {
+        if (passesOn)
+            queueKey(display, window, XK_b, KeyPress, time += 10);
+        XEvent event = {};
+        const KeyCode code = XKeysymToKeycode(display, XK_b);
+        event.xkeymap.type = KeymapNotify;
+        event.xkeymap.display = display;
+        event.xkeymap.key_vector[code / 8] = static_cast<char>(1 << (code % 8));
+        XPutBackEvent(display, &event);
+        event = {};
+        event.xfocus.type = FocusIn;
+        event.xfocus.display = display;
+        event.xfocus.window = window;
+        event.xfocus.mode = NotifyUngrab;
+        event.xfocus.detail = NotifyNonlinear;
+        XPutBackEvent(display, &event);
+        puglUpdate(world, 0.0);
+    };
+    puglSetViewHint(view, PUGL_IGNORE_KEY_REPEAT, PUGL_TRUE);
+    endGrab(true);
+    key(KeyRelease);
+    DAF_ASSERT_EQUAL(takeKeys(), std::string("PcR"), "a press that comes after a grab of the key is not a repeat");
+    endGrab(false);
+    key(KeyPress);
+    key(KeyRelease);
+    DAF_ASSERT_EQUAL(takeKeys(), std::string("R"), "a key whose press the client kept only repeats");
+    puglSetViewHint(view, PUGL_IGNORE_KEY_REPEAT, PUGL_FALSE);
+    endGrab(true);
+    endGrab(true);
+    endGrab(false);
+    key(KeyPress);
+    key(KeyRelease);
+    DAF_ASSERT_EQUAL(takeKeys(), std::string("PcrcrcR"), "a key that is still held after another grab is");
+
+    // Clients can leave out the time of what they send.
+    const auto tap = [&](const int presses) {
+        for (int i = 0; i < presses; ++i)
+        {
+            queueKey(display, window, XK_b, KeyRelease, CurrentTime, true);
+            queueKey(display, window, XK_b, KeyPress, CurrentTime, true);
+        }
+        puglUpdate(world, 0.0);
+    };
+    tap(2);
+    DAF_ASSERT_EQUAL(takeKeys(), std::string("PcRPcR"), "two presses without a time are not a repeat");
+    inputMethodServer = inputMethodIsBusy = true;
+    tap(3);
+    DAF_ASSERT_EQUAL(takeKeys(), std::string("PRPRPR"), "nor is one of them handed back while an input method has the others");
+    inputMethodServer = inputMethodIsBusy = false;
 
     // A host can pass on presses alone, or the pairs that it gets for a key that is held.
     key(KeyPress, true);
@@ -361,6 +441,8 @@ int main()
     puglUpdate(world, 0.0);
     unlink(composePath);
     DAF_ASSERT_EQUAL(legacyText, std::string("a"), "disabling the session restores character input");
+    if (checkWheel(view))
+        return 1;
     if (checkKeys(view, host, hostWindow, otherApp))
         return 1;
     DAF_ASSERT_EQUAL(focusOf(host), viewWindow, "the view still has the focus");

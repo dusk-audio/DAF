@@ -667,6 +667,10 @@ puglWheelCallback(const int eventType, const EmscriptenWheelEvent* const wheelEv
   // FIXME handle wheelEvent->deltaMode
   event.scroll.dx = wheelEvent->deltaX * 0.01 * scaleFactor;
   event.scroll.dy = -wheelEvent->deltaY * 0.01 * scaleFactor;
+  // The initializer of a union only has to clear its first member.
+  event.scroll.precise = false;
+  event.scroll.pixelX = 0.0;
+  event.scroll.pixelY = 0.0;
 
   return puglDispatchEventWithContext(view, &event) == PUGL_SUCCESS ? EM_TRUE : EM_FALSE;
 }

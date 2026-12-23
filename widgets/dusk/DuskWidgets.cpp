@@ -990,11 +990,31 @@ KnobResult knob(Context& ctx, const char* const id, const ImVec2 centre, const f
         {
             // At least one interval per whole notch, as a JUCE slider moves, or a notch smaller
             // than a step would snap back to where it started and a stepped knob would not turn.
-            const float target = range.fromNorm(range.toNorm(result.value) + io.MouseWheel * style.wheelStep);
+            // A high-resolution wheel sends fractions of a notch: they add up until they are worth
+            // an interval or make a whole notch. On macOS a fraction can be a whole notch of a
+            // wheel that turns slowly, and in a browser that is up to its idea of a line, so
+            // there each one counts on its own.
+           #if defined(__APPLE__) || defined(__EMSCRIPTEN__)
+            const float wheel = io.MouseWheel;
+           #else
+            ImGuiStorage* const storage = ImGui::GetStateStorage();
+            const ImGuiID wheelRest = ImHashStr("dusk.knob.wheelRest", 0, itemId);
+            const float rest = storage->GetFloat(wheelRest, 0.0f);
+            const float wheel = io.MouseWheel + (rest * io.MouseWheel > 0.0f ? rest : 0.0f);
+           #endif
+            const float target = range.fromNorm(range.toNorm(result.value) + wheel * style.wheelStep);
             const float delta = target - result.value;
-            if (differs(delta, 0.0f))
+           #if defined(__APPLE__) || defined(__EMSCRIPTEN__)
+            const bool collecting = false;
+           #else
+            const bool collecting = std::fabs(wheel) < 0.999f && std::fabs(delta) < range.interval;
+            // What the parts have beyond the notch that they made counts towards the next one.
+            const bool madeNotch = !collecting && std::fabs(io.MouseWheel) < 0.999f && std::fabs(delta) < range.interval;
+            storage->SetFloat(wheelRest, collecting ? wheel : madeNotch ? wheel - (wheel > 0.0f ? 1.0f : -1.0f) : 0.0f);
+           #endif
+            if (!collecting && differs(delta, 0.0f))
             {
-                const float notches = std::max(1.0f, std::floor(std::fabs(io.MouseWheel)));
+                const float notches = std::max(1.0f, std::floor(std::fabs(wheel)));
                 result.value = range.snap(result.value + std::max(range.interval * notches, std::fabs(delta))
                                                              * (delta < 0.0f ? -1.0f : 1.0f));
                 // A notch while the knob is held moves the drag with it, or the next frame of

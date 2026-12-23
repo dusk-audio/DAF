@@ -107,7 +107,8 @@ public:
               key(0),
               keycode(0) {}
 
-        /** Whether this press comes from a key that is held down, and not from pressing it again. */
+        /** Whether this press comes from a key that is held down, and not from pressing it again.
+            A VST2 or VST3 host that passes on a key itself cannot say so, and each of its presses looks new. */
         bool isRepeat() const noexcept { return (flags & kFlagIsRepeat) != 0; }
     };
 

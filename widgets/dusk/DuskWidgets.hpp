@@ -479,7 +479,7 @@ struct KnobStyle {
     // fine: a full sweep then takes four times as far. On macOS Dear ImGui turns a
     // Ctrl+click into a right-click, so a drag there goes fine with Shift or Cmd.
     float dragTravel = 140.0f;
-    // Travel per wheel notch. On a range with an interval each notch moves at least one step.
+    // Travel per wheel notch. On a range with an interval each whole notch moves at least one step.
     float wheelStep = 0.02f;
     bool bubble = true; // float the value beside the pointer while dragging
 };

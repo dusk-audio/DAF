@@ -586,6 +586,53 @@ static int testKnobRightClickAndWheel()
         knob.step();
         DAF_ASSERT_EQUAL(approx(knob.value, 3.0f, 0.0f), true, "two notches at once move two steps");
     }
+   #if defined(__APPLE__) || defined(__EMSCRIPTEN__)
+    {
+        // Each part can be a whole notch there, and leaves nothing behind for the next one.
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 5.0f).withInterval(1.0f), 3.0f, 0.0f);
+        knob.moveTo(100.0f, 100.0f);
+        gui.wheel(0.1f);
+        knob.step();
+        DAF_ASSERT_EQUAL(approx(knob.value, 4.0f, 0.0f), true, "a slow notch moves one step");
+        gui.wheel(-1.2f);
+        knob.step();
+        DAF_ASSERT_EQUAL(approx(knob.value, 3.0f, 0.0f), true, "and a faster one the other way takes it back");
+    }
+   #else
+    {
+        // A high-resolution wheel sends a notch in parts.
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 5.0f).withInterval(1.0f), 1.0f, 0.0f);
+        knob.moveTo(100.0f, 100.0f);
+        const auto turn = [&](const float part, const int parts) {
+            for (int i = 0; i < parts; ++i)
+            {
+                gui.wheel(part);
+                knob.step();
+            }
+        };
+        turn(0.125f, 7);
+        DAF_ASSERT_EQUAL(approx(knob.value, 1.0f, 0.0f), true, "a part of a notch does not turn a stepped knob");
+        turn(0.125f, 1);
+        DAF_ASSERT_EQUAL(approx(knob.value, 2.0f, 0.0f), true, "a notch in parts moves one step");
+        turn(0.125f, 16);
+        DAF_ASSERT_EQUAL(approx(knob.value, 4.0f, 0.0f), true, "and two notches move two");
+        turn(0.125f, 4);
+        turn(-0.125f, 8);
+        DAF_ASSERT_EQUAL(approx(knob.value, 3.0f, 0.0f), true, "a notch the other way starts anew");
+        turn(-0.6f, 5);
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.0f, 0.0f), true, "parts that make three notches move three steps");
+    }
+    {
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.5f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        gui.wheel(0.5f);
+        knob.step();
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.51f), true, "a continuous knob follows each part");
+    }
+   #endif
     {
         Harness gui;
         KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.5f, 0.25f);

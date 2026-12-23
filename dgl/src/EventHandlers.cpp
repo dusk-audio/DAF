@@ -325,6 +325,7 @@ struct KnobEventHandler::PrivateData {
     double lastX;
     double lastY;
     uint lastClickTime;
+    double wheelRest; // the part of a notch that a wheel has turned so far
 
     PrivateData(KnobEventHandler* const s, SubWidget* const w)
         : self(s),
@@ -345,7 +346,8 @@ struct KnobEventHandler::PrivateData {
           state(kKnobStateDefault),
           lastX(0.0),
           lastY(0.0),
-          lastClickTime(0) {}
+          lastClickTime(0),
+          wheelRest(0.0) {}
 
     PrivateData(KnobEventHandler* const s, SubWidget* const w, PrivateData* const other)
         : self(s),
@@ -366,7 +368,8 @@ struct KnobEventHandler::PrivateData {
           state(kKnobStateDefault),
           lastX(0.0),
           lastY(0.0),
-          lastClickTime(0) {}
+          lastClickTime(0),
+          wheelRest(0.0) {}
 
     void assignFrom(PrivateData* const other)
     {
@@ -387,6 +390,7 @@ struct KnobEventHandler::PrivateData {
         lastX        = 0.0;
         lastY        = 0.0;
         lastClickTime = 0;
+        wheelRest    = 0.0;
     }
 
     inline float logscale(const float v) const
@@ -556,6 +560,26 @@ struct KnobEventHandler::PrivateData {
 
         if (! widget->contains(ev.pos))
             return false;
+
+       #if !defined(DAF_OS_MAC) && !defined(DAF_OS_WASM)
+        // A high-resolution wheel sends fractions of a notch, and the knob turns once for all of them.
+        // On macOS a fraction can be a whole notch of a wheel that turns slowly, and in a browser that
+        // is up to its idea of a line.
+        const double notches = ev.delta.getY();
+        if (! ev.precise && std::abs(notches) < 1.0)
+        {
+            if (wheelRest * notches < 0.0)
+                wheelRest = 0.0;
+            wheelRest += notches;
+            if (std::abs(wheelRest) < 0.999)
+                return true;
+            wheelRest -= notches > 0.0 ? 1.0 : -1.0;
+        }
+        else
+        {
+            wheelRest = 0.0;
+        }
+       #endif
 
         const float dir    = (ev.delta.getY() > 0.f) ? 1.f : -1.f;
         const float d      = (ev.mod & kModifierControl) ? accel * 10.f : accel;

@@ -1769,12 +1769,10 @@ puglWaylandFlushScroll(PuglWorldInternals* const impl)
   event.scroll.dx        = dx;
   event.scroll.dy        = dy;
   event.scroll.direction = PUGL_SCROLL_SMOOTH;
-
-  if (scroll.measured) {
-    event.scroll.precise = true;
-    event.scroll.pixelX  = scroll.dx * view->impl->scale;
-    event.scroll.pixelY  = scroll.dy * view->impl->scale;
-  }
+  // Always set, as the initializer of a union only has to clear its first member
+  event.scroll.precise   = scroll.measured;
+  event.scroll.pixelX    = scroll.measured ? scroll.dx * view->impl->scale : 0.0;
+  event.scroll.pixelY    = scroll.measured ? scroll.dy * view->impl->scale : 0.0;
 
   if (scroll.discrete) {
     if (dy > 0.0) {

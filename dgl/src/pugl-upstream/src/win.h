@@ -59,6 +59,7 @@ struct PuglInternalsImpl {
   bool            fullscreen;
   bool            changingStyle;
   bool            hostKeys[256]; // the keys an embedded view left to the host when they went down, by virtual-key code
+  LPARAM          menuKeys[2]; // the releases of Space and Alt still to come after they opened the window's menu, or zero
 };
 
 PUGL_API PuglWinPFD

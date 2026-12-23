@@ -1518,12 +1518,13 @@ lookupString(XIC xic, XKeyEvent* const key, char* const str, const int capacity,
 }
 
 /// Return whether a key goes up only to be pressed again at once, because it is held. Servers without
-/// detectable auto-repeat report that before each repeat, and other clients can send it.
+/// detectable auto-repeat report that before each repeat, and other clients can send it. A client that
+/// leaves out the time says nothing about when the next press was.
 static bool
 isRepeatRelease(const PuglWorldInternals* const impl, const XKeyEvent* const release)
 {
   XEvent next;
-  if ((impl->detectableRepeat && !release->send_event) ||
+  if ((impl->detectableRepeat && !release->send_event) || release->time == CurrentTime ||
       !XEventsQueued(impl->display, QueuedAfterReading)) {
     return false;
   }
@@ -1542,10 +1543,39 @@ setKeyHeld(PuglWorldInternals* const impl, const unsigned keycode, const bool he
   return wasHeld;
 }
 
+/// Take over which keys are down, after a FocusIn or an EnterNotify
+static void
+updateHeldKeys(PuglWorldInternals* const impl, const XKeymapEvent* const keymap)
+{
+  // A client that grabbed a key and has no use for it passes on the press that began the grab. The key is
+  // down already then. The server sends that press right after this event, but it can take a moment to
+  // arrive. It is a repeat if the key was down before the grab.
+  unsigned passedOn = 0U;
+  if (impl->keymapMode != NotifyNormal) {
+    XSync(impl->display, False);
+    if (XEventsQueued(impl->display, QueuedAlready)) {
+      XEvent next;
+      XPeekEvent(impl->display, &next);
+      if (next.type == KeyPress && !setKeyHeld(impl, next.xkey.keycode, false)) {
+        passedOn = next.xkey.keycode;
+      }
+    }
+  }
+
+  memcpy(impl->heldKeys, keymap->key_vector, sizeof(impl->heldKeys));
+  if (passedOn) {
+    setKeyHeld(impl, passedOn, false);
+  }
+}
+
 /// Return the record of a key event that an input method hands back, or null for a new one
 static PuglX11FilteredKey*
 findFilteredKey(PuglWorldInternals* const impl, const XKeyEvent* const event)
 {
+  // Without a time, each press of a key looks like the last one. Xlib does not mark those handed back as sent.
+  if (event->send_event && event->time == CurrentTime) {
+    return NULL;
+  }
   for (PuglX11FilteredKey& key : impl->filteredKeys) {
     if (key.type == event->type && key.keycode == event->keycode && key.time == event->time) {
       return &key;
@@ -2063,6 +2093,10 @@ translateEvent(PuglView* const view, XEvent xevent,
       event.scroll.state = translateModifiers(xevent.xbutton.state);
       event.scroll.dx    = 0.0;
       event.scroll.dy    = 0.0;
+      // The initializer of a union only has to clear its first member.
+      event.scroll.precise = false;
+      event.scroll.pixelX  = 0.0;
+      event.scroll.pixelY  = 0.0;
       switch (xevent.xbutton.button) {
       case 4:
         event.scroll.dy        = 1.0;
@@ -2687,9 +2721,13 @@ dispatchX11Events(PuglWorld* const world)
       continue;
     }
 
-    // Follows each FocusIn, without a window: the keys may have changed while others had the focus
-    if (xevent.type == KeymapNotify) {
-      memcpy(world->impl->heldKeys, xevent.xkeymap.key_vector, sizeof(world->impl->heldKeys));
+    // KeymapNotify follows each of these, without a window: the keys may have changed while others had the focus
+    if (xevent.type == FocusIn) {
+      world->impl->keymapMode = xevent.xfocus.mode;
+    } else if (xevent.type == EnterNotify) {
+      world->impl->keymapMode = xevent.xcrossing.mode;
+    } else if (xevent.type == KeymapNotify) {
+      updateHeldKeys(world->impl, &xevent.xkeymap);
       continue;
     }
 

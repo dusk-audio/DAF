@@ -110,6 +110,7 @@ struct InputEvent {
 
 static std::string keys; // P is a press, r a repeated one and R a release
 static bool usesKeys = true;
+static HWND activatedByKey = nullptr; // The window that a press makes the active one, if any
 
 static PuglStatus onEvent(PuglView* view, const PuglEvent* event)
 {
@@ -124,6 +125,8 @@ static PuglStatus onEvent(PuglView* view, const PuglEvent* event)
     else if (event->type == PUGL_KEY_PRESS || event->type == PUGL_KEY_RELEASE)
     {
         keys += event->type == PUGL_KEY_RELEASE ? 'R' : (event->key.flags & PUGL_IS_REPEAT) != 0 ? 'r' : 'P';
+        if (event->type == PUGL_KEY_PRESS && activatedByKey)
+            SetActiveWindow(activatedByKey);
         return usesKeys ? PUGL_SUCCESS : PUGL_UNSUPPORTED;
     }
     return PUGL_SUCCESS;
@@ -224,6 +227,14 @@ static LRESULT CALLBACK recordCommand(const HWND hwnd, const UINT message, const
     return 0;
 }
 
+static LRESULT CALLBACK recordOtherCommand(const HWND hwnd, const UINT message, const WPARAM wParam, const LPARAM lParam)
+{
+    if (message != WM_SYSCOMMAND)
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    commands.push_back(wParam & 0xFFF0);
+    return 0;
+}
+
 // Return what Windows does with a key and Alt after the view has had them. A window that is active but does not have
 // the focus gets every key like this, also without Alt.
 static std::vector<WPARAM> pressWithAlt(const HWND hwnd, const UINT key, const WPARAM character, const bool alt = true)
@@ -235,8 +246,9 @@ static std::vector<WPARAM> pressWithAlt(const HWND hwnd, const UINT key, const W
         SendMessageW(hwnd, WM_SYSCHAR, character, lParam);
     SendMessageW(hwnd, WM_SYSKEYUP, key, lParam | (LPARAM(3) << 30));
     MSG message;
-    while (PeekMessageW(&message, hwnd, 0, 0, PM_REMOVE))
-        DispatchMessageW(&message);
+    for (const HWND window : {hwnd, activatedByKey})
+        while (window && PeekMessageW(&message, window, 0, 0, PM_REMOVE))
+            DispatchMessageW(&message);
     return commands;
 }
 
@@ -370,6 +382,40 @@ int main()
     assert(pressWithAlt(hwnd, VK_SPACE, 0) == std::vector<WPARAM>{SC_KEYMENU}); // whenever the character comes
     assert(pressWithAlt(hwnd, VK_SPACE, L' ', false).empty());
     assert(pressWithAlt(hwnd, VK_MENU, 0).empty() && pressWithAlt(hwnd, 'B', L'b').empty());
+
+    // The menu takes the keys' releases while it is open, so the view gets them when it closes.
+    const auto closeMenu = [&](const bool releasedBefore) {
+        const LPARAM space = 1 | (LPARAM(MapVirtualKeyW(VK_SPACE, MAPVK_VK_TO_VSC)) << 16) | (LPARAM(1) << 29);
+        const LPARAM alt = 1 | (LPARAM(MapVirtualKeyW(VK_MENU, MAPVK_VK_TO_VSC)) << 16) | (LPARAM(1) << 29);
+        keys.clear();
+        SendMessageW(hwnd, WM_SYSKEYDOWN, VK_MENU, alt);
+        SendMessageW(hwnd, WM_SYSKEYDOWN, VK_SPACE, space);
+        assert(puglUpdate(world, 0) == PUGL_SUCCESS && keys == "PP");
+        if (releasedBefore)
+        {
+            SendMessageW(hwnd, WM_SYSKEYUP, VK_SPACE, space | (LPARAM(3) << 30));
+            SendMessageW(hwnd, WM_KEYUP, VK_MENU, alt | (LPARAM(3) << 30));
+            assert(keys == "PPRR");
+        }
+        SendMessageW(hwnd, WM_ENTERMENULOOP, FALSE, 0);
+        SendMessageW(hwnd, WM_EXITMENULOOP, FALSE, 0);
+        assert(puglUpdate(world, 0) == PUGL_SUCCESS && keys == "PPRR");
+        SendMessageW(hwnd, WM_EXITMENULOOP, FALSE, 0);
+        assert(puglUpdate(world, 0) == PUGL_SUCCESS && keys == "PPRR");
+    };
+    closeMenu(false);
+    closeMenu(true);
+
+    // A view that closes or hides its window with the keys makes another window the active one, which stays open.
+    const HWND other = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 320, 240, nullptr, nullptr, nullptr, nullptr);
+    assert(other);
+    SetWindowLongPtrW(other, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(recordOtherCommand));
+    SetActiveWindow(hwnd);
+    assert(GetActiveWindow() == hwnd);
+    activatedByKey = other;
+    assert(pressWithAlt(hwnd, VK_F4, 0).empty() && GetActiveWindow() == other);
+    activatedByKey = nullptr;
+    DestroyWindow(other);
     SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(viewProc));
 
     puglFreeView(view);
