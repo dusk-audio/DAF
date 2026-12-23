@@ -7,6 +7,8 @@
 
 #include <pugl/gl.h>
 
+#include <string.h>
+
 #ifndef __MAC_10_10
 #  define NSOpenGLProfileVersion4_1Core NSOpenGLProfileVersion3_2Core
 #endif
@@ -69,6 +71,14 @@ ensureHint(PuglView* const view, const PuglViewHint hint, const int value)
 
   NSOpenGLPixelFormat* pixelFormat =
     [[NSOpenGLPixelFormat alloc] initWithAttributes:pixelAttribs];
+
+  // A Mac with no GPU to use, such as a virtual one, has only the software
+  // renderer. Ask again without NSOpenGLPFAAccelerated: the view's default
+  // format has a legacy context, whatever profile is wanted here.
+  if (!pixelFormat) {
+    memmove(&pixelAttribs[1], &pixelAttribs[2], sizeof(pixelAttribs) - (2 * sizeof(pixelAttribs[0])));
+    pixelFormat = [[NSOpenGLPixelFormat alloc] initWithAttributes:pixelAttribs];
+  }
 
   if (pixelFormat) {
     self = [super initWithFrame:frame pixelFormat:pixelFormat];
