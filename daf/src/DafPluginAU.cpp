@@ -510,7 +510,6 @@ public:
         , fMidiOutputList(kMidiOutputListSize)
        #endif
        #if DAF_PLUGIN_WANT_PROGRAMS
-        , fCurrentProgram(-1)
         , fLastFactoryProgram(0)
         , fProgramCount(fPlugin.getProgramCount())
         , fFactoryPresetsData(nullptr)
@@ -587,8 +586,8 @@ public:
         }
        #endif
 
-        fUserPresetData.presetNumber = -1;
-        fUserPresetData.presetName = CFSTR("");
+        fPresentPreset.presetNumber = -1;
+        fPresentPreset.presetName = CFSTR("");
 
        #if DAF_PLUGIN_WANT_STATE
         for (uint32_t i=0; i<fStateCount; ++i)
@@ -614,7 +613,7 @@ public:
         leaveListenerWatch();
         delete[] fLastParameterValues;
         delete[] fPendingParameters;
-        CFRelease(fUserPresetData.presetName);
+        CFRelease(fPresentPreset.presetName);
 
         reallocAudioBufferList(false);
 
@@ -1360,18 +1359,7 @@ public:
        #endif
 
         case kAudioUnitProperty_PresentPreset:
-           #if DAF_PLUGIN_WANT_PROGRAMS
-            if (fCurrentProgram >= 0)
-            {
-                std::memcpy(outData, &fFactoryPresetsData[fCurrentProgram], sizeof(AUPreset));
-            }
-            else
-           #endif
-            {
-                std::memcpy(outData, &fUserPresetData, sizeof(AUPreset));
-            }
-            if (static_cast<AUPreset*>(outData)->presetName != nullptr)
-                CFRetain(static_cast<AUPreset*>(outData)->presetName);
+            *static_cast<AUPreset*>(outData) = copyPresentPreset();
             return noErr;
 
        #if DAF_PLUGIN_WANT_MIDI_AS_MPE
@@ -1924,15 +1912,14 @@ private:
 
                #if DAF_PLUGIN_WANT_PROGRAMS
                 // a negative number is a user preset, a positive one must match an advertised factory preset;
-                // reject anything else before touching state, fCurrentProgram indexes fFactoryPresetsData
+                // reject anything else before touching state, the number indexes fFactoryPresetsData
                 DAF_SAFE_ASSERT_INT_RETURN(presetNumber < static_cast<int32_t>(fProgramCount),
                                                presetNumber, kAudioUnitErr_InvalidPropertyValue);
 
                 if (presetNumber >= 0)
                 {
                     // Every pick loads, the current one's too: that is the way back to a preset after an edit.
-                    fCurrentProgram = presetNumber;
-                    setUserPreset(-1, nullptr);
+                    setPresentPreset(presetNumber, fFactoryPresetsData[presetNumber].presetName);
                     fLastFactoryProgram = presetNumber;
                     fPlugin.loadProgram(fLastFactoryProgram);
                     for (uint32_t i=0; i<fParameterCount; ++i)
@@ -1941,12 +1928,11 @@ private:
                 }
                 else
                 {
-                    fCurrentProgram = presetNumber;
-                    setUserPreset(presetNumber, static_cast<const AUPreset*>(inData)->presetName);
+                    setPresentPreset(presetNumber, static_cast<const AUPreset*>(inData)->presetName);
                 }
                #else
                 DAF_SAFE_ASSERT_INT_RETURN(presetNumber < 0, presetNumber, kAudioUnitErr_InvalidPropertyValue);
-                setUserPreset(presetNumber, static_cast<const AUPreset*>(inData)->presetName);
+                setPresentPreset(presetNumber, static_cast<const AUPreset*>(inData)->presetName);
                #endif
             }
             return noErr;
@@ -2781,12 +2767,12 @@ private:
    #endif
 
    #if DAF_PLUGIN_WANT_PROGRAMS
-    int32_t fCurrentProgram;
     uint32_t fLastFactoryProgram;
     uint32_t fProgramCount;
     AUPreset* fFactoryPresetsData;
    #endif
-    AUPreset fUserPresetData;
+    AUPreset fPresentPreset; // see setPresentPreset()
+    mutable std::mutex fPresentPresetLock;
 
    #if DAF_PLUGIN_WANT_STATE
     const uint32_t fStateCount;
@@ -3661,16 +3647,51 @@ private:
         return strings;
     }
 
-    // What the unit has when it has no factory preset. `name` is the one the host or a restored state has for it: of any
-    // type, or null for none.
-    void setUserPreset(const SInt32 number, const CFTypeRef name)
+    // The preset that the unit has: one of the factory's, or with a negative number one of the user's or none. `name` is
+    // of any type, as the host or a restored state has it, or null for none.
+    // Number and name go together, and under a lock: a host may restore a state on one thread and read the preset on
+    // another, to show its name.
+    void setPresentPreset(const SInt32 number, const CFTypeRef name)
     {
-        const CFStringRef presetName = name != nullptr && CFGetTypeID(name) == CFStringGetTypeID()
-                                     ? static_cast<CFStringRef>(CFRetain(name)) : CFSTR("");
-        CFRelease(fUserPresetData.presetName);
-        fUserPresetData.presetNumber = number;
-        fUserPresetData.presetName = presetName;
+        AUPreset preset;
+        preset.presetNumber = number;
+        preset.presetName = name != nullptr && CFGetTypeID(name) == CFStringGetTypeID()
+                          ? static_cast<CFStringRef>(CFRetain(name)) : CFSTR("");
+        {
+            const std::lock_guard<std::mutex> guard(fPresentPresetLock);
+            std::swap(fPresentPreset, preset);
+        }
+        CFRelease(preset.presetName);
     }
+
+    // The caller releases the name.
+    AUPreset copyPresentPreset() const
+    {
+        const std::lock_guard<std::mutex> guard(fPresentPresetLock);
+        CFRetain(fPresentPreset.presetName);
+        return fPresentPreset;
+    }
+
+   #if DAF_PLUGIN_WANT_PROGRAMS
+    bool hasFactoryPreset() const
+    {
+        const std::lock_guard<std::mutex> guard(fPresentPresetLock);
+        return fPresentPreset.presetNumber >= 0;
+    }
+
+    // The factory preset that a state was saved with, negative for none. Restored data is not trusted input and the
+    // number indexes fFactoryPresetsData, so one that this build does not have is none as well.
+    SInt32 getStateProgram(const CFDictionaryRef data) const
+    {
+        const CFTypeRef programRef = CFDictionaryGetValue(data, CFSTR("program"));
+        SInt32 program = -1;
+        if (programRef != nullptr && CFGetTypeID(programRef) == CFNumberGetTypeID()
+            && CFNumberGetValue(static_cast<CFNumberRef>(programRef), kCFNumberSInt32Type, &program)
+            && program >= 0 && static_cast<uint32_t>(program) < fProgramCount)
+            return program;
+        return -1;
+    }
+   #endif
 
     // The name that a state has for a preset of the user's. One saved with a factory preset in the unit has that preset's
     // name, whatever was edited since: it is no name for what the user made of it, unless the host has put another there.
@@ -3679,12 +3700,8 @@ private:
         const CFTypeRef name = CFDictionaryGetValue(clsInfo, CFSTR(kAUPresetNameKey));
 
        #if DAF_PLUGIN_WANT_PROGRAMS
-        const CFTypeRef programRef = CFDictionaryGetValue(data, CFSTR("program"));
-        SInt32 program = -1;
-        if (name != nullptr && programRef != nullptr && CFGetTypeID(programRef) == CFNumberGetTypeID()
-            && CFNumberGetValue(static_cast<CFNumberRef>(programRef), kCFNumberSInt32Type, &program)
-            && program >= 0 && program < static_cast<SInt32>(fProgramCount)
-            && CFEqual(name, fFactoryPresetsData[program].presetName))
+        const SInt32 program = getStateProgram(data);
+        if (name != nullptr && program >= 0 && CFEqual(name, fFactoryPresetsData[program].presetName))
             return nullptr;
        #else
         // unused
@@ -3730,16 +3747,9 @@ private:
             CFRelease(num);
         }
 
-       #if DAF_PLUGIN_WANT_PROGRAMS
-        if (fCurrentProgram >= 0)
-        {
-            CFDictionarySetValue(clsInfo, CFSTR(kAUPresetNameKey), fFactoryPresetsData[fCurrentProgram].presetName);
-        }
-        else
-       #endif
-        {
-            CFDictionarySetValue(clsInfo, CFSTR(kAUPresetNameKey), fUserPresetData.presetName);
-        }
+        const AUPreset preset = copyPresentPreset();
+        CFDictionarySetValue(clsInfo, CFSTR(kAUPresetNameKey), preset.presetName);
+        CFRelease(preset.presetName);
 
         if (const CFMutableDictionaryRef data = CFDictionaryCreateMutable(nullptr,
                                                                           0,
@@ -3747,7 +3757,7 @@ private:
                                                                           &kCFTypeDictionaryValueCallBacks))
         {
            #if DAF_PLUGIN_WANT_PROGRAMS
-            const SInt32 program = fCurrentProgram;
+            const SInt32 program = preset.presetNumber;
             if (const CFNumberRef programRef = CFNumberCreate(nullptr, kCFNumberSInt32Type, &program))
             {
                CFDictionarySetValue(data, CFSTR("program"), programRef);
@@ -3913,34 +3923,23 @@ private:
         })) return false;
        #endif
 
-        // the user's preset the unit has now, unless the state turns out to be one of the factory's
-        setUserPreset(-1, getUserPresetName(clsInfo, data));
-
        #if DAF_PLUGIN_WANT_PROGRAMS
-        CFNumberRef programRef = nullptr;
-        if (!parameterSnapshot && CFDictionaryGetValueIfPresent(data, CFSTR("program"), reinterpret_cast<const void**>(&programRef))
-            && CFGetTypeID(programRef) == CFNumberGetTypeID())
+        const SInt32 program = parameterSnapshot ? -1 : getStateProgram(data);
+        if (program >= 0)
         {
-            SInt32 program = -1;
-            // ignore a program that this build does not have, restored data is not trusted input and
-            // fCurrentProgram indexes fFactoryPresetsData; negative means user preset, which is fine
-            if (CFNumberGetValue(programRef, kCFNumberSInt32Type, &program)
-                && program < static_cast<SInt32>(fProgramCount))
-            {
-                fCurrentProgram = program;
-
-                if (program >= 0)
-                {
-                    setUserPreset(-1, nullptr);
-                    fLastFactoryProgram = program;
-                    fPlugin.loadProgram(fLastFactoryProgram);
-                    for (uint32_t i=0; i<fParameterCount; ++i)
-                        fLastParameterValues[i] = fPlugin.getParameterValue(i);
-                    notifyPropertyListeners('DPFo', kAudioUnitScope_Global, 0);
-                }
-            }
+            setPresentPreset(program, fFactoryPresetsData[program].presetName);
+            fLastFactoryProgram = program;
+            fPlugin.loadProgram(fLastFactoryProgram);
+            for (uint32_t i=0; i<fParameterCount; ++i)
+                fLastParameterValues[i] = fPlugin.getParameterValue(i);
+            notifyPropertyListeners('DPFo', kAudioUnitScope_Global, 0);
         }
+        else
        #endif
+        {
+            // the user's, unless a parameter snapshot turns out to be one of the factory's
+            setPresentPreset(-1, getUserPresetName(clsInfo, data));
+        }
 
         // Also for a state without a program, which has a name all the same. With programs, syncParameterSnapshot()
         // below tells of the preset that a parameter snapshot is.
@@ -4079,9 +4078,12 @@ private:
     void syncParameterSnapshot()
     {
        #if DAF_PLUGIN_WANT_PROGRAMS
-        // The program these values are, or a preset of the user's own: the unit no longer has the one it had.
+        // The program these values are, or a preset of the user's own: the unit no longer has the factory's it had.
         const int32_t program = fPlugin.getCurrentProgram();
-        fCurrentProgram = program >= 0 && static_cast<uint32_t>(program) < fProgramCount ? program : -1;
+        if (program >= 0 && static_cast<uint32_t>(program) < fProgramCount)
+            setPresentPreset(program, fFactoryPresetsData[program].presetName);
+        else if (hasFactoryPreset())
+            setPresentPreset(-1, nullptr);
         notifyPropertyListeners(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
        #endif
         for (uint32_t i=0; i<fParameterCount; ++i)

@@ -30,6 +30,9 @@
 // - A factory preset picked again after an edit loads again. A parameter snapshot restored over a preset leaves the
 //   unit with the preset the snapshot is, or with the user's own that the state names. It kept showing the old one, and
 //   picking that one did nothing. An edited factory preset comes back as the user's, without the factory's name.
+// - Number and name of the present preset are one: a factory preset leaves no name of the user's behind that a snapshot
+//   from the editor brings back, and a state without a program leaves no factory preset. The preset can be read while
+//   another thread restores states (under AddressSanitizer as well: the name read could be one just freed).
 #define DAF_PLUGIN_TARGET_AU
 #define DAF_TEST_NO_DGL
 #include "tests.hpp"
@@ -425,11 +428,26 @@ void presetPickedAgainLoadsAgain()
     REQUIRE_EQUAL(std::strcmp(name, "Loud"), 0, "the unit must name the preset picked");
 }
 
+CFDictionaryRef saveState(Host& host)
+{
+    CFPropertyListRef state = nullptr;
+    UInt32 size = sizeof(state);
+    REQUIRE_EQUAL(AudioUnitGetProperty(host.unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &state, &size),
+                  noErr, "a state must save");
+    return static_cast<CFDictionaryRef>(state);
+}
+
+void restoreState(Host& host, const CFPropertyListRef state)
+{
+    REQUIRE_EQUAL(AudioUnitSetProperty(host.unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &state,
+                                       sizeof(state)), noErr, "a state must restore");
+}
+
 // A state saved from a unit with `gain`, as the user's preset "Kept" or as an edit of the first factory preset, restored
 // into one that has the second preset, and had another of the user's before.
 void stateRestoredOverAPreset(const bool named, const float gain, const SInt32 presetAfter, const char* const nameAfter)
 {
-    CFPropertyListRef state = nullptr;
+    CFDictionaryRef state = nullptr;
     {
         Host saved;
         if (! named)
@@ -437,17 +455,14 @@ void stateRestoredOverAPreset(const bool named, const float gain, const SInt32 p
         saved.set(kGain, gain);
         if (named)
             nameUserPreset(saved, CFSTR("Kept"));
-        UInt32 size = sizeof(state);
-        REQUIRE_EQUAL(AudioUnitGetProperty(saved.unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &state,
-                                           &size), noErr, "a state must save");
+        state = saveState(saved);
     }
     Host host;
     Heard heard;
     nameUserPreset(host, CFSTR("Earlier"));
     pickPreset(host, 1);
     host.listen(kAudioUnitProperty_PresentPreset, heard);
-    REQUIRE_EQUAL(AudioUnitSetProperty(host.unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &state,
-                                       sizeof(state)), noErr, "a state must restore");
+    restoreState(host, state);
     CFRelease(state);
     REQUIRE_EQUAL(host.get(kGain), gain, "a restored state must set its values");
     char name[32];
@@ -456,6 +471,93 @@ void stateRestoredOverAPreset(const bool named, const float gain, const SInt32 p
     REQUIRE_EQUAL(heard.calls.load(), 1, "a restored state must tell the host which preset the unit has");
     pickPreset(host, 1);
     REQUIRE_EQUAL(host.get(kGain), 0.75f, "a factory preset picked after a restored state must load");
+}
+
+// The user's preset "Kept", saved without a program or a snapshot, as another build may have it, restored over a
+// factory preset.
+void stateWithoutAProgramRestoredOverAPreset()
+{
+    Host host;
+    nameUserPreset(host, CFSTR("Kept"));
+    host.set(kGain, 0.4f);
+    const CFDictionaryRef saved = saveState(host);
+    const CFMutableDictionaryRef data = CFDictionaryCreateMutableCopy(nullptr, 0,
+        static_cast<CFDictionaryRef>(CFDictionaryGetValue(saved, CFSTR(kAUPresetDataKey))));
+    CFDictionaryRemoveValue(data, CFSTR("program"));
+    CFDictionaryRemoveValue(data, CFSTR("states"));
+    const CFMutableDictionaryRef state = CFDictionaryCreateMutableCopy(nullptr, 0, saved);
+    CFDictionarySetValue(state, CFSTR(kAUPresetDataKey), data);
+    CFRelease(data);
+    CFRelease(saved);
+
+    pickPreset(host, 1);
+    Heard heard;
+    host.listen(kAudioUnitProperty_PresentPreset, heard);
+    restoreState(host, state);
+    CFRelease(state);
+    REQUIRE_EQUAL(host.get(kGain), 0.4f, "a state without a program must set its values");
+    char name[32];
+    REQUIRE_EQUAL(presentPreset(host, name), -1, "a state without a program must not leave a factory preset");
+    REQUIRE_EQUAL(std::strcmp(name, "Kept"), 0, "a state without a program must bring its name");
+    REQUIRE_EQUAL(heard.calls.load(), 1, "a state without a program must tell the host which preset the unit has");
+}
+
+void loadSnapshotInEditor(Host& host, const CFStringRef gain)
+{
+    const CFStringRef key = CFSTR("snapshot");
+    const CFDictionaryRef state = CFDictionaryCreate(nullptr, reinterpret_cast<const void**>(const_cast<CFStringRef*>(&key)),
+                                                     reinterpret_cast<const void**>(const_cast<CFStringRef*>(&gain)), 1,
+                                                     &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    REQUIRE_EQUAL(AudioUnitSetProperty(host.unit, 'DPFs', kAudioUnitScope_Global, 0, &state, sizeof(state)), noErr,
+                  "an editor's state must set");
+    CFRelease(state);
+}
+
+// The user has a preset of their own, then loads a snapshot in the editor that is a factory preset, and one that is none.
+void snapshotsFromTheEditor()
+{
+    Host host;
+    char name[32];
+    nameUserPreset(host, CFSTR("Earlier"));
+    loadSnapshotInEditor(host, CFSTR("0.75"));
+    REQUIRE_EQUAL(presentPreset(host, name), 1, "a snapshot that is a factory preset must be the unit's");
+    REQUIRE_EQUAL(std::strcmp(name, "Loud"), 0, "a snapshot that is a factory preset must have its name");
+    loadSnapshotInEditor(host, CFSTR("0.4"));
+    REQUIRE_EQUAL(presentPreset(host, name), -1, "a snapshot that is none must not leave the factory preset");
+    REQUIRE_EQUAL(std::strcmp(name, ""), 0, "a snapshot must not bring back a name from before the factory preset");
+}
+
+// A host that loads presets on another thread than the one that shows their names. The states are read from data, as
+// from a file: their names are strings of their own, which go with the state.
+void presetReadWhileStatesRestore()
+{
+    Host host;
+    CFDataRef states[2];
+    for (int i = 0; i < 2; ++i)
+    {
+        nameUserPreset(host, i == 0 ? CFSTR("A first preset of the user's") : CFSTR("A second one"));
+        const CFDictionaryRef state = saveState(host);
+        states[i] = CFPropertyListCreateData(nullptr, state, kCFPropertyListBinaryFormat_v1_0, 0, nullptr);
+        CFRelease(state);
+    }
+    std::atomic<bool> stop(false);
+    std::thread loader([&host, &states, &stop] {
+        for (int i = 0; ! stop.load(); i ^= 1)
+        {
+            const CFPropertyListRef state = CFPropertyListCreateWithData(nullptr, states[i], kCFPropertyListImmutable,
+                                                                         nullptr, nullptr);
+            restoreState(host, state);
+            CFRelease(state);
+        }
+    });
+    char name[32];
+    const Clock::time_point start = Clock::now();
+    while (std::chrono::duration<double>(Clock::now() - start).count() < 1.0)
+        REQUIRE_EQUAL(presentPreset(host, name), -1, "the preset must stay one of the user's");
+    stop.store(true);
+    loader.join();
+    CFRelease(states[0]);
+    CFRelease(states[1]);
 }
 
 // An editor opening and closing while the host renders and automates: each round's listener reads an object that is
@@ -520,6 +622,9 @@ int main()
     stateRestoredOverAPreset(true, 0.25f, 0, "Quiet");
     stateRestoredOverAPreset(false, 0.4f, -1, "");
     stateRestoredOverAPreset(false, 0.25f, 0, "Quiet");
+    stateWithoutAProgramRestoredOverAPreset();
+    snapshotsFromTheEditor();
+    presetReadWhileStatesRestore();
     listenersComeAndGoWhileRendering();
     return 0;
 }
