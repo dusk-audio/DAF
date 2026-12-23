@@ -1020,7 +1020,10 @@ KnobResult knob(Context& ctx, const char* const id, const ImVec2 centre, const f
                 const bool stepPerNotch = travel < range.interval * turned;
                 const float steps = stepPerNotch ? notches : std::floor(travel / range.interval + 0.001f);
                 distance = range.interval * steps;
-                left = std::max(0.0f, turned - (stepPerNotch ? steps : turned * distance / travel));
+                // The travel from there to the target, which the law of the range can spread unevenly.
+                const float moved = result.value + (delta < 0.0f ? -distance : distance);
+                left = stepPerNotch ? turned - steps
+                                    : std::fabs((range.toNorm(target) - range.toNorm(moved)) / style.wheelStep);
             }
             storage->SetFloat(wheelRest, std::copysign(left, wheel));
            #endif

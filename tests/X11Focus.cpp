@@ -338,6 +338,22 @@ static int checkKeys(DGL_NAMESPACE::PuglView* const view, Display* const host, c
     key(KeyRelease, true);
     key(KeyPress, true);
     DAF_ASSERT_EQUAL(takeKeys(), std::string("rcRPc"), "a release and a press at the same time are a repeat, the next press is not");
+
+    // The keys that the view passes on say it in the same way.
+    XSelectInput(host, hostWindow, KeyPressMask | KeyReleaseMask);
+    XSync(host, False);
+    const uint code = XKeysymToKeycode(display, XK_b);
+    puglX11ForwardKeyToParent(view, true, false, code, 0, 1000);
+    puglX11ForwardKeyToParent(view, true, true, code, 0, 1010);
+    puglX11ForwardKeyToParent(view, false, false, code, 0, 1020);
+    XSync(display, False);
+    XSync(host, False);
+    std::string passedOn;
+    XEvent event;
+    while (XCheckWindowEvent(host, hostWindow, KeyPressMask | KeyReleaseMask, &event))
+        passedOn += (event.type == KeyPress ? " P" : " R") + std::to_string(event.xkey.time);
+    XSelectInput(host, hostWindow, NoEventMask);
+    DAF_ASSERT_EQUAL(passedOn, std::string(" P1000 R1010 P1010 R1020"), "the host can tell a repeat from the next press");
     return 0;
 }
 

@@ -1865,7 +1865,7 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
             return PUGL_UNSUPPORTED;
            #elif defined(DGL_USING_X11)
             if (pData->isEmbed && DGL_VIEW_IS_X11(view))
-                puglX11ForwardKeyToParent(view, ev.press, event->key.keycode, event->key.state, ev.time);
+                puglX11ForwardKeyToParent(view, ev.press, ev.isRepeat(), event->key.keycode, event->key.state, ev.time);
            #elif defined(DAF_OS_MAC)
             // The Cocoa view passes the NSEvent up its responder chain on this status.
             if (pData->isEmbed)

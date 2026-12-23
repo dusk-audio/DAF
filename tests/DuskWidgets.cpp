@@ -651,6 +651,37 @@ static int testKnobRightClickAndWheel()
             DAF_ASSERT_EQUAL(knob.value >= least && knob.value <= most, true, "no part of a notch is lost or counts twice");
         }
     }
+    // The same where the travel is not even: the knob ends on the last step that the wheel has reached.
+    for (const float part : { 0.6f, 1.5f, -0.6f, -1.5f })
+    {
+        const dw::Range range = dw::Range(0.0f, 1000.0f, 0.25f).withInterval(1.0f);
+        const float from = part > 0.0f ? 20.0f : 500.0f;
+        Harness gui;
+        KnobRig knob(gui, range, from, 0.0f);
+        knob.moveTo(100.0f, 100.0f);
+        float turned = 0.0f;
+        for (; std::fabs(turned) < 18.0f; turned += part)
+        {
+            gui.wheel(part);
+            knob.step();
+        }
+        const float reached = range.fromNorm(range.toNorm(from) + turned * 0.02f);
+        const float missing = part > 0.0f ? reached - knob.value : knob.value - reached;
+        DAF_ASSERT_EQUAL(missing > -0.01f && missing < 1.01f, true, "the parts follow the law of the range");
+    }
+    {
+        // What the wheel turns past the end is gone.
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 100.0f).withInterval(1.0f), 93.0f, 0.0f);
+        knob.moveTo(100.0f, 100.0f);
+        gui.wheel(5.5f);
+        knob.step();
+        DAF_ASSERT_EQUAL(approx(knob.value, 100.0f, 0.0f), true, "the wheel takes the knob to its end");
+        knob.value = 50.0f;
+        gui.wheel(0.5f);
+        knob.step();
+        DAF_ASSERT_EQUAL(approx(knob.value, 51.0f, 0.0f), true, "and leaves nothing for the next notch");
+    }
     {
         // Whole notches of the same knob each move the nearest number of steps.
         Harness gui;
