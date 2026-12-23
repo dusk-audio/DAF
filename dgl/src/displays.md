@@ -34,7 +34,8 @@ fragment under the manifest's `assembly` element. Windows uses the first DPI mod
 DAF applies the suggested frame in `WM_DPICHANGED` and calls `Window::onScaleFactorChanged()` when
 a top-level window follows the native DPI and its scale changes. The content of the window grows or
 shrinks by exactly the ratio of the two scales. The callback also comes while the user still drags the
-window from one display to the other.
+window from one display to the other. A size set in it stays when the drag ends, unless the user has
+resized the window in that drag or dropped it where Windows snaps it.
 [Microsoft WM_DPICHANGED reference](https://learn.microsoft.com/en-us/windows/win32/hidpi/wm-dpichanged)
 
 An embedded plug-in UI keeps the host's DPI policy. Its scale is that of the host's window, unless the

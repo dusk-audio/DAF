@@ -482,6 +482,51 @@ void checkScaleDuringDrag(const bool closesWindow)
     assert(!window);
 }
 
+// The scale changes while the user holds an edge of the window: the size that the user gave it stays.
+void checkScaleWhileResizing()
+{
+    class ResizedWindow : public DGL_NAMESPACE::StandaloneWindow
+    {
+    public:
+        bool scaled;
+        explicit ResizedWindow(Application& app) : StandaloneWindow(app), scaled(false) { done(); }
+
+    protected:
+        void onScaleFactorChanged(double) override
+        {
+            Window::setSize(700, 500);
+            scaled = true;
+        }
+
+        void onDisplay() override {}
+    };
+
+    Application app(true);
+    ResizedWindow window(app);
+    window.setResizable(true);
+    window.setSize(400, 300);
+    window.show();
+    WindowManager manager(window.getNativeWindowHandle());
+
+    const HWND hwnd = reinterpret_cast<HWND>(window.getNativeWindowHandle());
+    const unsigned dpi = GetDpiForWindow(hwnd) * 3 / 2;
+    RECT frame = {};
+    assert(GetWindowRect(hwnd, &frame));
+    frame.right += 50;
+    // What Windows sends when the mouse stands still after the last step
+    SendMessageW(hwnd, WM_ENTERSIZEMOVE, 0, 0);
+    SendMessageW(hwnd, WM_SIZING, WMSZ_RIGHT, reinterpret_cast<LPARAM>(&frame));
+    SendMessageW(hwnd, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&frame));
+    waitFor(app, manager, "the scale while an edge is held", [&window] { return window.scaled; });
+    assert(SetWindowPos(hwnd, nullptr, 0, 0, frame.right - frame.left, frame.bottom - frame.top,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+    SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0);
+
+    RECT client = {};
+    assert(GetClientRect(hwnd, &client) && client.right == 450 && client.bottom == 300);
+    window.close();
+}
+
 // A plug-in keeps timers and hands work to its own thread through hidden windows, or timers that have no
 // window, and counts on the loop of its host for them.
 void checkPlugInMessages(const Application::WindowSystem system)
@@ -575,6 +620,7 @@ int main()
     checkInitialScale();
     for (const bool closesWindow : {false, true})
         checkScaleDuringDrag(closesWindow);
+    checkScaleWhileResizing();
     for (const auto system : {Application::kWindowSystemAuto, Application::kWindowSystemNone})
         checkPlugInMessages(system);
    #endif
@@ -625,13 +671,15 @@ int main()
     suggested.bottom = suggested.top + static_cast<LONG>(std::lround((original.bottom - original.top) * scaleRatio));
     const unsigned previousScaleChanges = window.scaleChanges;
 
-    // Windows asks for the size first. The content keeps its proportions, whatever the frame of the new DPI is.
+    // Windows asks for the size first, and gives the one that the window is about to have. The content keeps its
+    // proportions, whatever the frame of the new DPI is.
     RECT content = {};
     assert(GetClientRect(hwnd, &content));
-    RECT scaled = {0, 0, MulDiv(content.right, testDpi, initialDpi), MulDiv(content.bottom, testDpi, initialDpi)};
+    SIZE size = {original.right - original.left + 40, original.bottom - original.top + 30};
+    RECT scaled = {0, 0, MulDiv(content.right + 40, testDpi, initialDpi),
+                   MulDiv(content.bottom + 30, testDpi, initialDpi)};
     assert(AdjustWindowRectExForDpi(&scaled, GetWindowLongW(hwnd, GWL_STYLE), FALSE,
                                     GetWindowLongW(hwnd, GWL_EXSTYLE), testDpi));
-    SIZE size = {};
     assert(SendMessageW(hwnd, WM_GETDPISCALEDSIZE, testDpi, reinterpret_cast<LPARAM>(&size)));
     assert(size.cx == scaled.right - scaled.left && size.cy == scaled.bottom - scaled.top);
 

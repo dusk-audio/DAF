@@ -51,6 +51,7 @@ struct PuglInternalsImpl {
   double          scaleFactor;
   PuglArea        dragSize; // DGL: the size set since the scale changed during a drag, or zero
   bool            dragScaled; // DGL: whether the scale has changed during the drag that goes on
+  bool            dragSizing; // DGL: whether that drag, or the last one, moves an edge
   wchar_t         highSurrogate;
   bool            imeComposing;
   bool            imePreedit;

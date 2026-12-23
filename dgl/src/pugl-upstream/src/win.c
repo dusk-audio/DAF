@@ -75,6 +75,7 @@ typedef HANDLE(WINAPI* PFN_SetThreadDpiAwarenessContext)(HANDLE);
 typedef UINT(WINAPI* PFN_GetDpiForWindow)(HWND);
 typedef HRESULT(WINAPI* PFN_GetDpiForMonitor)(HMONITOR, int, UINT*, UINT*);
 typedef BOOL(WINAPI* PFN_AdjustWindowRectExForDpi)(RECT*, DWORD, BOOL, DWORD, UINT);
+typedef BOOL(WINAPI* PFN_IsWindowArranged)(HWND);
 typedef HRESULT(WINAPI* PFN_GetProcessDpiAwareness)(HANDLE, DWORD*);
 typedef HRESULT(WINAPI* PFN_GetScaleFactorForMonitor)(HMONITOR, DWORD*);
 typedef HRESULT(WINAPI* PFN_RegisterScaleChangeEvent)(HANDLE, DWORD_PTR*);
@@ -271,6 +272,15 @@ puglWinGetWindowDpi(const HWND hwnd)
   const PFN_GetDpiForWindow getDpi = (PFN_GetDpiForWindow)GetProcAddress(
     GetModuleHandle(TEXT("user32.dll")), "GetDpiForWindow");
   return hwnd && getDpi ? getDpi(hwnd) : 0;
+}
+
+// Whether Windows has fitted the window to the side or a corner of a display
+static bool
+puglWinIsArranged(const HWND hwnd)
+{
+  const PFN_IsWindowArranged isArranged = (PFN_IsWindowArranged)GetProcAddress(
+    GetModuleHandle(TEXT("user32.dll")), "IsWindowArranged");
+  return isArranged && isArranged(hwnd);
 }
 
 // Both calls answer for the DPI awareness that the window, or else the process, has. Windows
@@ -1393,24 +1403,29 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     break;
   case WM_GETDPISCALEDSIZE: {
     // Windows would scale the frame along with the content, and a frame does not follow the scale
-    // exactly. Scale the content, and suggest the size it has inside the frame of the new DPI.
+    // exactly. Scale the content, and suggest the size it has inside the frame of the new DPI. The
+    // size that comes in can be ahead of the one the window has, while the user resizes it.
     const HWND hwnd   = view->impl->hwnd;
     const UINT oldDpi = puglWinGetWindowDpi(hwnd);
     const UINT newDpi = (UINT)wParam;
     const PFN_AdjustWindowRectExForDpi adjust = (PFN_AdjustWindowRectExForDpi)GetProcAddress(
       GetModuleHandle(TEXT("user32.dll")), "AdjustWindowRectExForDpi");
+    SIZE* const size  = (SIZE*)lParam;
+    RECT        frame = {0, 0, 0, 0};
     if (view->parent || view->impl->fullscreen || IsIconic(hwnd) || IsZoomed(hwnd) ||
-        !oldDpi || !newDpi || !lParam || !adjust || !GetClientRect(hwnd, &rect)) {
+        !oldDpi || !newDpi || !size || !adjust || !GetWindowRect(hwnd, &frame) ||
+        !GetClientRect(hwnd, &rect)) {
       return DefWindowProcW(hwnd, message, wParam, lParam);
     }
 
+    rect.right += size->cx - (frame.right - frame.left);
+    rect.bottom += size->cy - (frame.bottom - frame.top);
     rect.right  = MulDiv(rect.right, (int)newDpi, (int)oldDpi);
     rect.bottom = MulDiv(rect.bottom, (int)newDpi, (int)oldDpi);
     if (!adjust(&rect, puglWinGetWindowFlags(view), FALSE, puglWinGetWindowExFlags(view), newDpi)) {
       return DefWindowProcW(hwnd, message, wParam, lParam);
     }
 
-    SIZE* const size = (SIZE*)lParam;
     size->cx = rect.right - rect.left;
     size->cy = rect.bottom - rect.top;
     return TRUE;
@@ -1451,7 +1466,7 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     DefWindowProcW(view->impl->hwnd, message, wParam, lParam);
     break;
   case WM_SIZING:
-    view->impl->dragSize.width = 0; // The user's own size replaces it
+    view->impl->dragSizing = true;
     if (puglIsValidArea(view->sizeHints[PUGL_MIN_ASPECT]) &&
         puglIsValidArea(view->sizeHints[PUGL_MAX_ASPECT])) {
       constrainAspect(view, (RECT*)lParam, wParam);
@@ -1459,7 +1474,8 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     }
     break;
   case WM_ENTERSIZEMOVE:
-    view->resizing = true;
+    view->resizing         = true;
+    view->impl->dragSizing = false;
     puglDispatchSimpleEvent(view, PUGL_LOOP_ENTER);
     handleConfigure(view, &event);
     break;
@@ -1475,12 +1491,15 @@ handleMessage(PuglView* view, UINT message, WPARAM wParam, LPARAM lParam)
     break;
   case WM_EXITSIZEMOVE: {
     // Windows moves the window with the size it has worked out itself, and drops the one that
-    // the application set for the new scale.
-    const PuglArea size = view->impl->dragSize;
+    // the application set for the new scale. The size that the user gave the window stays: by an
+    // edge, or where the window was dropped.
+    const HWND     hwnd  = view->impl->hwnd;
+    const PuglArea size  = view->impl->dragSize;
+    const bool     sized = view->impl->dragSizing || IsZoomed(hwnd) || puglWinIsArranged(hwnd);
     view->resizing             = false;
     view->impl->dragScaled     = false;
     view->impl->dragSize.width = 0;
-    if (puglIsValidArea(size) && !IsZoomed(view->impl->hwnd)) {
+    if (puglIsValidArea(size) && !sized) {
       puglSetWindowSize(view, size.width, size.height);
     }
     puglDispatchSimpleEvent(view, PUGL_LOOP_LEAVE);
