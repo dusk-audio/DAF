@@ -22,8 +22,17 @@ enumerated and opened reliably.
 Call `pollDeviceChanges()` on the control thread to compare the current list with the last successful
 scan. Check the error string to distinguish a failed scan from an unchanged list. Re-enumerate and
 reopen a disconnected port. An endpoint can outlive the `DeviceType` that opened it.
-On macOS, use the first `DeviceType` on a thread that runs its run loop, as the main thread of an
-application does. Without that, CoreMIDI shows that a device has gone but not that one was added.
+
+On macOS, CoreMIDI updates the device list of a process on the thread that made its first CoreMIDI client,
+and calls the notification functions of all its clients there. If the main thread of an AppKit application
+uses `DeviceType` first, after it made its `NSApplication`, that is the main thread. Otherwise DAF starts a
+thread for it, so the application needs no run loop. CoreMIDI then calls the notification functions of the
+application and of other libraries on that thread as well. If those need the main thread, make the first scan
+there after creating the `NSApplication`, or create their CoreMIDI client there before DAF's. When another
+library made the first client, the list only stays current while that library's thread runs its run loop. A
+plug-in that has used `daf-midi` stays loaded until its host ends, as CoreMIDI can still call it after it
+closed everything.
+
 `needsReconnect()` of a WinMM input asks the driver, at most twice a second, because Windows MIDI
 Services does not close the input of a device that is gone.
 
@@ -59,14 +68,15 @@ cmake --build build/midi-tests --config Release
 ctest --test-dir build/midi-tests -C Release --output-on-failure
 ```
 
-The shared tests cover decoding, queue loss, scheduling and error propagation. Linux and macOS
-also exercise virtual endpoints. On Linux, `ctest --test-dir build/midi-tests -C Release -N`
-should list `midi-alsa-virtual` when the ALSA development dependency was found. That test requires
-access to `/dev/snd/seq` and skips when the ALSA sequencer is unavailable. On Windows,
-`midi-winmm-injected` replaces the WinMM driver. `midi-winmm-loopback` has Windows MIDI Services make a
-pair of loopback endpoints, sends notes, a scheduled note and SysEx messages of up to 65,536 bytes
-through them, removes and recreates them, and reopens them by saved ID. It skips on a version of
-Windows without that service.
+The shared tests cover decoding, queue loss, scheduling and error propagation. Linux and macOS also
+exercise virtual endpoints. On macOS, `midi-coremidi-changes` has another process add and remove a
+device, for applications with and without a run loop and after a host has closed a plug-in. On Linux,
+`ctest --test-dir build/midi-tests -C Release -N` should list `midi-alsa-virtual` when the ALSA
+development dependency was found. That test requires access to `/dev/snd/seq` and skips when the ALSA
+sequencer is unavailable. On Windows, `midi-winmm-injected` replaces the WinMM driver.
+`midi-winmm-loopback` has Windows MIDI Services make a pair of loopback endpoints, sends notes, a
+scheduled note and SysEx messages of up to 65,536 bytes through them, removes and recreates them, and
+reopens them by saved ID. It skips on a version of Windows without that service.
 
 For hardware sign-off, connect the MIDI output of a device to its input with a cable and run `midi-cable`,
 which the commands above build. `ctest` does not run it. Without arguments it lists the ports, and a part

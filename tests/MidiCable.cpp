@@ -12,10 +12,6 @@
 #include <stdexcept>
 #include <thread>
 
-#ifdef __APPLE__
-# include <CoreFoundation/CoreFoundation.h>
-#endif
-
 namespace {
 
 using namespace DAF_NAMESPACE::Midi;
@@ -66,10 +62,6 @@ bool waitFor(Predicate ready, const double seconds)
     {
         if (ready())
             return true;
-       #ifdef __APPLE__
-        // As in an application. CoreMIDI does not show devices that are plugged in later without it.
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true);
-       #endif
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     } while (secondsSince(start) < seconds);
     return false;

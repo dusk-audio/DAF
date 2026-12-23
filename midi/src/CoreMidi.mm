@@ -4,19 +4,58 @@
 #include "MidiBackends.hpp"
 
 #include <CoreMIDI/CoreMIDI.h>
+#include <dlfcn.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <limits>
 #include <mutex>
+#include <system_error>
 #include <thread>
 
 START_NAMESPACE_DAF
 namespace Midi {
 namespace detail {
 namespace {
+
+// CoreMIDI can call the notification function of a client that was already disposed, and the thread below does not end.
+// Neither must find a plug-in unloaded.
+void stayLoaded() noexcept
+{
+    Dl_info image{};
+    if (dladdr(reinterpret_cast<const void*>(&stayLoaded), &image) != 0)
+        dlopen(image.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+}
+
+// CoreMIDI updates the devices of a process on the run loop of the thread that creates its first client, and calls
+// the notification functions of all its clients there. The main thread of an AppKit application is the best one.
+bool onApplicationThread() noexcept
+{
+    const auto application = static_cast<void* const*>(dlsym(RTLD_DEFAULT, "NSApp"));
+    return pthread_main_np() != 0 && application != nullptr && *application != nullptr;
+}
+
+// Anywhere else, nobody may ever run that run loop, so a thread of its own does.
+OSStatus createClientOnOwnThread(MIDIClientRef& client)
+{
+    OSStatus status = noErr;
+    std::atomic<bool> created{false};
+    std::thread([&] {
+        pthread_setname_np("DAF MIDI devices");
+        status = MIDIClientCreate(CFSTR("DAF MIDI"), nullptr, nullptr, &client);
+        created.store(true, std::memory_order_release);
+        // If this was not the first client, the run loop has nothing to do and the thread ends.
+        // The notification function of another client can stop the run loop, which has to go on then.
+        while (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0e10, false) != kCFRunLoopRunFinished) {}
+    }).detach();
+    while (!created.load(std::memory_order_acquire))
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    return status;
+}
 
 MIDIClientRef processClient(std::string& error)
 {
@@ -28,7 +67,18 @@ MIDIClientRef processClient(std::string& error)
     if (client == 0)
     {
         MIDIClientRef created = 0;
-        const auto status = MIDIClientCreate(CFSTR("DAF MIDI"), nullptr, nullptr, &created);
+        OSStatus status = noErr;
+        stayLoaded();
+        try
+        {
+            status = onApplicationThread() ? MIDIClientCreate(CFSTR("DAF MIDI"), nullptr, nullptr, &created)
+                                           : createClientOnOwnThread(created);
+        }
+        catch (const std::system_error& exception)
+        {
+            error = std::string("Could not start the CoreMIDI thread. ") + exception.what();
+            return 0;
+        }
         if (status != noErr || created == 0)
         {
             error = "CoreMIDI could not create a client (" + std::to_string(status) + ")";
@@ -74,14 +124,26 @@ std::string endpointId(SInt32 uid)
     return "coremidi:" + std::to_string(uid);
 }
 
+std::vector<MIDIEndpointRef> endpoints(Direction direction)
+{
+    const bool input = direction == Direction::Input;
+    std::vector<MIDIEndpointRef> list, previous;
+    // The list can change on another thread between two calls, and would then lack an endpoint that is still there.
+    do
+    {
+        previous.swap(list);
+        list.resize(input ? MIDIGetNumberOfSources() : MIDIGetNumberOfDestinations());
+        for (size_t i = 0; i < list.size(); ++i)
+            list[i] = input ? MIDIGetSource(i) : MIDIGetDestination(i);
+    } while (list != previous);
+    return list;
+}
+
 template<class Visitor>
 void forEachEndpoint(Direction direction, Visitor visit)
 {
-    const bool input = direction == Direction::Input;
-    const ItemCount count = input ? MIDIGetNumberOfSources() : MIDIGetNumberOfDestinations();
-    for (ItemCount i = 0; i < count; ++i)
+    for (const auto endpoint : endpoints(direction))
     {
-        const auto endpoint = input ? MIDIGetSource(i) : MIDIGetDestination(i);
         SInt32 uid = 0;
         if (endpointIdentity(endpoint, uid) && !visit(endpoint, uid))
             return;
@@ -398,7 +460,12 @@ protected:
                 if (name.empty())
                     name = stringProperty(endpoint, kMIDIPropertyName);
                 if (name.empty())
+                {
+                    // The endpoint can go away on another thread after its ID was read.
+                    if (!endpointMatches(endpoint, uid))
+                        return true;
                     name = id;
+                }
                 devices.push_back({std::move(id), std::move(name), direction});
                 return true;
             });
