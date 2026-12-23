@@ -22,6 +22,8 @@ enumerated and opened reliably.
 Call `pollDeviceChanges()` on the control thread to compare the current list with the last successful
 scan. Check the error string to distinguish a failed scan from an unchanged list. Re-enumerate and
 reopen a disconnected port. An endpoint can outlive the `DeviceType` that opened it.
+On macOS, use the first `DeviceType` on a thread that runs its run loop, as the main thread of an
+application does. Without that, CoreMIDI shows that a device has gone but not that one was added.
 `needsReconnect()` of a WinMM input asks the driver, at most twice a second, because Windows MIDI
 Services does not close the input of a device that is gone.
 
@@ -66,6 +68,16 @@ pair of loopback endpoints, sends notes, a scheduled note and SysEx messages of 
 through them, removes and recreates them, and reopens them by saved ID. It skips on a version of
 Windows without that service.
 
-For hardware sign-off, connect a MIDI output to an input with a cable, repeat the checks of the loopback
-test, and unplug the device during input and output. Record the result separately from the automated
-tests.
+For hardware sign-off, connect the MIDI output of a device to its input with a cable and run `midi-cable`,
+which the commands above build. `ctest` does not run it. Without arguments it lists the ports, and a part
+of the device's name is enough to select it:
+
+```sh
+build/midi-tests/midi-cable                       # list the ports
+build/midi-tests/midi-cable UMC1820               # messages, large SysEx, scheduled notes, reopening
+build/midi-tests/midi-cable UMC1820 unplug        # unplug the device and plug it in again when asked
+build/midi-tests/midi-cable UMC1820 unplug sysex  # the same in the middle of a large SysEx message
+```
+
+With Visual Studio the program is in `build/midi-tests/Release`. Close other programs that use the
+device. Record the result separately from the automated tests.
