@@ -32,6 +32,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <thread>
 
 #define DAF_TEST_POINT_CPP
 #define DAF_TEST_WINDOW_CPP
@@ -98,13 +99,7 @@ END_NAMESPACE_DGL
 #include "FrameClockChecks.hpp"
 
 #ifdef HAVE_DBUS
-# include <dbus/dbus.h>
-# include <dirent.h>
-# include <poll.h>
-# include <signal.h>
-# include <sys/prctl.h>
-# include <sys/wait.h>
-# include <unistd.h>
+# include "StandInPortal.hpp"
 #endif
 
 // ScopedGraphicsContext creates the renderer's drawing state, which lives with the renderers this test does
@@ -244,6 +239,9 @@ static int checkEmbeddedGeometry(DGL_NAMESPACE::Application& hostApp, DAF_NAMESP
     {
         hostApp.idle();
         app.idle();
+        // Weston 9 only repaints for a child that was just mapped when its parent commits as well.
+        wl_surface_commit(reinterpret_cast<wl_surface*>(host.getNativeWindowHandle()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     DAF_ASSERT_EQUAL(child.hasPresentedFrameForTest(), true, "initial compositor scale arrives before synthetic updates");
     DAF_ASSERT_EQUAL(child.followsPuglScaleFactor(), true, "logical geometry replaces an explicit pixel scale");
@@ -349,263 +347,8 @@ static int checkEmbeddedStacking(DGL_NAMESPACE::Application& hostApp, DAF_NAMESP
 }
 
 #ifdef HAVE_DBUS
-// --------------------------------------------------------------------------------------------------------------------
-// A session bus of the test's own, and the desktop portal's FileChooser on it
-
-// Its configuration names no service directories, so nothing on it can be activated, the desktop's own
-// portal included.
-class PrivateSessionBus
-{
-public:
-    std::string address;
-
-    ~PrivateSessionBus()
-    {
-        if (pid > 0)
-        {
-            kill(pid, SIGTERM);
-            waitpid(pid, nullptr, 0);
-        }
-
-        if (dir.empty())
-            return;
-
-        if (DIR* const entries = opendir(dir.c_str()))
-        {
-            while (const dirent* const entry = readdir(entries))
-                if (std::strcmp(entry->d_name, ".") != 0 && std::strcmp(entry->d_name, "..") != 0)
-                    unlink((dir + "/" + entry->d_name).c_str());
-            closedir(entries);
-        }
-        rmdir(dir.c_str());
-    }
-
-    // false where there is no dbus-daemon to run
-    bool start()
-    {
-        const char* const tmpdir = std::getenv("TMPDIR");
-        std::string pattern = std::string(tmpdir != nullptr && tmpdir[0] != '\0' ? tmpdir : "/tmp")
-                            + "/daf-test-bus-XXXXXX";
-        if (mkdtemp(&pattern[0]) == nullptr)
-            return false;
-        dir = pattern;
-
-        const std::string config = dir + "/bus.conf";
-        if (FILE* const file = std::fopen(config.c_str(), "w"))
-        {
-            std::fprintf(file,
-                "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\"\n"
-                " \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n"
-                "<busconfig>\n"
-                "  <type>session</type>\n"
-                "  <listen>unix:dir=%s</listen>\n"
-                "  <auth>EXTERNAL</auth>\n"
-                "  <policy context=\"default\">\n"
-                "    <allow send_destination=\"*\" eavesdrop=\"true\"/>\n"
-                "    <allow eavesdrop=\"true\"/>\n"
-                "    <allow own=\"*\"/>\n"
-                "  </policy>\n"
-                "</busconfig>\n", dir.c_str());
-            std::fclose(file);
-        }
-        else
-        {
-            return false;
-        }
-
-        int fds[2];
-        if (pipe(fds) != 0)
-            return false;
-
-        pid = fork();
-        if (pid == 0)
-        {
-            // the bus goes with the test, however the test ends
-            prctl(PR_SET_PDEATHSIG, SIGTERM);
-            close(fds[0]);
-            const std::string configArg = "--config-file=" + config;
-            const std::string addressArg = "--print-address=" + std::to_string(fds[1]);
-            execlp("dbus-daemon", "dbus-daemon", "--nofork", "--nopidfile", configArg.c_str(), addressArg.c_str(),
-                   static_cast<char*>(nullptr));
-            _exit(127);
-        }
-        close(fds[1]);
-
-        // the address, on a line of its own
-        pollfd readable = { fds[0], POLLIN, 0 };
-        char buffer[512];
-        size_t length = 0;
-        while (length < sizeof(buffer) - 1 && poll(&readable, 1, 5000) > 0)
-        {
-            const ssize_t got = read(fds[0], buffer + length, sizeof(buffer) - 1 - length);
-            if (got <= 0)
-                break;
-            length += static_cast<size_t>(got);
-            if (buffer[length - 1] == '\n')
-                break;
-        }
-        close(fds[0]);
-
-        while (length != 0 && (buffer[length - 1] == '\n' || buffer[length - 1] == '\r'))
-            --length;
-        address.assign(buffer, length);
-        return ! address.empty();
-    }
-
-private:
-    pid_t pid = -1;
-    std::string dir;
-};
-
 static const char kChosenUri[] = "file:///daf%20runtime%20backend/chosen%5Bfile%5D.txt";
 static const char kChosenPath[] = "/daf runtime backend/chosen[file].txt";
-static const char kOtherDialogUri[] = "file:///daf%20runtime%20backend/another%20dialog.txt";
-
-// The portal's FileChooser as far as OpenFile goes, as xdg-desktop-portal does it: the request is named after the
-// caller and the handle_token it passed, the call's reply returns that path, and a Response on it, sent to the
-// caller alone, picks kChosenUri.
-//
-// The reply, a Response for another request, which picks kOtherDialogUri, and this request's Response all go out
-// back to back, so the dialog reads them together. It has to take its own Response, behind the other two.
-class StandInFileChooser
-{
-public:
-    int openFileCalls = 0;
-    std::string parentWindow;
-    std::string handleToken;
-
-    ~StandInFileChooser()
-    {
-        if (connection == nullptr)
-            return;
-        dbus_connection_close(connection);
-        dbus_connection_unref(connection);
-    }
-
-    bool start(const char* const address)
-    {
-        DBusError error;
-        dbus_error_init(&error);
-
-        connection = dbus_connection_open_private(address, &error);
-        if (connection == nullptr)
-        {
-            dbus_error_free(&error);
-            return false;
-        }
-        dbus_connection_set_exit_on_disconnect(connection, false);
-
-        const bool owned = dbus_bus_register(connection, &error)
-                        && dbus_bus_request_name(connection, "org.freedesktop.portal.Desktop",
-                                                 DBUS_NAME_FLAG_DO_NOT_QUEUE, &error)
-                           == DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER;
-        dbus_error_free(&error);
-        return owned;
-    }
-
-    void serve()
-    {
-        dbus_connection_read_write(connection, 0);
-
-        while (DBusMessage* const message = dbus_connection_pop_message(connection))
-        {
-            if (dbus_message_is_method_call(message, "org.freedesktop.portal.FileChooser", "OpenFile"))
-                respond(message);
-            dbus_message_unref(message);
-        }
-
-        dbus_connection_flush(connection);
-    }
-
-private:
-    DBusConnection* connection = nullptr;
-
-    void respond(DBusMessage* const call)
-    {
-        ++openFileCalls;
-
-        const char* parent = nullptr;
-        const char* title = nullptr;
-        if (dbus_message_get_args(call, nullptr, DBUS_TYPE_STRING, &parent, DBUS_TYPE_STRING, &title,
-                                  DBUS_TYPE_INVALID))
-            parentWindow = parent;
-
-        // (s parent_window, s title, a{sv} options), with options["handle_token"] a string
-        DBusMessageIter args, options;
-        if (dbus_message_iter_init(call, &args) && dbus_message_iter_next(&args) && dbus_message_iter_next(&args)
-            && dbus_message_iter_get_arg_type(&args) == DBUS_TYPE_ARRAY)
-        {
-            for (dbus_message_iter_recurse(&args, &options);
-                 dbus_message_iter_get_arg_type(&options) == DBUS_TYPE_DICT_ENTRY;
-                 dbus_message_iter_next(&options))
-            {
-                DBusMessageIter entry, value;
-                const char* key = nullptr;
-                dbus_message_iter_recurse(&options, &entry);
-                dbus_message_iter_get_basic(&entry, &key);
-                dbus_message_iter_next(&entry);
-                dbus_message_iter_recurse(&entry, &value);
-
-                if (std::strcmp(key, "handle_token") == 0 && dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_STRING)
-                {
-                    const char* token = nullptr;
-                    dbus_message_iter_get_basic(&value, &token);
-                    handleToken = token;
-                }
-            }
-        }
-
-        // /org/freedesktop/portal/desktop/request/SENDER/TOKEN, SENDER the caller's unique name without its
-        // leading ':' and with '_' for '.'
-        std::string sender(dbus_message_get_sender(call) + 1);
-        for (char& c : sender)
-            if (c == '.')
-                c = '_';
-        const std::string requestPath = "/org/freedesktop/portal/desktop/request/" + sender + "/"
-                                      + (handleToken.empty() ? "stand_in" : handleToken);
-
-        if (DBusMessage* const reply = dbus_message_new_method_return(call))
-        {
-            const char* const handle = requestPath.c_str();
-            dbus_message_append_args(reply, DBUS_TYPE_OBJECT_PATH, &handle, DBUS_TYPE_INVALID);
-            dbus_connection_send(connection, reply, nullptr);
-            dbus_message_unref(reply);
-        }
-
-        sendResponse(call, requestPath + "_other", kOtherDialogUri);
-        sendResponse(call, requestPath, kChosenUri);
-    }
-
-    void sendResponse(DBusMessage* const call, const std::string& requestPath, const char* const uri)
-    {
-        DBusMessage* const response = dbus_message_new_signal(requestPath.c_str(),
-                                                              "org.freedesktop.portal.Request", "Response");
-        if (response == nullptr)
-            return;
-
-        dbus_message_set_destination(response, dbus_message_get_sender(call));
-
-        // (u response, a{sv} results), with results["uris"] = ["file://..."]
-        DBusMessageIter args, results, entry, variant, uris;
-        dbus_message_iter_init_append(response, &args);
-        const dbus_uint32_t success = 0;
-        dbus_message_iter_append_basic(&args, DBUS_TYPE_UINT32, &success);
-        dbus_message_iter_open_container(&args, DBUS_TYPE_ARRAY, "{sv}", &results);
-        dbus_message_iter_open_container(&results, DBUS_TYPE_DICT_ENTRY, nullptr, &entry);
-        const char* const key = "uris";
-        dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
-        dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "as", &variant);
-        dbus_message_iter_open_container(&variant, DBUS_TYPE_ARRAY, "s", &uris);
-        dbus_message_iter_append_basic(&uris, DBUS_TYPE_STRING, &uri);
-        dbus_message_iter_close_container(&variant, &uris);
-        dbus_message_iter_close_container(&entry, &variant);
-        dbus_message_iter_close_container(&results, &entry);
-        dbus_message_iter_close_container(&args, &results);
-
-        dbus_connection_send(connection, response, nullptr);
-        dbus_message_unref(response);
-    }
-};
 #endif
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -784,29 +527,54 @@ int main()
     {
         StandInFileChooser portal;
         DAF_ASSERT_EQUAL(portal.start(bus.address.c_str()), true, "the stand-in portal takes its name on the bus");
+        portal.answer({ { kChosenUri }, -1 });
         DAF_ASSERT_EQUAL(win.openFileBrowser(fileBrowserOptions), true, "the window opens the portal's file dialog");
 
         const std::chrono::steady_clock::time_point portalDeadline
             = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (! win.fileSelected && std::chrono::steady_clock::now() < portalDeadline)
-        {
-            portal.serve();
             app.idle();
-        }
 
-        DAF_ASSERT_EQUAL(portal.openFileCalls, 1, "the portal is asked for a file once");
-        DAF_ASSERT_EQUAL(portal.handleToken.empty(), false, "the dialog names its request with a handle_token");
+        const std::vector<StandInFileChooser::Request> requests = portal.takeRequests();
+        DAF_ASSERT_EQUAL(requests.size(), size_t(1), "the portal is asked for a file once");
+        DAF_ASSERT_EQUAL(requests[0].options.count("handle_token"), size_t(1),
+                         "the dialog names its request with a handle_token");
         if (expected == kX11)
         {
-            DAF_ASSERT_EQUAL(portal.parentWindow.compare(0, 4, "x11:"), 0, "an X11 window is the dialog's x11: parent");
+            DAF_ASSERT_EQUAL(requests[0].parentWindow.compare(0, 4, "x11:"), 0,
+                             "an X11 window is the dialog's x11: parent");
         }
         else
         {
-            DAF_ASSERT_EQUAL(portal.parentWindow.empty(), true, "a Wayland window gives the portal no parent");
+            DAF_ASSERT_EQUAL(requests[0].parentWindow == win.getPortalParentHandle(), true,
+                             "a Wayland window gives the portal the handle that the compositor has for it, if any");
         }
         DAF_ASSERT_EQUAL(win.fileSelected, true, "the window hears back about the file chosen in the portal");
         DAF_ASSERT_EQUAL(win.selectedFile == kChosenPath, true,
                          "the window gets the path of the file chosen in its own dialog, not another's");
+
+        // a host that embeds the window can know a better parent
+        portal.answer({ {}, -1 });
+        fileBrowserOptions.parentHandle = "wayland:host";
+        DAF_ASSERT_EQUAL(win.openFileBrowser(fileBrowserOptions), true, "the window opens a dialog for another parent");
+        const std::vector<StandInFileChooser::Request> hostRequests = portal.takeRequests();
+        DAF_ASSERT_EQUAL(hostRequests.size() == 1 && hostRequests[0].parentWindow == "wayland:host", true,
+                         "the portal is given the parent that the caller chose");
+
+        // only a top-level window can be a parent, so an embedded one gives the window around it
+        if (expected == kX11)
+        {
+            DAF_NAMESPACE::PluginWindow child(app, win.getNativeWindowHandle());
+            for (const char* const handle : { static_cast<const char*>(nullptr), child.getPortalParentHandle() })
+            {
+                portal.answer({ {}, -1 });
+                fileBrowserOptions.parentHandle = handle;
+                DAF_ASSERT_EQUAL(child.openFileBrowser(fileBrowserOptions), true, "an embedded window opens a dialog");
+                const std::vector<StandInFileChooser::Request> childRequests = portal.takeRequests();
+                DAF_ASSERT_EQUAL(childRequests.size() == 1 && childRequests[0].parentWindow == requests[0].parentWindow,
+                                 true, "the dialog of an embedded window belongs to the top-level one");
+            }
+        }
 
         d_stdout("RuntimeBackendWindow: the file chosen in the portal reached the %s window", backendName(expected));
     }

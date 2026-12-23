@@ -49,6 +49,7 @@ typedef DGL_NAMESPACE::TopLevelWidget UIWidget;
 # include "extra/FileBrowserDialog.hpp"
 #endif
 
+#include <functional>
 #include <vector>
 
 START_NAMESPACE_DAF
@@ -198,6 +199,14 @@ public:
       @note This is exactly the same API as provided by the Window class, but redeclared here for convenience.
     */
     bool openFileBrowser(const DAF_NAMESPACE::FileBrowserOptions& options = FileBrowserOptions());
+
+   /**
+      Open a file browser dialog as above, but call @a callback with the answer instead of uiFileBrowserSelected().
+      It gets every path that the user chose, or none if the user cancels, together with the filter.
+      There is no answer if this UI closes or opens another dialog first.
+    */
+    bool openFileBrowser(const DAF_NAMESPACE::FileBrowserOptions& options,
+                         std::function<void(const DAF_NAMESPACE::FileBrowserResult& result)> callback);
 #endif
 
 #if DAF_PLUGIN_WANT_DIRECT_ACCESS

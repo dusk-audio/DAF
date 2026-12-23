@@ -32,6 +32,8 @@ MANUAL_TESTS  =
 UNIT_TESTS    = AudioUnitBufferList Color DuskWidgets FileDrop HostKeyFilter IdleCallbacks ImGuiKnobs Point StateParser Utils
 ifneq ($(WASM),true)
 UNIT_TESTS   += AudioDevice MidiDevice
+# the system's file dialog, which on Linux is a stand-in for the desktop portal
+UNIT_TESTS   += FileBrowser
 endif
 # the AU wrapper's MIDI input queue and output packet list, which need nothing from CoreAudio or CoreMIDI
 UNIT_TESTS   += AUMidiInputQueue AUMidiPacketList
@@ -45,6 +47,7 @@ endif
 
 ifeq ($(WINDOWS),true)
 UNIT_TESTS   += FileDragWin FileDropWin
+../build/tests/FileBrowser$(APP_EXT): LINK_FLAGS += -lole32 -luuid -lshell32
 ../build/tests/FileDragWin$(APP_EXT): LINK_FLAGS += -lole32 -luuid -lshell32
 ../build/tests/FileDropWin$(APP_EXT): LINK_FLAGS += -lole32 -luuid -lshell32 -ldwmapi -lgdi32
 endif

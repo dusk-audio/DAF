@@ -108,8 +108,10 @@ the clipboard and file dialogs, on native windowing for X11, Wayland, macOS and 
   (`Window::setAcceptingFileDrops()`, then `onFileDragEnter()` to `onFileDrop()`) on X11, Wayland,
   macOS and Windows, and start a drag of a file into other applications (`Window::startFileDrag()`)
   on X11, macOS and Windows.
-- **File dialogs**: native on macOS and Windows; xdg-desktop-portal on Linux, with a built-in
-  dialog as the fallback on X11.
+- **File dialogs**: `openFileBrowser()` opens files, one or several, saves under a suggested name and
+  chooses folders, with filters for the kinds of file. The dialog is the system's own on macOS and
+  Windows and the one of xdg-desktop-portal on Linux. Where there is no portal, a built-in dialog
+  opens single files on X11.
 - **Keyboard focus in plugin editors**: keys an embedded editor does not use go to the host, so
   host shortcuts keep working. On Windows, CLAP and VST2 editors take the focus when clicked and
   hand it back; on X11, editors do not steal it, and their X errors stay out of the host's error

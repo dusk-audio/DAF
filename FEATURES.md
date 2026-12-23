@@ -166,7 +166,7 @@ What a Wayland build gives you:
 | CLAP            | Native, floating window only (see below)  | Via XWayland, embedded |
 | LV2             | Native, floating window via `ui:showInterface` (see below) | Via XWayland, embedded |
 | VST2/VST3/AU    | Not usable, these formats can only embed  | Via XWayland, embedded |
-| File dialogs    | xdg-desktop-portal only, no libsofd fallback | Portal, else libsofd |
+| File dialogs    | xdg-desktop-portal only, no libsofd fallback | Portal, else libsofd, which only opens single files |
 | Web view UIs    | Not available                             | Available |
 
 CLAP is the only format DAF targets that has a Wayland window API at all, and even there the CLAP
@@ -184,11 +184,12 @@ cross-process window reparenting.
 VST2, VST3 and AU are embed-only with no equivalent fallback, so on a Wayland build those have no way
 to show a UI.
 
-Two known limitations of the Wayland backend, both inherent to the protocol rather than to DAF:
+File dialogs open over the window that asks for them if the compositor supports xdg-foreign, and
+centred on screen otherwise. Code that calls the portal itself can get the handle of its parent from
+`Window::getPortalParentHandle()`.
 
-- File dialogs open centred on screen rather than over the plugin window. The portal wants a parent
-  handle exported through xdg-foreign, which the current file-browser API has no way to carry.
-  Code that calls the portal itself can get that handle from `Window::getPortalParentHandle()`.
+One known limitation of the Wayland backend is inherent to the protocol rather than to DAF:
+
 - `clap_plugin_gui->set_transient()` only takes effect when host and plugin share a process. A
   `wl_surface` cannot cross a process boundary, and CLAP has no way to pass an xdg-foreign handle.
 
