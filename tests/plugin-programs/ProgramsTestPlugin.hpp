@@ -80,6 +80,9 @@ static bool decodeProgramsTestSnapshot(const char* const text, float values[4])
 static uint32_t gTriggerWrites = 0;
 static uint32_t gOutputWrites = 0;
 
+// Called once, before the plugin takes the next value: for a test to stand in for a thread that comes in between.
+static void (*gOnNextParameterValue)() = nullptr;
+
 // what the plugin holds, which a test compares with what the format reports to the host; one instance at a time
 static float gPluginValues[kParamCount] = {};
 
@@ -188,6 +191,11 @@ protected:
             ++gTriggerWrites;
         else if (index == kParamOutput)
             ++gOutputWrites;
+        if (void (*const callback)() = gOnNextParameterValue)
+        {
+            gOnNextParameterValue = nullptr;
+            callback();
+        }
         set(index, value);
     }
 

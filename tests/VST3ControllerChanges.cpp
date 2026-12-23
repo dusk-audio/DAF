@@ -24,8 +24,8 @@
  * call, and a program that only the controller is told of must load each time, whatever process() had before.
  *
  * Parameter changes: with no audio running, process() has them late or not at all before the state is saved, so the
- * plugin must take the controller's. During playback the controller is only shown the automation that process() has
- * already played, which must not reach the plugin again. */
+ * plugin must take the controller's. While blocks run, whatever the transport does, the controller is only shown what
+ * process() has already had, late, and that must not reach the plugin again. */
 
 #define DAF_PLUGIN_TARGET_VST3
 #define DAF_TEST_NO_DGL
@@ -252,6 +252,10 @@ struct Host {
     }
 };
 
+// the host whose audio starts within the next value that the plugin is given
+static Host* gStartingHost = nullptr;
+static void processFirstBlock() { gStartingHost->process({ { Host::kOld, 2.0 } }); }
+
 // 0 on success, as the assertion macros return
 static int testProgramChanges(Host& host)
 {
@@ -312,7 +316,8 @@ static int testProgramChanges(Host& host)
 
 static int testParameterChanges(Host& host)
 {
-    const v3_param_id old = Host::kOld, trigger = kVst3InternalParameterCount + kParamTrigger;
+    const v3_param_id program = Host::kProgram, old = Host::kOld;
+    const v3_param_id trigger = kVst3InternalParameterCount + kParamTrigger;
     const v3_param_id output = kVst3InternalParameterCount + kParamOutput;
 
     // no block has run yet: the host reads its change back and saves the project with it
@@ -323,25 +328,38 @@ static int testParameterChanges(Host& host)
     DAF_ASSERT_EQUAL(host.load(), true, "set_state must succeed");
     DAF_ASSERT_EQUAL(host.holds(2.5), true, "a state saved before the first block must hold the change");
 
-    // the same change comes to process() later, and a new one while blocks run with the transport stopped
+    // the same change comes to process() later
     host.process({ { old, 2.5 } });
     DAF_ASSERT_EQUAL(host.holds(2.5), true, "the same change must stay");
-    host.tellController(old, 3.5);
-    DAF_ASSERT_EQUAL(host.holds(3.5), true, "a change with the transport stopped must reach the plugin");
-    host.process({}, false, false);
-    host.tellController(old, 4.5);
-    DAF_ASSERT_EQUAL(host.holds(4.5), true, "and with a host that gives no context");
 
-    // automation: the controller is shown, late, what has been played
-    host.process({ { old, 5.0 } }, true);
+    // while blocks run the controller is shown, late, what they had: automation with the transport running, a value the
+    // host moves with it stopped, and either from a host that gives no context
+    for (int i = 0; i < 3; ++i)
+    {
+        host.process({ { old, 5.0 } }, i == 0, i != 2);
+        host.process({ { old, 5.5 } }, i == 0, i != 2);
+        host.tellController(old, 5.0);
+        DAF_ASSERT_EQUAL(host.holds(5.5), true, "an earlier value of process() must not come back");
+    }
+
+    // the last value before a program, shown together with the program, while blocks run and just after them
+    for (int i = 0; i < 2; ++i)
+    {
+        host.process({ { old, 3.0 } });
+        host.process({ { program, 1 } });
+        if (i == 1)
+            (*host.processor)->proc.set_processing(host.processor, false);
+        host.tellController(old, 3.0);
+        host.tellController(program, 1);
+        DAF_ASSERT_EQUAL(host.holds(kProgramsTestPrograms[1].old), true, "nor over a program that came after it");
+        (*host.processor)->proc.set_processing(host.processor, true);
+    }
+
+    // the audio stops, without a word to the plugin and with one
     host.process({ { old, 5.5 } }, true);
-    host.tellController(old, 5.0);
-    DAF_ASSERT_EQUAL(host.holds(5.5), true, "an earlier point of the automation must not come back");
-
-    // the transport stops, with a block and without one
-    host.process({}, false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
     host.tellController(old, 6.0);
-    DAF_ASSERT_EQUAL(host.holds(6.0), true, "a change after playback must reach the plugin");
+    DAF_ASSERT_EQUAL(host.holds(6.0), true, "a change after the last block must reach the plugin");
     host.process({ { old, 6.5 } }, true);
     (*host.processor)->proc.set_processing(host.processor, false);
     host.tellController(old, 7.0);
@@ -353,6 +371,14 @@ static int testParameterChanges(Host& host)
     DAF_ASSERT_EQUAL(host.holds(8.0), true, "a change to an inactive plugin must reach it");
     (*host.component)->comp.set_active(host.component, true);
 
+    // the audio starts, with a value of its own, while the plugin is given the controller's: which of the two stays is
+    // open, but the plugin and the host must come to have the same
+    gStartingHost = &host;
+    gOnNextParameterValue = processFirstBlock;
+    host.tellController(old, 8.5);
+    host.process({});
+    DAF_ASSERT_EQUAL(host.holds(2.0), true, "the plugin must hold what the host reads once blocks run");
+
     // a press has its place in a block, and an output is the plugin's own
     host.process({});
     const uint32_t triggerWrites = gTriggerWrites, outputWrites = gOutputWrites;
@@ -360,13 +386,6 @@ static int testParameterChanges(Host& host)
     host.tellController(output, 1.0);
     DAF_ASSERT_EQUAL(gTriggerWrites, triggerWrites, "the controller must not press a trigger");
     DAF_ASSERT_EQUAL(gOutputWrites, outputWrites, "the controller must not set an output");
-
-    // the wrapper has to ask for the transport, or a host may leave it out
-    v3_process_context_requirements_cpp** requirements = nullptr;
-    DAF_ASSERT_EQUAL(v3_cpp_obj_query_interface(host.processor, v3_process_context_requirements_iid, &requirements),
-                     V3_OK, "the processor must state what it needs of the context");
-    DAF_ASSERT_NOT_EQUAL((*requirements)->req.get_process_context_requirements(requirements)
-                         & V3_PROCESS_CTX_NEED_TRANSPORT_STATE, 0u, "the transport state must be asked for");
     return 0;
 }
 

@@ -798,7 +798,9 @@ public:
        #if DAF_VST3_USES_SEPARATE_CONTROLLER
         , fIsComponent(isComponent)
        #else
-        , fHostPlaying(false)
+        , fBlocksRunning(false)
+        , fLastBlockTime(0)
+        , fUnsettledParameter(kNoUnsettledParameter)
        #endif
        #if DAF_PLUGIN_HAS_UI
         , fParameterValueChangesForUI(nullptr)
@@ -1166,7 +1168,7 @@ public:
         else
         {
            #if !DAF_VST3_USES_SEPARATE_CONTROLLER
-            fHostPlaying = false;
+            fBlocksRunning = false;
            #endif
             fPlugin.deactivateIfNeeded();
         }
@@ -1663,7 +1665,7 @@ public:
 
        #if !DAF_VST3_USES_SEPARATE_CONTROLLER
         if (! processing)
-            fHostPlaying = false;
+            fBlocksRunning = false;
        #endif
 
        #if DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START
@@ -1682,7 +1684,7 @@ public:
             fPlugin.activate();
 
        #if !DAF_VST3_USES_SEPARATE_CONTROLLER
-        fHostPlaying = data->ctx != nullptr && (data->ctx->state & V3_PROCESS_CTX_PLAYING) != 0;
+        beginBlock();
        #endif
 
        #if DAF_PLUGIN_WANT_TIMEPOS
@@ -2522,9 +2524,18 @@ public:
        #else
         // The host gives the same change to process() too, but with no audio running that can be long after it reads
         // the value back, saves the state or closes the project, so the plugin takes it here.
-        // During playback these calls only show the automation that process() has already had, and stay out.
-        if (! fHostPlaying && ! fPlugin.isParameterOutputOrTrigger(index))
+        // Otherwise these calls only show what process() has had or will have with the next block, and an earlier value
+        // among them must not come back, so they stay out.
+        if (! isControllerBehindProcess() && ! fPlugin.isParameterOutputOrTrigger(index))
+        {
             _setNormalizedPluginParameterValue(index, normalized);
+
+            // The first block may have begun meanwhile and set this parameter too. The plugin and the cache can then
+            // have ended up with one value each, for good, so the next block brings them together.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (areBlocksRunning())
+                fUnsettledParameter = index;
+        }
        #endif
 
         return V3_OK;
@@ -2536,6 +2547,55 @@ public:
         return V3_OK;
     }
 
+    static uint32_t timeInMs() noexcept
+    {
+        return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    // Whether what was noted at this time is less than a second old. Another thread can be noting it anew right now, so
+    // the clock is read last: read first, it could be behind the note, which would then look very old.
+    static bool isRecent(const std::atomic<uint32_t>& timeNoted) noexcept
+    {
+        const uint32_t then = timeNoted;
+        return timeInMs() - then < 1000;
+    }
+
+   #if !DAF_VST3_USES_SEPARATE_CONTROLLER
+    static constexpr const uint32_t kNoUnsettledParameter = UINT32_MAX;
+
+    // First of all in process(), see setParameterNormalized().
+    void beginBlock()
+    {
+        fLastBlockTime = timeInMs();
+        fBlocksRunning = true;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+
+        const uint32_t index = fUnsettledParameter.exchange(kNoUnsettledParameter);
+        if (index != kNoUnsettledParameter)
+            fPlugin.setParameterValue(index, fCachedParameterValues[kVst3InternalParameterBaseCount + index]);
+    }
+
+    // Whether the host is calling process(), whatever the transport does. The audio may stop without a word to the
+    // plugin, so only a recent block counts.
+    bool areBlocksRunning() const noexcept
+    {
+        return fBlocksRunning && isRecent(fLastBlockTime);
+    }
+
+    // Whether the values that the edit controller is told now can be older than what process() has had.
+    bool isControllerBehindProcess() const noexcept
+    {
+       #if DAF_PLUGIN_WANT_PROGRAMS
+        // the last block may have had a program that the controller has not been told of yet: what it is told before
+        // that is from before the program
+        if (fProgramChangeNote > 0 && isRecent(fProgramChangeNoteTime))
+            return true;
+       #endif
+        return areBlocksRunning();
+    }
+   #endif
+
    #if DAF_PLUGIN_WANT_PROGRAMS
     // Hosts hand a program change both to process() and to the edit controller, in either order. The side that has it
     // first leaves a note (the program's number from 1, negative from the controller), and the other takes it away.
@@ -2543,11 +2603,9 @@ public:
     // host never showed the controller for one, is no longer good when the user picks that program later.
     bool noteProgramChange(const int32_t note) noexcept
     {
-        const uint32_t now = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-        if (fProgramChangeNote.exchange(0) == -note && now - fProgramChangeNoteTime < 1000)
+        if (fProgramChangeNote.exchange(0) == -note && isRecent(fProgramChangeNoteTime))
             return false;
-        fProgramChangeNoteTime = now;
+        fProgramChangeNoteTime = timeInMs();
         fProgramChangeNote = note;
         return true;
     }
@@ -3022,7 +3080,9 @@ private:
    #if DAF_VST3_USES_SEPARATE_CONTROLLER
     const bool fIsComponent;
    #else
-    std::atomic<bool> fHostPlaying; // the transport, as of the last process()
+    std::atomic<bool> fBlocksRunning; // see areBlocksRunning()
+    std::atomic<uint32_t> fLastBlockTime; // in ms
+    std::atomic<uint32_t> fUnsettledParameter; // for beginBlock()
    #endif
    #if DAF_PLUGIN_HAS_UI
     std::atomic<bool>* fParameterValueChangesForUI; // basic offset + real
@@ -4713,9 +4773,7 @@ struct daf_process_context_requirements : v3_process_context_requirements_cpp {
             | V3_PROCESS_CTX_NEED_PROJECT_TIME    // V3_PROCESS_CTX_PROJECT_TIME_VALID
             | V3_PROCESS_CTX_NEED_TEMPO           // V3_PROCESS_CTX_TEMPO_VALID
             | V3_PROCESS_CTX_NEED_TIME_SIG        // V3_PROCESS_CTX_TIME_SIG_VALID
-           #endif
-           #if DAF_PLUGIN_WANT_TIMEPOS || !DAF_VST3_USES_SEPARATE_CONTROLLER
-            | V3_PROCESS_CTX_NEED_TRANSPORT_STATE // V3_PROCESS_CTX_PLAYING, see fHostPlaying
+            | V3_PROCESS_CTX_NEED_TRANSPORT_STATE // V3_PROCESS_CTX_PLAYING
            #endif
             ;
     }
