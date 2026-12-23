@@ -723,6 +723,15 @@ const GraphicsContext& Window::PrivateData::getGraphicsContext() const noexcept
 
 // -----------------------------------------------------------------------
 
+void Window::PrivateData::reportScaleChange()
+{
+    if (!nativeScaleChangePending)
+        return;
+
+    nativeScaleChangePending = false;
+    self->onScaleFactorChanged(scaleFactor);
+}
+
 void Window::PrivateData::idleCallback()
 {
     const std::shared_ptr<bool> alive(idleAlive);
@@ -759,12 +768,8 @@ void Window::PrivateData::idleCallback()
         }
     }
 
-    if (nativeScaleChangePending)
-    {
-        nativeScaleChangePending = false;
-        self->onScaleFactorChanged(scaleFactor);
-        if (!*alive) return;
-    }
+    reportScaleChange();
+    if (!*alive) return;
 
     if (!isEmbed && view != nullptr)
     {
@@ -1146,6 +1151,13 @@ void Window::PrivateData::onPuglConfigure(const uint width, const uint height)
                 updateGeometryConstraints();
             // The callback runs after native dispatch, so it can retire the window.
             nativeScaleChangePending = true;
+           #ifdef DAF_OS_WINDOWS
+            /* While the user drags the window, Windows runs a loop of its own and idle has to wait for its end.
+               A posted message arrives in that loop too. */
+            PuglEvent report = {};
+            report.client.type = PUGL_CLIENT;
+            puglSendEvent(view, &report);
+           #endif
            #endif
         }
     }
@@ -1744,6 +1756,7 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
         case PUGL_BUTTON_RELEASE:
         case PUGL_MOTION:
         case PUGL_SCROLL:
+        case PUGL_CLIENT:
         case PUGL_TIMER:
         case PUGL_LOOP_ENTER:
         case PUGL_LOOP_LEAVE:
@@ -2027,6 +2040,9 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
 
     ///< Custom client message, a #PuglClientEvent
     case PUGL_CLIENT:
+       #ifdef DAF_OS_WINDOWS
+        pData->reportScaleChange();
+       #endif
         break;
 
     ///< Timer triggered, a #PuglTimerEvent

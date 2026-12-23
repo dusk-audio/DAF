@@ -12,11 +12,13 @@
 #include "WithoutDisplayChecks.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <thread>
 
 #ifdef HAVE_X11
@@ -371,6 +373,115 @@ void checkWindowMenu()
 #endif
 
 #ifdef _WIN32
+// A window has the scale of its display before anything shows it, and one inside a plug-in host that of the host.
+// This only finds a wrong answer on a display that is not at 100%.
+void checkInitialScale()
+{
+    Application app(true);
+    for (const DisplayInfo& display : app.getDisplays())
+    {
+        if (display.isPrimary)
+            assert(DGL_NAMESPACE::Window(app).getScaleFactor() == display.scaleFactor);
+    }
+
+    const HWND host = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 400, 300, nullptr, nullptr,
+                                      nullptr, nullptr);
+    assert(host);
+    {
+        Application plugIn(false);
+        DGL_NAMESPACE::Window embedded(plugIn, reinterpret_cast<uintptr_t>(host), 200, 100, 0.0, false);
+        assert(embedded.getScaleFactor() == GetDpiForWindow(host) / 96.0);
+    }
+    DestroyWindow(host);
+}
+
+// The user drags a window to a display with another scale. Windows runs a loop of its own until the drag ends.
+void checkScaleDuringDrag(const bool closesWindow)
+{
+    static std::atomic<bool> dragging, reported, redrawn;
+    static std::unique_ptr<DGL_NAMESPACE::StandaloneWindow> window;
+    static WNDPROC proc;
+    static bool drawn, closes;
+    dragging = reported = redrawn = drawn = false;
+    closes = closesWindow;
+
+    class ScaledWindow : public DGL_NAMESPACE::StandaloneWindow
+    {
+    public:
+        explicit ScaledWindow(Application& app) : StandaloneWindow(app), contentScale(getScaleFactor()) { done(); }
+
+    protected:
+        void onScaleFactorChanged(const double scale) override
+        {
+            contentScale = scale;
+            reported = dragging.load();
+            if (closes)
+            {
+                window->close();
+                window.reset();
+                return;
+            }
+            Window::setSize(700, 500);
+            repaint();
+        }
+
+        void onDisplay() override
+        {
+            drawn = true;
+            if (reported && dragging && contentScale == getScaleFactor())
+                redrawn = true;
+        }
+
+    private:
+        double contentScale;
+    };
+
+    Application app(true);
+    window.reset(new ScaledWindow(app));
+    window->setSize(400, 300);
+    window->show();
+    WindowManager manager(window->getNativeWindowHandle());
+    waitFor(app, manager, "the first draw", [] { return drawn; });
+
+    const HWND hwnd = reinterpret_cast<HWND>(window->getNativeWindowHandle());
+    proc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(
+        +[](HWND handle, UINT message, WPARAM wParam, LPARAM lParam) -> LRESULT {
+            if (message == WM_ENTERSIZEMOVE || message == WM_EXITSIZEMOVE)
+                dragging = message == WM_ENTERSIZEMOVE;
+            return CallWindowProcW(proc, handle, message, wParam, lParam);
+        })));
+
+    const unsigned dpi = GetDpiForWindow(hwnd) * 3 / 2;
+    // The Move entry of the window menu, which ends with the Enter key
+    PostMessageW(hwnd, WM_SYSCOMMAND, SC_MOVE, 0);
+    std::thread display([hwnd, dpi] {
+        const auto wait = [](const std::atomic<bool>& condition) {
+            for (int i = 0; i < 300 && !condition; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        };
+        wait(dragging);
+        RECT frame = {};
+        GetWindowRect(hwnd, &frame);
+        frame.right += 200;
+        frame.bottom += 150;
+        SendMessageW(hwnd, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&frame));
+        wait(closes ? reported : redrawn);
+        PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    });
+    waitFor(app, manager, "the scale during a drag", [] { return closes ? reported.load() : redrawn.load(); });
+    display.join();
+
+    if (!closesWindow)
+    {
+        assert(window->getScaleFactor() == dpi / 96.0);
+        RECT client = {};
+        assert(GetClientRect(hwnd, &client) && client.right == 700 && client.bottom == 500);
+        window->close();
+        window.reset();
+    }
+    assert(!window);
+}
+
 // A plug-in keeps timers and hands work to its own thread through hidden windows, or timers that have no
 // window, and counts on the loop of its host for them.
 void checkPlugInMessages(const Application::WindowSystem system)
@@ -461,6 +572,9 @@ int main()
    #ifdef _WIN32
     checkWindowMenu();
     checkNativeClose();
+    checkInitialScale();
+    for (const bool closesWindow : {false, true})
+        checkScaleDuringDrag(closesWindow);
     for (const auto system : {Application::kWindowSystemAuto, Application::kWindowSystemNone})
         checkPlugInMessages(system);
    #endif
@@ -510,6 +624,16 @@ int main()
     suggested.right = suggested.left + static_cast<LONG>(std::lround((original.right - original.left) * scaleRatio));
     suggested.bottom = suggested.top + static_cast<LONG>(std::lround((original.bottom - original.top) * scaleRatio));
     const unsigned previousScaleChanges = window.scaleChanges;
+
+    // Windows asks for the size first. The content keeps its proportions, whatever the frame of the new DPI is.
+    RECT content = {};
+    assert(GetClientRect(hwnd, &content));
+    RECT scaled = {0, 0, MulDiv(content.right, testDpi, initialDpi), MulDiv(content.bottom, testDpi, initialDpi)};
+    assert(AdjustWindowRectExForDpi(&scaled, GetWindowLongW(hwnd, GWL_STYLE), FALSE,
+                                    GetWindowLongW(hwnd, GWL_EXSTYLE), testDpi));
+    SIZE size = {};
+    assert(SendMessageW(hwnd, WM_GETDPISCALEDSIZE, testDpi, reinterpret_cast<LPARAM>(&size)));
+    assert(size.cx == scaled.right - scaled.left && size.cy == scaled.bottom - scaled.top);
 
     SendMessageW(hwnd, WM_DPICHANGED, MAKEWPARAM(testDpi, testDpi), reinterpret_cast<LPARAM>(&suggested));
     app.idle();

@@ -49,6 +49,8 @@ struct PuglInternalsImpl {
   HICON           largeIcon; // DGL: the icons set on the window, which does not own them
   HICON           smallIcon;
   double          scaleFactor;
+  PuglArea        dragSize; // DGL: the size set since the scale changed during a drag, or zero
+  bool            dragScaled; // DGL: whether the scale has changed during the drag that goes on
   wchar_t         highSurrogate;
   bool            imeComposing;
   bool            imePreedit;

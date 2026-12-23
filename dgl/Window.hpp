@@ -955,7 +955,8 @@ protected:
 
    /**
       A function called when the scale factor for this window changes.
-      Top-level monitor changes on Windows and macOS are reported after native event dispatch.
+      Top-level monitor changes on Windows and macOS are reported after native event dispatch,
+      on Windows also while the user is still dragging the window.
       The default implementation does nothing.
       WARNING function needs a proper name
     */
