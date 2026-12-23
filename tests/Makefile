@@ -40,6 +40,8 @@ UNIT_TESTS   += AUMidiInputQueue AUMidiPacketList
 
 ifeq ($(MACOS),true)
 UNIT_TESTS   += CocoaRetiredView FileDragCocoa FileDropCocoa
+../build/tests/CocoaRetiredView.cpp.o: BUILD_CXX_FLAGS += -DDGL_OPENGL
+../build/tests/CocoaRetiredView$(APP_EXT): LINK_FLAGS += $(OPENGL_LIBS)
 ifeq ($(HAVE_STUB),true)
 UNIT_TESTS   += CocoaApplication.stub
 endif

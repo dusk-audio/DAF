@@ -521,6 +521,100 @@ static int runTextInput()
     return 0;
 }
 
+struct DrawCounts {
+    unsigned draws = 0;
+    bool request = false;
+};
+
+// Asks from the update callback, the last thing before puglUpdate looks for views to draw.
+static PuglStatus onDrawEvent(PuglView* const view, const PuglEvent* const event)
+{
+    DrawCounts& counts = *static_cast<DrawCounts*>(puglGetHandle(view));
+    if (event->type == PUGL_EXPOSE)
+        ++counts.draws;
+    if (event->type == PUGL_UPDATE && counts.request)
+    {
+        counts.request = false;
+        return puglObscureView(view);
+    }
+    return PUGL_SUCCESS;
+}
+
+// Pumps the world until that many draws or the time is up. The run loop of a module belongs to its host, a
+// program has nothing but puglUpdate to serve it.
+static void pumpDraws(PuglWorld* const world, const DrawCounts& counts, const unsigned draws, const double seconds)
+{
+    NSDate* const end = [NSDate dateWithTimeIntervalSinceNow:seconds];
+    while (counts.draws < draws && [end timeIntervalSinceNow] > 0.0)
+    {
+        @autoreleasepool
+        {
+            puglUpdate(world, 0.0);
+            NSDate* const next = [NSDate dateWithTimeIntervalSinceNow:0.005];
+            if (world->type == PUGL_MODULE)
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:next];
+            else
+                [NSThread sleepUntilDate:next];
+        }
+    }
+}
+
+// Core Animation draws every view that has a layer, so puglUpdate must not draw it as well.
+static int runSingleDraw(const PuglBackend* const backend, const PuglWorldType type)
+{
+    static const unsigned kNoLimit = UINT_MAX;
+    PuglWorld* const world = puglNewWorld(type, 0);
+    DAF_ASSERT_NOT_EQUAL(world, nullptr, "drawing world exists");
+    NSWindow* host = nil;
+    PuglView* const view = puglNewView(world);
+    DAF_ASSERT_NOT_EQUAL(view, nullptr, "drawing view exists");
+    DrawCounts counts;
+    puglSetHandle(view, &counts);
+    puglSetEventFunc(view, onDrawEvent);
+    puglSetBackend(view, backend);
+    puglSetSizeHint(view, PUGL_DEFAULT_SIZE, 320, 240);
+    if (type == PUGL_MODULE)
+    {
+        host = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 320, 240)
+                                           styleMask:NSWindowStyleMaskTitled
+                                             backing:NSBackingStoreBuffered
+                                               defer:NO];
+        [host setReleasedWhenClosed:NO];
+        [host orderFrontRegardless];
+        puglSetParent(view, reinterpret_cast<PuglNativeView>([host contentView]));
+    }
+    DAF_ASSERT_EQUAL(puglRealize(view), PUGL_SUCCESS, "drawing view realizes");
+    DAF_ASSERT_EQUAL(puglShow(view, PUGL_SHOW_RAISE), PUGL_SUCCESS, "drawing view shows");
+    pumpDraws(world, counts, 1, 5.0);
+    DAF_ASSERT_NOT_EQUAL(counts.draws, 0u, "a shown view draws");
+    DAF_ASSERT_NOT_EQUAL([view->impl->drawView layer], nil, "AppKit gives the view a layer");
+    pumpDraws(world, counts, kNoLimit, 0.3);
+
+    for (unsigned round = 0; round < 10; ++round)
+    {
+        counts.draws = 0;
+        counts.request = true;
+        pumpDraws(world, counts, 1, 5.0);
+        DAF_ASSERT_NOT_EQUAL(counts.draws, 0u, "a request is drawn");
+        pumpDraws(world, counts, kNoLimit, 0.05);
+        DAF_ASSERT_EQUAL(counts.draws, 1u, "a request is drawn once");
+    }
+
+    puglFreeView(view);
+    [host close];
+    [host release];
+    puglFreeWorld(world);
+    return 0;
+}
+
+static int runSingleDraws()
+{
+    for (const PuglWorldType type : {PUGL_MODULE, PUGL_PROGRAM})
+        if (runSingleDraw(puglStubBackend(), type) != 0 || runSingleDraw(puglGlBackend(), type) != 0)
+            return 1;
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     @autoreleasepool
@@ -529,6 +623,8 @@ int main(int argc, char** argv)
             return runEmbeddedFocus();
         if (argc > 1 && std::strcmp(argv[1], "--text-input") == 0)
             return runTextInput();
+        if (argc > 1 && std::strcmp(argv[1], "--draw") == 0)
+            return runSingleDraws();
         if (argc > 1 && std::strcmp(argv[1], "--free") == 0)
             return runRetirement(false);
         if (argc > 1 && std::strcmp(argv[1], "--unrealize") == 0)
@@ -556,6 +652,8 @@ int main(int argc, char** argv)
             for (const RetiringCallback which : {RetiringCallback::KeyDown, RetiringCallback::KeyUp, RetiringCallback::Flags})
                 if (runFreeingCallback(which, embedded) != 0)
                     return 1;
+        if (runSingleDraws() != 0)
+            return 1;
     }
     return 0;
 }

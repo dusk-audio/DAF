@@ -3111,7 +3111,11 @@ puglUpdate(PuglWorld* world, const double timeout)
         puglDispatchSimpleEvent(view, PUGL_UPDATE);
       }
 
-      [view->impl->drawView displayIfNeeded];
+      // Core Animation draws a view that has a layer. displayIfNeeded leaves the
+      // layer of an OpenGL view marked, so the view would be drawn twice.
+      if (![view->impl->drawView layer]) {
+        [view->impl->drawView displayIfNeeded];
+      }
     }
 
     world->state = startState;
