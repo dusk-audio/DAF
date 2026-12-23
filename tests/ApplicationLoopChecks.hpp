@@ -87,37 +87,43 @@ inline void checkApplicationEventLoop(
 
     {
         // A timer keeps its schedule, however long its callback takes, and only misses the ticks during it.
-        Application app(true);
+        // A busy computer can delay any tick, so there are a few tries. A timer with another schedule fails them all.
         const milliseconds interval(80);
-        std::vector<steady_clock::time_point> ticks, returns;
-        const auto start = steady_clock::now();
-        const auto timer = app.addTimer(static_cast<uint>(interval.count()), [&] {
-            ticks.push_back(steady_clock::now());
-            std::this_thread::sleep_for(milliseconds(30));
-            returns.push_back(steady_clock::now());
-            if (ticks.size() == 13)
-                app.quit();
-        });
-        assert(timer);
-        const auto adding = steady_clock::now() - start; // Its schedule begins at some time during this.
-        app.exec();
-        assert(app.removeTimer(timer));
-
-        // No tick is early. A busy computer can delay any of them, but most come when they are due.
-        size_t onTime = 0;
-        auto earliest = start + interval;
-        auto due = earliest;
-        for (size_t i = 0; i < ticks.size(); ++i, earliest += interval)
+        bool onSchedule = false;
+        for (int tries = 0; tries < 5 && !onSchedule; ++tries)
         {
-            assert(ticks[i] >= earliest);
-            const auto late = ticks[i] - due;
-            if (late >= -adding && late < interval / 4 + adding)
-                ++onTime;
-            due = start + interval * ((returns[i] - start) / interval + 1);
+            Application app(true);
+            std::vector<steady_clock::time_point> ticks, returns;
+            const auto start = steady_clock::now();
+            const auto timer = app.addTimer(static_cast<uint>(interval.count()), [&] {
+                ticks.push_back(steady_clock::now());
+                std::this_thread::sleep_for(milliseconds(30));
+                returns.push_back(steady_clock::now());
+                if (ticks.size() == 13)
+                    app.quit();
+            });
+            assert(timer);
+            // Its schedule begins at some time during addTimer().
+            const auto tolerance = interval / 4 + (steady_clock::now() - start);
+            app.exec();
+            assert(app.removeTimer(timer));
+
+            size_t onTime = 0;
+            auto earliest = start + interval;
+            auto waiting = start;
+            for (size_t i = 0; i < ticks.size(); ++i, earliest += interval)
+            {
+                assert(ticks[i] >= earliest);
+                if ((ticks[i] - start) % interval < tolerance && ticks[i] - waiting < interval + tolerance)
+                    ++onTime;
+                waiting = returns[i];
+            }
+            // A timer with another schedule can still be on time for half of the ticks.
+            onSchedule = onTime * 4 >= ticks.size() * 3;
+            if (!onSchedule)
+                std::fprintf(stderr, "Only %d of %d timer ticks were on time\n", static_cast<int>(onTime), static_cast<int>(ticks.size()));
         }
-        if (onTime <= ticks.size() / 2)
-            std::fprintf(stderr, "Only %d of %d timer ticks were on time\n", static_cast<int>(onTime), static_cast<int>(ticks.size()));
-        assert(onTime > ticks.size() / 2);
+        assert(onSchedule);
     }
 }
 
