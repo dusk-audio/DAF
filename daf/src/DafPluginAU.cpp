@@ -3938,11 +3938,14 @@ private:
                         fLastParameterValues[i] = fPlugin.getParameterValue(i);
                     notifyPropertyListeners('DPFo', kAudioUnitScope_Global, 0);
                 }
-
-                notifyPropertyListeners(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
             }
         }
        #endif
+
+        // Also for a state without a program, which has a name all the same. With programs, syncParameterSnapshot()
+        // below tells of the preset that a parameter snapshot is.
+        if (! DAF_PLUGIN_WANT_PROGRAMS || ! parameterSnapshot)
+            notifyPropertyListeners(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
 
        #if DAF_PLUGIN_WANT_STATE
         for (const auto& item : pendingStates)
