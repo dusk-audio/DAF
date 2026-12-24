@@ -23,6 +23,8 @@
 //   window frees on the main thread.
 // - A listener that is removed is not running when the removal returns, and is not called again, while another thread
 //   renders and automates (run under AddressSanitizer as well, in CI: what the listener reads is freed at once).
+// - A listener that another listener of the same property takes off is not called any more, whether the property is told
+//   at once or by the watch.
 // - A parameter set on the main thread is told at once; an editor asks for what is left for it with 'DPFt', which is a
 //   call into the unit: what is left for the host's own listeners is not told there.
 // - Bypass set as a parameter is told to the listeners of the host's own bypass property, and the other way round.
@@ -293,6 +295,39 @@ void parameterSetOnTheMainThread()
     REQUIRE_EQUAL(bypass.calls.load(), 2, "bypass set as a property must reach the property's listeners");
     REQUIRE_EQUAL(heard.calls.load(), 3, "bypass set as a property must reach an editor");
     REQUIRE_EQUAL(heard.element.load(), static_cast<int>(kBypass), "an editor must hear that it is the bypass");
+}
+
+// A listener that closes an editor: it takes that editor's listener off, whose object goes with the window.
+struct Closer {
+    AudioUnit unit;
+    AudioUnitPropertyID property;
+    Heard* editor;
+};
+
+void closeEditor(void* const user, AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement)
+{
+    Closer& closer(*static_cast<Closer*>(user));
+    REQUIRE_EQUAL(AudioUnitRemovePropertyListenerWithUserData(closer.unit, closer.property, hear, closer.editor), noErr,
+                  "a listener must be able to take another one off");
+    closer.editor->alive.store(false);
+}
+
+void listenerTakesAnotherOneOff(const bool atOnce)
+{
+    Host host;
+    host.initialize();
+    Heard editor, other;
+    Closer closer = {host.unit, 'DPFp', &editor};
+    REQUIRE_EQUAL(AudioUnitAddPropertyListener(host.unit, 'DPFp', closeEditor, &closer), noErr,
+                  "a listener must register");
+    host.listen('DPFp', editor);
+    host.listen('DPFp', other);
+    if (atOnce)
+        host.set(kGain, 0.5f);
+    else
+        onAnotherThread([&host] { host.set(kGain, 0.5f); });
+    REQUIRE_EQUAL(spinUntilHeard(other, 5.0), true, "the listeners after one taken off must still hear");
+    REQUIRE_EQUAL(editor.calls.load(), 0, "a listener that another one took off must not be called");
 }
 
 // The host's own parameter listeners (AUEventListener) hear of bypass set as a property.
@@ -613,6 +648,8 @@ int main()
     parameterSetOffTheMainThread(true);
     parameterSetOffTheMainThread(false);
     parameterSetOnTheMainThread();
+    listenerTakesAnotherOneOff(true);
+    listenerTakesAnotherOneOff(false);
     bypassPropertyIsAParameterEvent();
     meterMovedByRender();
     editorAsksForItsOwnOnly();

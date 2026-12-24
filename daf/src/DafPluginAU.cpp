@@ -1526,7 +1526,8 @@ public:
                 }
             }
             for (uint32_t i = 0; i < toldCount; ++i)
-                notifyPropertyListeners(told[i].prop, told[i].scope, told[i].element);
+                if (! notifyPropertyListeners(told[i].prop, told[i].scope, told[i].element))
+                    break;
             return status;
         }
         return applyProperty(inProp, inScope, inElement, inData, inDataSize);
@@ -3236,6 +3237,14 @@ private:
         }
     }
 
+    // Under the watch's lock.
+    bool isRegistered(const PropertyListener& listener) const
+    {
+        return std::any_of(fPropertyListeners.begin(), fPropertyListeners.end(), [&listener](const PropertyListener& pl) {
+            return pl.prop == listener.prop && pl.proc == listener.proc && pl.userData == listener.userData;
+        });
+    }
+
     // Main thread: tells `unit`'s listeners of `prop` (global scope). False once the unit is no longer watched.
     static bool tellListeners(ListenerWatch& watch, PluginAU* const unit, const AudioUnitPropertyID prop,
                               const AudioUnitElement elem)
@@ -3259,11 +3268,7 @@ private:
                 const std::lock_guard<std::mutex> guard(watch.lock);
                 if (! watch.isWatched(unit))
                     return false;
-                const auto same = [&listener](const PropertyListener& pl) {
-                    return pl.prop == listener.prop && pl.proc == listener.proc && pl.userData == listener.userData;
-                };
-                if (std::find_if(unit->fPropertyListeners.begin(), unit->fPropertyListeners.end(), same)
-                    == unit->fPropertyListeners.end())
+                if (! unit->isRegistered(listener))
                     continue;
                 component = unit->fComponent;
                 const typename ListenerWatch::Call call = { unit, listener };
@@ -3288,8 +3293,7 @@ private:
             leaveForParameterListeners(index);
             return;
         }
-        notifyPropertyListeners('DPFp', kAudioUnitScope_Global, index);
-        if (fBypassParameterIndex == index)
+        if (notifyPropertyListeners('DPFp', kAudioUnitScope_Global, index) && fBypassParameterIndex == index)
             notifyPropertyListeners(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
     }
 
@@ -3310,7 +3314,10 @@ private:
         AUEventListenerNotify(NULL, NULL, &event);
     }
 
-    void notifyPropertyListeners(const AudioUnitPropertyID prop, const AudioUnitScope scope, const AudioUnitElement elem)
+    // Tells the listeners of `prop` at once, on the calling thread. False if the unit is not to be read any more: one of
+    // the listeners may have disposed it. (The watch also counts an uninitialized unit without listeners as gone, and
+    // then there is nobody left to tell.)
+    bool notifyPropertyListeners(const AudioUnitPropertyID prop, const AudioUnitScope scope, const AudioUnitElement elem)
     {
         // Inside a guarded property set, on its thread: queued, and told once its reconfiguration is over.
         if (fNotificationQueueOwner.load(std::memory_order_relaxed) == currentThreadId())
@@ -3318,24 +3325,39 @@ private:
             for (uint32_t i = 0; i < fQueuedNotificationCount; ++i)
                 if (fQueuedNotifications[i].prop == prop && fQueuedNotifications[i].scope == scope
                     && fQueuedNotifications[i].element == elem)
-                    return;
-            DAF_SAFE_ASSERT_RETURN(fQueuedNotificationCount < kMaxQueuedNotifications,);
+                    return true;
+            DAF_SAFE_ASSERT_RETURN(fQueuedNotificationCount < kMaxQueuedNotifications, true);
             const QueuedNotification notification = { prop, scope, elem };
             fQueuedNotifications[fQueuedNotificationCount++] = notification;
-            return;
+            return true;
         }
 
-        // The listeners to tell are copied out first: one may add or remove a listener, or dispose the unit.
+        // The listeners to tell are copied out first: one may add or remove a listener, or dispose the unit. Each call
+        // checks again that the unit is there and the listener registered, for the same reason. What the watch does
+        // beyond that, making a removal on another thread wait for the call, is not done here: a host may set a
+        // property while it holds a lock that the remover has to take (see ListenerWatch).
+        ListenerWatch& watch(listenerWatch());
         PropertyListeners listeners;
         {
-            const std::lock_guard<std::mutex> guard(listenerWatch().lock);
+            const std::lock_guard<std::mutex> guard(watch.lock);
             for (const PropertyListener& listener : fPropertyListeners)
                 if (listener.prop == prop)
                     listeners.push_back(listener);
         }
         const AudioUnit component = fComponent;
         for (const PropertyListener& listener : listeners)
+        {
+            {
+                const std::lock_guard<std::mutex> guard(watch.lock);
+                if (! watch.isWatched(this))
+                    return false;
+                if (! isRegistered(listener))
+                    continue;
+            }
             listener.proc(listener.userData, component, prop, scope, elem);
+        }
+        const std::lock_guard<std::mutex> guard(watch.lock);
+        return watch.isWatched(this);
     }
 
     void notifyRenderListeners(AudioUnitRenderActionFlags* const ioActionFlags,
