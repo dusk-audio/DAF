@@ -271,6 +271,23 @@ void runTest()
     require(receivedNote.bytes == note.bytes && receivedNote.firstTimeNs >= earliestArrivalNs,
             "Scheduled ALSA note was wrong or arrived early");
 
+    // A jittery second block releases the first one's note and sustain pedal.
+    // Verify the wire order, including an earlier release from another stream.
+    Message down, up, off, other;
+    down.bytes = std::vector<uint8_t>{0xb0, 64, 127};
+    up.bytes = std::vector<uint8_t>{0xb0, 64, 0};
+    off.bytes = std::vector<uint8_t>{0x80, 60, 0};
+    other.bytes = std::vector<uint8_t>{0x81, 62, 0};
+    down.hostTimeNs = hostTimeNs() + 51000000;
+    up.hostTimeNs = off.hostTimeNs = down.hostTimeNs - 1000000;
+    other.hostTimeNs = down.hostTimeNs - 2000000;
+    require(output->sendBatch(1, {down}, error) == BatchResult::Queued &&
+            output->sendBatch(1, {off, up}, error) == BatchResult::Queued &&
+            output->sendBatch(2, {other}, error) == BatchResult::Queued, "Schedule ALSA batches: " + error);
+    for (const Message* expected : {&other, &down, &off, &up})
+        require(readOutput(seq.get(), codec.get(), expected->bytes.size()).bytes == expected->bytes,
+                "ALSA delivered the batched note-offs and pedal events out of order");
+
     Message longSysex;
     longSysex.bytes.assign(maxMessageSize, 0x42);
     longSysex.bytes.front() = 0xf0;

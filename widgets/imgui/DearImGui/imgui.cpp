@@ -1572,6 +1572,7 @@ void ImGuiIO::ClearEventsQueue()
     IM_ASSERT(Ctx != NULL);
     ImGuiContext& g = *Ctx;
     g.InputEventsQueue.clear();
+    g.DafFirstNewButtonEvent = -1;
 }
 
 // Clear current keyboard/gamepad state + current frame text input buffer. Equivalent to releasing all keys/buttons.
@@ -1739,6 +1740,11 @@ void ImGuiIO::AddMousePosEvent(float x, float y)
 
 void ImGuiIO::AddMouseButtonEvent(int mouse_button, bool down)
 {
+    AddMouseButtonEventWithTime(mouse_button, down, 0);
+}
+
+void ImGuiIO::AddMouseButtonEventWithTime(int mouse_button, bool down, ImU32 time_ms)
+{
     IM_ASSERT(Ctx != NULL);
     ImGuiContext& g = *Ctx;
     IM_ASSERT(mouse_button >= 0 && mouse_button < ImGuiMouseButton_COUNT);
@@ -1770,7 +1776,7 @@ void ImGuiIO::AddMouseButtonEvent(int mouse_button, bool down)
         {
             IMGUI_DEBUG_LOG_IO("[io] Super+Left Click aliased into Right Click\n");
             MouseCtrlLeftAsRightClick = true;
-            AddMouseButtonEvent(1, true); // This is just quicker to write that passing through, as we need to filter duplicate again.
+            AddMouseButtonEventWithTime(1, true, time_ms); // Filter duplicates again for the right button.
             return;
         }
     }
@@ -1782,6 +1788,9 @@ void ImGuiIO::AddMouseButtonEvent(int mouse_button, bool down)
     e.MouseButton.Button = mouse_button;
     e.MouseButton.Down = down;
     e.MouseButton.MouseSource = g.InputEventsNextMouseSource;
+    e.MouseButton.Time.EventMs = time_ms;
+    if (g.DafFirstNewButtonEvent == -1)
+        g.DafFirstNewButtonEvent = g.InputEventsQueue.Size;
     g.InputEventsQueue.push_back(e);
 }
 
@@ -9579,7 +9588,15 @@ static void ImGui::UpdateMouseInputs()
         if (io.MouseClicked[i])
         {
             bool is_repeated_click = false;
-            if ((float)(g.Time - io.MouseClickedTime[i]) < io.MouseDoubleClickTime)
+            // DAF: trickling two queued presses across frames can put them arbitrarily far apart.
+            // Compare event times (unsigned for rollover), or first frame times if either is missing.
+            // Keep MouseClickedTime on the frame clock for drag duration and button ownership.
+            const ImGuiMouseButtonTime& press = g.DafPressTime[i];
+            ImGuiMouseButtonTime& last = g.DafLastClickTime[i];
+            const float elapsed = press.EventMs && last.EventMs ? (press.EventMs - last.EventMs) / 1000.0f
+                                                                : (float)(press.FirstFrameTime - last.FirstFrameTime);
+            last = press;
+            if (elapsed < io.MouseDoubleClickTime)
             {
                 ImVec2 delta_from_click_pos = IsMousePosValid(&io.MousePos) ? (io.MousePos - io.MouseClickedPos[i]) : ImVec2(0.0f, 0.0f);
                 if (ImLengthSqr(delta_from_click_pos) < io.MouseDoubleClickMaxDist * io.MouseDoubleClickMaxDist)
@@ -9803,6 +9820,20 @@ void ImGui::UpdateInputEvents(bool trickle_fast_inputs)
     ImGuiContext& g = *GImGui;
     ImGuiIO& io = g.IO;
 
+    // Backends writing io.MouseDown directly have no queued event.
+    for (int i = 0; i < ImGuiMouseButton_COUNT; i++)
+        g.DafPressTime[i] = { g.Time, 0 };
+
+    // DAF: NewFrame has now added the incoming DeltaTime. Stamp each new button once,
+    // including those that trickling will defer, without revisiting the backlog.
+    if (g.DafFirstNewButtonEvent != -1)
+    {
+        for (int n = g.DafFirstNewButtonEvent; n < g.InputEventsQueue.Size; n++)
+            if (g.InputEventsQueue[n].Type == ImGuiInputEventType_MouseButton)
+                g.InputEventsQueue[n].MouseButton.Time.FirstFrameTime = g.Time;
+        g.DafFirstNewButtonEvent = -1;
+    }
+
     // Only trickle chars<>key when working with InputText()
     // FIXME: InputText() could parse event trail?
     // FIXME: Could specialize chars<>keys trickling rules for control keys (those not typically associated to characters)
@@ -9838,6 +9869,7 @@ void ImGui::UpdateInputEvents(bool trickle_fast_inputs)
             if (trickle_fast_inputs && e->MouseButton.MouseSource == ImGuiMouseSource_TouchScreen && mouse_moved) // #2702: TouchScreen have no initial hover.
                 break;
             io.MouseDown[button] = e->MouseButton.Down;
+            g.DafPressTime[button] = e->MouseButton.Time;
             io.MouseSource = e->MouseButton.MouseSource;
             mouse_button_changed |= (1 << button);
         }

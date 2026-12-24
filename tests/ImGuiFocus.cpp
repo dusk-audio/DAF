@@ -31,6 +31,7 @@ struct State
 {
     bool ctrl = false, shift = false, alt = false, super = false;
     bool up = false, a = false, mouse = false;
+    int clicks = 0;
     bool enter = false, keypadEnter = false;
     int characters = 0;
     float pressedAt = 0;
@@ -101,12 +102,13 @@ public:
     bool focusTextField = false;
     char text[128] = {};
 
-    void mouse(bool pressed)
+    void mouse(bool pressed, unsigned time = 0)
     {
         MouseEvent event;
         event.button = DGL::kMouseButtonLeft;
         event.pos = {20, 20};
         event.press = pressed;
+        event.time = time;
         onMouse(event);
     }
 
@@ -117,6 +119,8 @@ public:
         onMotion(event);
     }
 
+    float frameInterval = 0.0f;
+
     State frame()
     {
         onDisplay();
@@ -125,6 +129,12 @@ public:
 
 private:
     State state;
+    void onImGuiPrepareFrame() override
+    {
+        if (frameInterval > 0.0f)
+            ImGui::GetIO().DeltaTime = frameInterval;
+    }
+
     void onImGuiDisplay() override
     {
         state.drawsPreedit = false;
@@ -167,6 +177,7 @@ private:
         state.enter = ImGui::IsKeyDown(ImGuiKey_Enter);
         state.keypadEnter = ImGui::IsKeyDown(ImGuiKey_KeypadEnter);
         state.mouse = io.MouseDown[0];
+        state.clicks = ImGui::GetMouseClickedCount(ImGuiMouseButton_Left);
         state.pressedAt = io.MouseClickedPos[0].x;
         state.characters = io.InputQueueCharacters.Size;
     }
@@ -323,6 +334,48 @@ int main()
         check(view.frame().mouse, "keyboard focus loss cancelled a mouse drag");
         view.mouse(false);
         check(!view.frame().mouse, "mouse release did not finish the drag");
+    }
+    {
+        // The second press already has a frame time. Only the third needs one
+        // after focus loss filters the intervening key and text events.
+        Harness view(window);
+        view.frameInterval = 0.5f;
+        view.frame();
+        view.mouse(true);
+        view.mouse(false);
+        view.mouse(true);
+        view.mouse(false);
+        check(view.frame().clicks == 1, "the first queued press starts a click sequence");
+        view.key('a', 0, true);
+        view.character('a');
+        view.mouse(true);
+        view.loseFocus();
+        view.frame();
+        check(view.frame().clicks == 2, "focus loss preserves the deferred double-click");
+        view.frame();
+        check(view.frame().clicks == 1, "the later press starts a new sequence after focus loss");
+    }
+    {
+        Harness view(window);
+        view.frameInterval = 0.2f;
+        view.frame();
+        view.mouse(true, 0xffffff80u);
+        view.frame();
+        view.mouse(false, 0xffffff90u);
+        view.frame();
+        view.mouse(true, 40);
+        check(view.frame().clicks == 2, "a quick pair across timestamp rollover survives slow frames");
+        view.mouse(false, 60);
+        view.frame();
+        view.frameInterval = 0.01f;
+        view.mouse(true, 1000);
+        view.mouse(false, 1020);
+        view.mouse(true, 1500);
+        view.mouse(false, 1520);
+        view.frame();
+        view.frame();
+        check(view.frame().clicks == 1, "a pair queued together still respects the DGL time gap");
+        view.frame();
     }
     {
         // A widget that moves under a pointer hears of no motion, and has another part of it there.

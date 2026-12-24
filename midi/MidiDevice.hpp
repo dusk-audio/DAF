@@ -20,6 +20,9 @@ const char* backendName(Backend backend) noexcept;
 uint64_t hostTimeNs() noexcept;
 
 constexpr std::size_t maxMessageSize = 65536;
+constexpr std::size_t outputQueueCapacity = 256;
+
+enum class BatchResult { Queued, QueueFull, Rejected };
 
 struct DeviceInfo {
     std::string id;
@@ -45,11 +48,17 @@ public:
 class Output {
 public:
     virtual ~Output() = default;
-    // Queue one complete MIDI 1.0 message. Zero time means send as soon as possible.
+    // Send from a pump or control thread. Both calls can allocate and lock.
+    // Queue one independent MIDI 1.0 message. Zero time means send as soon as possible.
     // A closed port discards any unsent messages.
     virtual bool send(const Message& message, std::string& error) = 0;
     // Query on the control thread.
     virtual bool needsReconnect() const noexcept = 0;
+
+    // Queue the entire batch or none of it. QueueFull allows retrying the whole
+    // batch. On this output, each batch follows the previous one for its stream.
+    // Within a batch and between streams, use timestamp order (stable for ties).
+    virtual BatchResult sendBatch(int stream, const std::vector<Message>& messages, std::string& error);
 };
 
 // Enumerate, open and close on the control thread. Open endpoints can outlive

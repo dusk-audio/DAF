@@ -268,6 +268,41 @@ bool waitFor(Ready ready)
     return true;
 }
 
+Midi::Message event(uint64_t time, std::initializer_list<uint8_t> bytes)
+{
+    Midi::Message message;
+    message.hostTimeNs = time;
+    message.bytes = bytes;
+    return message;
+}
+
+// Hold the worker in a transmission so queue pressure and ordering do not
+// depend on how long the test thread takes to prepare successive sends.
+bool holdWorker(Midi::Output& output, OutputTrace& trace)
+{
+    std::string error;
+    if (!expect(output.send(event(0, {0xf8}), error), "Start the blocking test transmission"))
+        return false;
+    std::unique_lock<std::mutex> lock(trace.mutex);
+    return expect(trace.ready.wait_for(lock, std::chrono::seconds(2), [&] { return trace.workerWaiting; }),
+                  "Worker reached the blocking test transmission");
+}
+
+void releaseWorker(OutputTrace& trace)
+{
+    const std::lock_guard<std::mutex> lock(trace.mutex);
+    trace.releaseWorker = true;
+    trace.ready.notify_one();
+}
+
+bool delivered(OutputTrace& trace, std::size_t count)
+{
+    return expect(waitFor([&] {
+        const std::lock_guard<std::mutex> lock(trace.mutex);
+        return trace.messages.size() == count;
+    }), "Scheduled messages reached the port");
+}
+
 bool scheduledOutput()
 {
     OutputTrace trace;
@@ -281,16 +316,8 @@ bool scheduledOutput()
     if (!expect(!output->send(message, error) && !error.empty(), "Reject incomplete outgoing SysEx"))
         return false;
 
-    // Hold the worker in a transmission while the messages under test are queued.
-    message.bytes = {0xf8};
-    if (!expect(output->send(message, error), "Start the blocking test transmission"))
+    if (!holdWorker(*output, trace))
         return false;
-    {
-        std::unique_lock<std::mutex> lock(trace.mutex);
-        if (!expect(trace.ready.wait_for(lock, std::chrono::seconds(2), [&] { return trace.workerWaiting; }),
-                    "Worker reached the blocking test transmission"))
-            return false;
-    }
 
     const auto due = Midi::hostTimeNs() + 40000000U;
     message.bytes = {0xf0, 0x7d, 1, 0xf7};
@@ -304,15 +331,8 @@ bool scheduledOutput()
     message.bytes = {0x80, 60, 0};
     if (!expect(output->send(message, error), "Schedule equal-time note-off"))
         return false;
-    {
-        const std::lock_guard<std::mutex> lock(trace.mutex);
-        trace.releaseWorker = true;
-        trace.ready.notify_one();
-    }
-    if (!expect(waitFor([&] {
-            const std::lock_guard<std::mutex> lock(trace.mutex);
-            return trace.messages.size() == 3;
-        }), "Scheduled messages reached the port"))
+    releaseWorker(trace);
+    if (!delivered(trace, 3))
         return false;
     {
         const std::lock_guard<std::mutex> lock(trace.mutex);
@@ -336,8 +356,93 @@ bool scheduledOutput()
     trace.fail.store(true);
     message.hostTimeNs = 0;
     return expect(output->send(message, error) && waitFor([&] { return output->needsReconnect(); }) &&
-                  !output->send(message, error) && error == "injected output failure",
+                  !output->send(message, error) && error == "injected output failure" &&
+                  output->sendBatch(1, {message}, error) == Midi::BatchResult::Rejected &&
+                  error == "injected output failure",
                   "Native output failure is observable by the caller");
+}
+
+bool orderedBatches()
+{
+    using Midi::BatchResult;
+    OutputTrace trace;
+    std::string error;
+    auto output = Midi::detail::makeScheduledOutput(std::unique_ptr<TestPort>(new TestPort(trace)), error);
+    if (!output || !holdWorker(*output, trace))
+        return false;
+
+    const uint64_t ms = 1000000;
+    const uint64_t now = Midi::hostTimeNs();
+    const auto down = event(now + 51 * ms, {0xb0, 64, 127});
+    const auto note = event(now + 45 * ms, {0x90, 60, 100});
+    const auto up = event(now + 50 * ms, {0xb0, 64, 0});
+    const auto off = event(now + 49 * ms, {0x80, 60, 0});
+    const auto other = event(now + 48 * ms, {0x91, 62, 100});
+    const auto single = event(now + 48 * ms, {0x81, 62, 0});
+    const auto equal = event(down.hostTimeNs, {0xb0, 123, 0});
+    if (!expect(output->sendBatch(0, {down, note}, error) == BatchResult::Queued &&
+                output->sendBatch(0, {up, off, equal}, error) == BatchResult::Queued &&
+                output->sendBatch(-1, {other}, error) == BatchResult::Queued &&
+                output->send(single, error) && error.empty(), "Schedule two streams and an independent message"))
+        return false;
+
+    releaseWorker(trace);
+    const Midi::Message expected[] = {note, other, single, down, off, up, equal};
+    if (!delivered(trace, 7))
+        return false;
+    output.reset();
+    for (std::size_t i = 0; i < trace.messages.size(); ++i)
+        if (!expect(trace.messages[i].bytes == expected[i].bytes &&
+                    trace.messages[i].hostTimeNs >= expected[i].hostTimeNs,
+                    "Sort before clamping a one-ms reversal, keeping other streams independent"))
+            return false;
+    return true;
+}
+
+bool batchPressure()
+{
+    using Midi::BatchResult;
+    OutputTrace trace;
+    std::string error;
+    auto output = Midi::detail::makeScheduledOutput(std::unique_ptr<TestPort>(new TestPort(trace)), error);
+    if (!output || !holdWorker(*output, trace))
+        return false;
+
+    std::vector<Midi::Message> panic, releases;
+    for (uint8_t channel = 0; channel < 16; ++channel)
+    {
+        const uint8_t status = 0xb0 | channel;
+        for (const uint8_t controller : {64, 123, 120})
+            panic.push_back(event(0, {status, controller, 0}));
+        releases.push_back(event(0, {static_cast<uint8_t>(0x80 | channel), 60, 0}));
+    }
+    const std::vector<Midi::Message> oversized(Midi::outputQueueCapacity + 1, panic.front());
+    if (!expect(output->sendBatch(3, oversized, error) == BatchResult::Rejected && !error.empty() &&
+                output->sendBatch(3, {panic.front(), event(0, {0x80, 60})}, error) == BatchResult::Rejected &&
+                !error.empty(), "Reject an oversized batch or malformed tail without queuing a prefix"))
+        return false;
+    for (int i = 0; i < 5; ++i)
+        if (!expect(output->sendBatch(3, panic, error) == BatchResult::Queued && error.empty(),
+                    "Queue five complete 48-message panics"))
+            return false;
+    if (!expect(output->sendBatch(3, panic, error) == BatchResult::QueueFull && !error.empty() &&
+                output->sendBatch(3, releases, error) == BatchResult::Queued && error.empty() &&
+                !output->send(panic.front(), error), "Refuse all of the sixth panic, leaving 16 slots for note-offs"))
+        return false;
+
+    releaseWorker(trace);
+    if (!delivered(trace, 256) ||
+        !expect(output->sendBatch(3, panic, error) == BatchResult::Queued && error.empty(),
+                "Retry the entire panic after space becomes available") || !delivered(trace, 304))
+        return false;
+    output.reset();
+    for (std::size_t i = 0; i < trace.messages.size(); ++i)
+    {
+        const auto& expected = i < 240 ? panic[i % 48] : i < 256 ? releases[i - 240] : panic[i - 256];
+        if (!expect(trace.messages[i].bytes == expected.bytes, "Every accepted reset and release arrives in order"))
+            return false;
+    }
+    return true;
 }
 
 bool measureOutput(double& typicallyLate)
@@ -398,7 +503,7 @@ bool outputOnTime()
 int main()
 {
     const bool passed = decodeInput() && inputDiscontinuity() && concurrentInput() &&
-                        deviceChanges() && scheduledOutput() && outputOnTime();
+                        deviceChanges() && scheduledOutput() && orderedBatches() && batchPressure() && outputOnTime();
     if (passed)
         std::cout << "MIDI decoder, queue, enumeration and scheduling passed\n";
     return passed ? 0 : 1;

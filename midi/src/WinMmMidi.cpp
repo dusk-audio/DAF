@@ -828,6 +828,13 @@ public:
         return true;
     }
 
+    bool needsReconnect() const noexcept override
+    {
+        // MOM_CLOSE can arrive while the scheduler is asleep. Read the callback
+        // cookie directly so it never needs a pointer back to the scheduler.
+        return (state_->submission.load(std::memory_order_acquire) & OutputState::disconnected) != 0;
+    }
+
     void cancelPending() noexcept override
     {
         const auto previous = state_->submission.fetch_or(OutputState::cancelled, std::memory_order_acq_rel);
@@ -845,57 +852,65 @@ public:
 
     bool transmit(const uint8_t* bytes, std::size_t size, std::string& error) override
     {
+        using namespace std::chrono;
         if (stopped())
         {
-            error = "WinMM MIDI output disconnected";
+            error = "WinMM MIDI output disconnected. Close and reopen the port";
             return false;
         }
+
+        // A full buffer pool and a driver returning NOTREADY can both be
+        // waiting for the same SysEx to drain. Give them one deadline, with
+        // the MIDI DIN wire time of all outstanding bytes plus two seconds.
+        auto allowance = microseconds(seconds(2));
+        for (const auto& buffer : state_->buffers)
+            if (buffer.inFlight.load(std::memory_order_acquire))
+                allowance += microseconds(320) * buffer.header.dwBufferLength;
+        const auto deadline = steady_clock::now() + allowance;
         if (bytes[0] == 0xf0)
-            return sendLong(bytes, size, error);
+            return sendLong(bytes, size, deadline, error);
 
         DWORD packed = 0;
         for (std::size_t i = 0; i < size; ++i)
             packed |= DWORD(bytes[i]) << (i * 8);
-        return submit([&] { return state_->api.outputShort(state_->device, packed); }, "send MIDI output", error);
+        return submit([&] { return state_->api.outputShort(state_->device, packed); }, "send MIDI output", deadline, error);
     }
 
 private:
+    using Deadline = std::chrono::steady_clock::time_point;
+
     bool stopped() const noexcept
     {
         return (state_->submission.load(std::memory_order_acquire) &
                 (OutputState::cancelled | OutputState::disconnected)) != 0;
     }
 
-    bool waitForCompletion(bool retryNotReady, std::string& error)
+    bool waitForCompletion(bool retryNotReady, Deadline deadline, std::string& error)
     {
-        if (stopped())
+        using namespace std::chrono;
+        const auto start = steady_clock::now();
+        if (stopped() || start >= deadline)
             return false;
         // A driver that returns NOTREADY may have no pending completion.
-        const DWORD status = WaitForSingleObject(state_->completed.handle, retryNotReady ? 10 : 500);
-        if (stopped() || (status != WAIT_OBJECT_0 && status != WAIT_TIMEOUT))
+        const DWORD remaining = static_cast<DWORD>(duration_cast<milliseconds>(deadline - start).count()) + 1;
+        const DWORD timeout = std::min<DWORD>(retryNotReady ? 10 : 500, remaining);
+        const DWORD status = WaitForSingleObject(state_->completed.handle, timeout);
+        const auto now = steady_clock::now();
+        if (stopped() || now >= deadline || (status != WAIT_OBJECT_0 && status != WAIT_TIMEOUT))
             return false;
         // Some drivers do not signal removal while there are pending messages
         // or while every send reports NOTREADY. Poll without scanning on each retry.
-        const uint64_t now = hostTimeNs();
         if (now < nextRemovalCheck_)
             return true;
-        nextRemovalCheck_ = now + 500000000;
+        nextRemovalCheck_ = now + milliseconds(500);
         UINT index = 0;
-        return resolve(state_->api, Direction::Output, id_, index, error);
+        return resolve(state_->api, Direction::Output, id_, index, error) && !stopped() && steady_clock::now() < deadline;
     }
 
     template<class Send>
-    bool submit(Send send, const char* operation, std::string& error)
+    bool submit(Send send, const char* operation, Deadline deadline, std::string& error)
     {
         using namespace std::chrono;
-        // A driver can be legitimately busy while already accepted SysEx
-        // drains. Allow those bytes their MIDI DIN wire time, plus two seconds.
-        auto allowance = microseconds(seconds(2));
-        for (const auto& buffer : state_->buffers)
-            if (buffer.inFlight.load(std::memory_order_acquire))
-                allowance += microseconds(320) * buffer.header.dwBufferLength;
-        const auto deadline = steady_clock::now() + allowance;
-
         for (;;)
         {
             // Admission and cancellation compete in one atomic operation.
@@ -911,11 +926,8 @@ private:
             state_->submission.fetch_and(~unsigned(OutputState::submitting), std::memory_order_release);
             if (status == MMSYSERR_NOERROR)
                 return true;
-            if (status == MIDIERR_NOTREADY && steady_clock::now() < deadline && waitForCompletion(true, error))
-            {
-                if (steady_clock::now() < deadline)
-                    continue;
-            }
+            if (status == MIDIERR_NOTREADY && waitForCompletion(true, deadline, error))
+                continue;
             if (error.empty())
                 error = status == MIDIERR_NOTREADY && steady_clock::now() >= deadline && !stopped()
                       ? "WinMM MIDI output stayed busy. Close and reopen the port"
@@ -924,7 +936,7 @@ private:
         }
     }
 
-    bool sendLong(const uint8_t* bytes, std::size_t size, std::string& error)
+    bool sendLong(const uint8_t* bytes, std::size_t size, Deadline deadline, std::string& error)
     {
         do
         {
@@ -962,18 +974,20 @@ private:
                     if (result != MMSYSERR_NOERROR)
                         buffer.inFlight.store(false, std::memory_order_release);
                     return result;
-                }, "send SysEx output", error);
+                }, "send SysEx output", deadline, error);
             }
-        } while (waitForCompletion(false, error));
+        } while (waitForCompletion(false, deadline, error));
         if (error.empty())
-            error = "WinMM MIDI output stopped before a SysEx buffer became available";
+            error = !stopped() && std::chrono::steady_clock::now() >= deadline
+                  ? "WinMM timed out waiting for a SysEx output buffer. Close and reopen the port"
+                  : "WinMM MIDI output stopped before a SysEx buffer became available";
         return false;
     }
 
     std::unique_ptr<OutputState> state_;
     std::unique_ptr<DeferredOutputJoin> deferredJoin_;
     std::string id_;
-    uint64_t nextRemovalCheck_ = 0;
+    Deadline nextRemovalCheck_{};
     bool closeInBackground_ = false;
 };
 

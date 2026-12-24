@@ -303,6 +303,8 @@ Window::PrivateData::~PrivateData()
 {
     stopTextInput();
     *idleAlive = false;
+    if (modal.enabled)
+        stopModal();
     if (fileDrag) { fileDrag->cancel(); fileDrag.reset(); }
     appData->idleCallbacks.remove(this);
     appData->windows.remove(self);
@@ -326,6 +328,12 @@ Window::PrivateData::~PrivateData()
         }
        #endif
         puglHide(view);
+    }
+
+    // A hidden window is still open. Balance show() or an embedded view's initPost()
+    // when the owner destroys it without first calling close().
+    if (!isClosed)
+    {
         appData->oneWindowClosed();
         isClosed = true;
         isVisible = false;
@@ -1051,25 +1059,26 @@ void Window::PrivateData::stopModal()
     modal.enabled = false;
 
     // safety checks, make sure we have a parent and we are currently active as the child to give focus to
-    if (modal.parent == nullptr)
-        return;
-    if (modal.parent->modal.child != this)
+    PrivateData* const parent = modal.parent;
+    const auto parentAlive = modal.parentAlive.lock();
+    if (!parentAlive || !*parentAlive || parent->modal.child != this)
         return;
 
 #ifdef DAF_OS_MAC
-    if (view != nullptr && modal.parent->view != nullptr)
-        puglMacOSRemoveChildWindow(modal.parent->view, view);
+    if (view != nullptr && parent->view != nullptr)
+        puglMacOSRemoveChildWindow(parent->view, view);
 #endif
 
     // stop parent from giving focus to us, so it behaves like normal
-    modal.parent->modal.child = nullptr;
+    parent->modal.child = nullptr;
 
-    // refocus main window after closing child
-    if (! modal.parent->isClosed)
+    // Refocus on close, but do not dispatch widget callbacks from the dialog destructor.
+    if (*idleAlive && !parent->isClosed)
     {
         const Widget::MotionEvent ev;
-        modal.parent->onPuglMotion(ev);
-        modal.parent->focus();
+        parent->onPuglMotion(ev);
+        if (*parentAlive)
+            parent->focus();
     }
 
     DGL_DBG("Ok\n");
@@ -1084,8 +1093,14 @@ void Window::PrivateData::runAsModal(const bool blockWait)
     {
         DAF_SAFE_ASSERT_RETURN(appData->isStandalone,);
 
+        // A callback in this nested loop can close and destroy the dialog.
+        const auto alive = idleAlive;
         while (isVisible && modal.enabled)
+        {
             appData->idle(10);
+            if (!*alive)
+                return;
+        }
 
         stopModal();
     }
@@ -1949,7 +1964,9 @@ PuglStatus Window::PrivateData::puglEventCallback(PuglView* const view, const Pu
         Widget::MouseEvent ev;
         ev.mod    = event->button.state;
         ev.flags  = event->button.flags;
-        ev.time   = d_roundToUnsignedInt(event->button.time * 1000.0);
+        // Windows reports signed milliseconds and uptime can exceed 32 bits.
+        // Round first so the integer conversion wraps like the click clock.
+        ev.time   = static_cast<uint32_t>(std::llround(event->button.time * 1000.0));
         ev.button = event->button.button + 1;
         ev.press  = event->type == PUGL_BUTTON_PRESS;
         ev.serial = event->button.serial;

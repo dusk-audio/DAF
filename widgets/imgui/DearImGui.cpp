@@ -714,7 +714,7 @@ bool ImGuiWidget<BaseWidget>::onMouse(const Widget::MouseEvent& event)
    #endif
     // The widget can have moved under a pointer that did not.
     io.AddMousePosEvent(event.pos.getX(), event.pos.getY());
-    io.AddMouseButtonEvent(button, event.press);
+    io.AddMouseButtonEventWithTime(button, event.press, event.time);
     return io.WantCaptureMouse;
 }
 
@@ -798,10 +798,16 @@ void ImGuiWidget<BaseWidget>::onFocusChanged(const Widget::FocusEvent& event)
     // a knob drag, which AddFocusEvent(false) would cancel.
     imData->context->DafTextPreedit.clear();
     auto& events = imData->context->InputEventsQueue;
+    int& firstNewButton = imData->context->DafFirstNewButtonEvent;
     int retained = 0;
     for (int i = 0; i < events.Size; ++i)
         if (events[i].Type != ImGuiInputEventType_Key && events[i].Type != ImGuiInputEventType_Text)
+        {
+            // Earlier buttons already have a frame time, even if still queued.
+            if (i == firstNewButton)
+                firstNewButton = retained;
             events[retained++] = events[i];
+        }
     events.resize(retained);
     io.ClearInputKeys();
 }

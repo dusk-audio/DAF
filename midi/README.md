@@ -51,14 +51,44 @@ within a millisecond or two of its time. Ordinary threads often wake up 10 ms la
 so the worker has a high-resolution timer on Windows and a real-time policy on macOS. Windows has such
 timers since Windows 10 version 1803, and older versions remain up to 16 ms late. A native send failure
 sets `needsReconnect()` and is reported on the next `send()`. An output close discards queued messages.
-If a WinMM driver is sending synchronously, the library retains the port in the background until that
-call returns. WinMM retries a busy send for two seconds plus the MIDI wire time of outstanding SysEx
-buffers.
+WinMM reports a driver's `MOM_CLOSE` through `needsReconnect()` even on an idle port. Subsequent
+sends fail until the port is reopened. Waiting for a free SysEx buffer and retrying a busy driver
+share one deadline of two seconds plus the MIDI wire time of outstanding SysEx buffers. If progress
+stops, the port requires reconnection. If a driver is sending synchronously, the library retains the
+port in the background until that call returns.
 
 Both directions support SysEx messages up to 65,536 bytes including the start and end bytes.
 For ALSA input this limit applies to the reassembled message. Individual variable-length events
 must fit in the kernel sequencer's receive pool. Send large SysEx messages as several smaller
 events, for example in 1,024-byte fragments.
+
+## Sending whole blocks
+
+Use `output->sendBatch(stream, messages, error)` for a block of `Midi::Message` objects. Each
+open output has `Midi::outputQueueCapacity` (256) slots shared by all streams and single sends.
+Each message takes one slot, including SysEx. The worker frees a slot when it takes the message.
+Both send calls can allocate and lock. Use a pump or control thread outside the audio callback.
+
+- `BatchResult::Queued` means the entire batch was copied into the queue. An empty batch on a
+  healthy port succeeds. A later device failure or close can still interrupt delivery.
+- `BatchResult::QueueFull` means nothing was queued. Retain the whole block and retry when space
+  becomes available, before sending another block from the same stream. Bound retries on the
+  pump thread so that disconnects and shutdown can still be handled.
+- `BatchResult::Rejected` means nothing was queued and waiting for space will not help. Check
+  `error` for an invalid message, a batch larger than 256 messages or a port error.
+  Close and reopen the output if `needsReconnect()` is true.
+
+DAF sorts each batch by timestamp, using one submission time for all zero timestamps. It then
+raises any deadline earlier than that stream's last queued deadline to match it. For example,
+sustain down at 51 ms followed by a new block with sustain up at 50 ms delivers both at 51 ms,
+down first. Different streams and individual `send()` calls share the queue in timestamp order.
+Equal deadlines keep submission order, including the order within a batch after sorting. Only
+pending messages can be reordered.
+
+The Studio adapter should pass a stable integer per producer on each destination, convert the
+block time and sample offsets to host nanoseconds, and submit blocks in producer order. Keep
+the audio callback's whole-block handoff to the pump. The adapter owns backpressure, the retry
+budget, and recovery of note and controller state after a failed delivery or reopen.
 
 ## Tests
 

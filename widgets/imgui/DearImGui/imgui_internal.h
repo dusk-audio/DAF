@@ -1427,7 +1427,8 @@ enum ImGuiInputSource
 // Using ImVec2() would fail on Clang 'union member 'MousePos' has a non-trivial default constructor'
 struct ImGuiInputEventMousePos      { float PosX, PosY; ImGuiMouseSource MouseSource; };
 struct ImGuiInputEventMouseWheel    { float WheelX, WheelY; ImGuiMouseSource MouseSource; };
-struct ImGuiInputEventMouseButton   { int Button; bool Down; ImGuiMouseSource MouseSource; };
+struct ImGuiMouseButtonTime         { double FirstFrameTime; ImU32 EventMs; };
+struct ImGuiInputEventMouseButton   { int Button; bool Down; ImGuiMouseSource MouseSource; ImGuiMouseButtonTime Time; };
 struct ImGuiInputEventKey           { ImGuiKey Key; bool Down; float AnalogValue; };
 struct ImGuiInputEventText          { unsigned int Char; };
 struct ImGuiInputEventAppFocused    { bool Focused; };
@@ -2424,6 +2425,11 @@ struct ImGuiContext
     int                     WantTextInputNextFrame;
     ImVector<char>          TempBuffer;                         // Temporary text buffer
     char                    TempKeychordName[64];
+
+    // DAF: keep input timestamps separate from the frame-based mouse timers.
+    int                     DafFirstNewButtonEvent = -1;        // Queue index of the first button added since NewFrame().
+    ImGuiMouseButtonTime    DafPressTime[ImGuiMouseButton_COUNT] = {};
+    ImGuiMouseButtonTime    DafLastClickTime[ImGuiMouseButton_COUNT] = {};
 
     ImGuiContext(ImFontAtlas* shared_font_atlas);
 };
