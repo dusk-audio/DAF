@@ -508,12 +508,16 @@ protected:
       other threads meanwhile, as during run().@n
       AU also drops the host MIDI queued for the next run(), its pending MIDI output and its time position, as it
       does without this function. CLAP holds no host MIDI between process calls, so there is none to drop. Notes the
-      plugin's UI sends (UI::sendNote()) still reach the next run() in both.@n
-      Without DAF_PLUGIN_WANT_RESET a host reset presses a parameter designated kParameterDesignationReset if the
-      plugin has one. If not, a CLAP reset asks the host to restart the plugin, which a host may put off or ignore,
-      and an AU reset deactivates and activates it; neither clears what the plugin's activate() keeps.@n
-      With DAF_PLUGIN_WANT_RESET a host reset calls this function and leaves a reset designation alone, which still
-      reaches setParameterValue() whenever it is set.
+      plugin's UI sends (UI::sendNote()) still reach the next run() in both.
+
+      If your plugin keeps processing state between blocks, set DAF_PLUGIN_WANT_RESET to 1 in DafPluginInfo.h
+      and implement this function. A CLAP or AU reset then calls it directly and leaves any reset-designated
+      parameter alone. Setting that parameter still calls setParameterValue().@n
+      With the macro disabled, a CLAP or AU reset triggers a parameter designated kParameterDesignationReset
+      if one exists. Otherwise AU deactivates and reactivates the plugin, and CLAP asks the host to restart it.
+      Neither fallback clears state that activate() preserves.@n
+      A CLAP host may defer or ignore the restart request. REAPER calls clap_plugin::reset() at the start of
+      every bounce and can restart the plugin a few seconds into the render, causing an audible dropout.
       @note This function is only available, and must then be implemented, if DAF_PLUGIN_WANT_RESET is enabled;
             overriding it without that does not compile. Other formats never call it.
     */

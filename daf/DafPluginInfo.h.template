@@ -89,10 +89,12 @@
 // #define DAF_PLUGIN_WANT_TAIL 0
 
 /**
-   Whether the plugin clears its processing state itself when a CLAP or AU host resets it.
-   When enabled the plugin must implement Plugin::reset(), which those resets call in place of
-   pressing a parameter designated kParameterDesignationReset, if the plugin has one, or else
-   asking the host to restart the plugin (CLAP) or deactivating and activating it (AU).
+   If your plugin keeps processing state between blocks, set DAF_PLUGIN_WANT_RESET to 1
+   and implement Plugin::reset() to clear that state in place on a CLAP or AU reset.
+   With this option disabled, both formats trigger a parameter designated kParameterDesignationReset
+   if one exists. Otherwise AU deactivates and reactivates the plugin, and CLAP requests a restart.
+   REAPER resets CLAP plugins at the start of every bounce. It can act on that restart request
+   a few seconds into the bounce, causing a dropout in the rendered audio.
    @see Plugin::reset()
  */
 // #define DAF_PLUGIN_WANT_RESET 0
