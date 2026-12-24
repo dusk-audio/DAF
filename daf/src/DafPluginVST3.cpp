@@ -801,9 +801,7 @@ public:
         , fBlocksRunning(false)
         , fLastBlockTime(0)
         , fUnsettledParameter(kNoUnsettledParameter)
-        #if DAF_PLUGIN_WANT_PROGRAMS
-        , fUnsettledProgram(false)
-        #endif
+        , fUnsettledValues(false)
        #endif
        #if DAF_PLUGIN_HAS_UI
         , fParameterValueChangesForUI(nullptr)
@@ -1171,6 +1169,7 @@ public:
         else
         {
            #if !DAF_VST3_USES_SEPARATE_CONTROLLER
+            settleValues();
             fBlocksRunning = false;
            #endif
             fPlugin.deactivateIfNeeded();
@@ -1387,6 +1386,8 @@ public:
            #endif
             componentValuesChanged = true;
         }
+
+        noteValuesTaken();
 
         if (fComponentHandler != nullptr && componentValuesChanged)
             v3_cpp_obj(fComponentHandler)->restart_component(fComponentHandler, V3_RESTART_PARAM_VALUES_CHANGED);
@@ -1668,7 +1669,10 @@ public:
 
        #if !DAF_VST3_USES_SEPARATE_CONTROLLER
         if (! processing)
+        {
+            settleValues();
             fBlocksRunning = false;
+        }
        #endif
 
        #if DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START
@@ -2498,11 +2502,7 @@ public:
                     fCachedParameterValues[kVst3InternalParameterBaseCount + i] = fPlugin.getParameterValue(i);
                 }
 
-               #if !DAF_VST3_USES_SEPARATE_CONTROLLER
-                // A block may have set some of these values between the read and the write, and the cache would then keep
-                // the older one, so the next block reads them all again.
-                fUnsettledProgram = true;
-               #endif
+                noteValuesTaken();
 
                #if DAF_PLUGIN_HAS_UI
                 fParameterValueChangesForUI[kVst3InternalParameterProgram] = true;
@@ -2570,6 +2570,19 @@ public:
         return timeInMs() - then < 1000;
     }
 
+    // To be called when the plugin's values were taken into the cache outside of process(). A block may have set one of
+    // them between its reading and its writing, and the cache would then keep the older one, so the next block takes
+    // them all again. Not with no blocks running: the first block to come would then take the values in the middle of
+    // a change that the controller makes.
+    void noteValuesTaken() noexcept
+    {
+       #if !DAF_VST3_USES_SEPARATE_CONTROLLER
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (areBlocksRunning())
+            fUnsettledValues = true;
+       #endif
+    }
+
    #if !DAF_VST3_USES_SEPARATE_CONTROLLER
     static constexpr const uint32_t kNoUnsettledParameter = UINT32_MAX;
 
@@ -2584,14 +2597,30 @@ public:
         if (index != kNoUnsettledParameter)
             fPlugin.setParameterValue(index, fCachedParameterValues[kVst3InternalParameterBaseCount + index]);
 
-       #if DAF_PLUGIN_WANT_PROGRAMS
-        if (fUnsettledProgram.exchange(false))
+        settleValues();
+    }
+
+    // Takes the plugin's values into the cache once more after noteValuesTaken(). Only where the controller's changes
+    // stay out, which are in the cache before the plugin has them: in a block, or before the last one counts as over.
+    void settleValues()
+    {
+        if (! fUnsettledValues.exchange(false))
+            return;
+
+        for (uint32_t i=0; i<fParameterCount; ++i)
         {
-            for (uint32_t i=0; i<fParameterCount; ++i)
-                if (! fPlugin.isParameterOutputOrTrigger(i))
-                    fCachedParameterValues[kVst3InternalParameterBaseCount + i] = fPlugin.getParameterValue(i);
+            if (fPlugin.isParameterOutputOrTrigger(i))
+                continue;
+
+            const float value = fPlugin.getParameterValue(i);
+            if (d_isEqual(static_cast<float>(fCachedParameterValues[kVst3InternalParameterBaseCount + i]), value))
+                continue;
+
+            fCachedParameterValues[kVst3InternalParameterBaseCount + i] = value;
+           #if DAF_PLUGIN_HAS_UI
+            fParameterValueChangesForUI[kVst3InternalParameterBaseCount + i] = true;
+           #endif
         }
-       #endif
     }
 
     // Whether the host is calling process(), whatever the transport does. The audio may stop without a word to the
@@ -2958,6 +2987,8 @@ public:
            #endif
         }
 
+        noteValuesTaken();
+
         if (changed && fComponentHandler != nullptr)
             v3_cpp_obj(fComponentHandler)->restart_component(fComponentHandler, V3_RESTART_PARAM_VALUES_CHANGED);
     }
@@ -3101,9 +3132,7 @@ private:
     std::atomic<bool> fBlocksRunning; // see areBlocksRunning()
     std::atomic<uint32_t> fLastBlockTime; // in ms
     std::atomic<uint32_t> fUnsettledParameter; // for beginBlock()
-    #if DAF_PLUGIN_WANT_PROGRAMS
-    std::atomic<bool> fUnsettledProgram; // likewise
-    #endif
+    std::atomic<bool> fUnsettledValues; // for settleValues()
    #endif
    #if DAF_PLUGIN_HAS_UI
     std::atomic<bool>* fParameterValueChangesForUI; // basic offset + real

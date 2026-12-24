@@ -259,6 +259,7 @@ static void processFirstBlock()
     const v3_param_id old = Host::kOld;
     gStartingHost->process({ { old, 2.0 } });
 }
+static void processEmptyBlock() { gStartingHost->process({}); }
 
 // 0 on success, as the assertion macros return
 static int testProgramChanges(Host& host)
@@ -323,6 +324,30 @@ static int testProgramChanges(Host& host)
     host.tellController(program, 0);
     host.process({});
     DAF_ASSERT_EQUAL(host.holds(2.0), true, "the host must read the plugin's value once blocks run");
+
+    // the same, and processing ends before there is another block
+    host.process({ { old, 4.0 } });
+    gOnNextOldRead = processFirstBlock;
+    host.tellController(program, 1);
+    (*host.processor)->proc.set_processing(host.processor, false);
+    DAF_ASSERT_EQUAL(host.holds(2.0), true, "or once they have ended");
+
+    // a program with no blocks running, and then a change that is on its way to the plugin when the first block comes
+    host.tellController(program, 0);
+    DAF_ASSERT_EQUAL(host.holds(first), true, "a program must load with no blocks running");
+    (*host.processor)->proc.set_processing(host.processor, true);
+    gOnNextParameterValue = processEmptyBlock;
+    host.tellController(old, 8.5);
+    host.process({});
+    DAF_ASSERT_EQUAL(host.holds(8.5), true, "a change after a program must survive the first block");
+
+    // a block sets a parameter while a restored state's values are read
+    host.process({ { program, 0 } });
+    DAF_ASSERT_EQUAL(host.save(), true, "get_state must succeed");
+    gOnNextOldRead = processFirstBlock;
+    DAF_ASSERT_EQUAL(host.load(), true, "set_state must succeed");
+    host.process({});
+    DAF_ASSERT_EQUAL(host.holds(2.0), true, "the host must read the plugin's value after a restored state too");
     return 0;
 }
 
