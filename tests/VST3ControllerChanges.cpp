@@ -267,8 +267,8 @@ static void processLastBlock()
     processFirstBlock();
     (*gStartingHost->processor)->proc.set_processing(gStartingHost->processor, false);
 }
-// and whose processing starts again when "old" is read once more
-static void processLastBlockAndRestart()
+// and whose processing starts and ends again when "old" is read once more
+static void processLastBlockTwice()
 {
     processLastBlock();
     gOnNextOldRead = []
@@ -276,6 +276,7 @@ static void processLastBlockAndRestart()
         (*gStartingHost->processor)->proc.set_processing(gStartingHost->processor, true);
         const v3_param_id old = Host::kOld;
         gStartingHost->process({ { old, 4.0 } });
+        (*gStartingHost->processor)->proc.set_processing(gStartingHost->processor, false);
     };
 }
 
@@ -382,10 +383,11 @@ static int testProgramChanges(Host& host)
     DAF_ASSERT_EQUAL(host.holds(2.0), true, "the host must read the last block's value");
     (*host.processor)->proc.set_processing(host.processor, true);
 
-    // and processing starts again, with a value of its own, while they are read once more
+    // and processing starts and ends again, with a value of its own, while they are read once more
     host.process({ { old, 6.0 } });
-    gOnNextOldRead = processLastBlockAndRestart;
+    gOnNextOldRead = processLastBlockTwice;
     host.tellController(program, 1);
+    (*host.processor)->proc.set_processing(host.processor, true);
     host.process({});
     DAF_ASSERT_EQUAL(host.holds(4.0), true, "the host must read the value of the block that came last");
 
@@ -464,6 +466,15 @@ static int testParameterChanges(Host& host)
     host.tellController(old, 8.5);
     host.process({});
     DAF_ASSERT_EQUAL(host.holds(2.0), true, "the plugin must hold what the host reads once blocks run");
+
+    // the same, and the audio ends again before the plugin has the controller's value
+    (*host.processor)->proc.set_processing(host.processor, false);
+    host.tellController(old, 4.0);
+    gOnNextParameterValue = processLastBlock;
+    host.tellController(old, 8.5);
+    (*host.processor)->proc.set_processing(host.processor, true);
+    host.process({});
+    DAF_ASSERT_EQUAL(host.holds(2.0), true, "and once they run again");
 
     // a press has its place in a block, and an output is the plugin's own
     host.process({});

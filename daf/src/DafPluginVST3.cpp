@@ -802,6 +802,7 @@ public:
         , fLastBlockTime(0)
         , fUnsettledParameter(kNoUnsettledParameter)
         , fUnsettledValues(false)
+        , fBlockCount(0)
        #endif
        #if DAF_PLUGIN_HAS_UI
         , fParameterValueChangesForUI(nullptr)
@@ -2533,6 +2534,7 @@ public:
        #else
         // Values that wait to be taken again are taken first: the first block would do it in the middle of this change.
         settleValuesBetweenBlocks();
+        const uint32_t blocksBefore = fBlockCount;
 
         // The host gives the same change to process() too, but with no audio running that can be long after it reads
         // the value back, saves the state or closes the project, so the plugin takes it here.
@@ -2542,10 +2544,11 @@ public:
         {
             _setNormalizedPluginParameterValue(index, normalized);
 
-            // The first block may have begun meanwhile and set this parameter too. The plugin and the cache can then
-            // have ended up with one value each, for good, so the next block brings them together.
+            // The first block may have begun meanwhile and set this parameter too, and the last one be over again. The
+            // plugin and the cache can then have ended up with one value each, for good, so the next block brings them
+            // together.
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            if (areBlocksRunning())
+            if (fBlockCount != blocksBefore)
                 fUnsettledParameter = index;
         }
        #endif
@@ -2593,6 +2596,7 @@ public:
     {
         fLastBlockTime = timeInMs();
         fBlocksRunning = true;
+        ++fBlockCount;
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
         const uint32_t index = fUnsettledParameter.exchange(kNoUnsettledParameter);
@@ -2632,11 +2636,12 @@ public:
     // parameter too, and then the next one takes them all again.
     void settleValuesBetweenBlocks()
     {
+        const uint32_t blocksBefore = fBlockCount;
         if (areBlocksRunning() || ! settleValues())
             return;
 
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (areBlocksRunning())
+        if (fBlockCount != blocksBefore)
             fUnsettledValues = true;
     }
 
@@ -3150,6 +3155,7 @@ private:
     std::atomic<uint32_t> fLastBlockTime; // in ms
     std::atomic<uint32_t> fUnsettledParameter; // for beginBlock()
     std::atomic<bool> fUnsettledValues; // for settleValues()
+    std::atomic<uint32_t> fBlockCount; // blocks begun so far, wraps around
    #endif
    #if DAF_PLUGIN_HAS_UI
     std::atomic<bool>* fParameterValueChangesForUI; // basic offset + real
