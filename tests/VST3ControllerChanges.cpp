@@ -382,6 +382,9 @@ static int testParameterChanges(Host& host)
     // a press has its place in a block, and an output is the plugin's own
     host.process({});
     const uint32_t triggerWrites = gTriggerWrites, outputWrites = gOutputWrites;
+    (*host.processor)->proc.set_processing(host.processor, false); // while blocks run nothing gets through anyway
+    host.tellController(old, 3.5);
+    DAF_ASSERT_EQUAL(host.holds(3.5), true, "a change with no blocks running must reach the plugin");
     host.tellController(trigger, 1.0);
     host.tellController(output, 1.0);
     DAF_ASSERT_EQUAL(gTriggerWrites, triggerWrites, "the controller must not press a trigger");
