@@ -44,12 +44,12 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    const char* path = argv[1];
+    const char* const pluginPath = argv[1];
 
 #ifdef TTL_GENERATOR_WINDOWS
-    const HMODULE handle = LoadLibraryA(path);
+    const HMODULE handle = LoadLibraryA(pluginPath);
 #else
-    void* const handle = dlopen(path, RTLD_LAZY);
+    void* const handle = dlopen(pluginPath, RTLD_LAZY);
 #endif
 
     if (! handle)
@@ -79,10 +79,10 @@ int main(int argc, char* argv[])
     {
         // convert the paths to a normalized form, such that path separators are
         // replaced with '/', and duplicate separators are removed
-        char* normalPath = makeNormalPath(path);
+        char* const normalPath = makeNormalPath(pluginPath);
 
         // get rid of any "./" prefixes
-        path = normalPath;
+        char* path = normalPath;
         while (path[0] == '.' && path[1] == '/')
             path += 2;
 
@@ -91,7 +91,7 @@ int main(int argc, char* argv[])
         if (basename != NULL)
             basename += 1;
         else
-            basename = (char*)path;
+            basename = path;
 
         // remove the file extension
         char* dotPos = strrchr(basename, '.');
