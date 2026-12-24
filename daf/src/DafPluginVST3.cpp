@@ -2652,23 +2652,29 @@ public:
 
     // For getState(), which saves the plugin's values and which some hosts call off their main thread. Only the waiting
     // parameter is settled there: taking all values into the cache could undo a change that the controller makes
-    // meanwhile. If a block or a change meets this one, it waits again.
+    // meanwhile. A block or a change that comes in between has the cache first, so its value is given to the plugin too:
+    // the older one must not be saved over it.
+    // Not left to the next block even if there was one just now: the audio may have stopped without a word. Beside a
+    // block the parameter also waits again.
+    // Known limit: a program is in the plugin before it is in the cache. If a block loads one at the very moment that a
+    // parameter is settled here, that parameter can keep its value from before the program.
     void settleParameterForSaving()
     {
         const uint32_t blocksBefore = fBlockCount;
-        if (areBlocksRunning())
-            return;
-
+        const bool besideBlocks = areBlocksRunning();
         const uint32_t index = fUnsettledParameter.exchange(kNoUnsettledParameter);
         if (index == kNoUnsettledParameter)
             return;
 
         const std::atomic<float>& cached(fCachedParameterValues[kVst3InternalParameterBaseCount + index]);
-        const float value = cached;
-        fPlugin.setParameterValue(index, value);
+        float value;
+        do {
+            value = cached;
+            fPlugin.setParameterValue(index, value);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        } while (d_isNotEqual(static_cast<float>(cached), value));
 
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (fBlockCount != blocksBefore || d_isNotEqual(static_cast<float>(cached), value))
+        if (besideBlocks || fBlockCount != blocksBefore)
             leaveParameterUnsettled(index);
     }
 
