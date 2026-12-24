@@ -261,6 +261,9 @@ static void processFirstBlock()
 }
 static void processEmptyBlock() { gStartingHost->process({}); }
 
+// the host whose controller changes "old" there
+static void changeOld() { gStartingHost->tellController(Host::kOld, 8.5); }
+
 // the host whose last block and the end of processing come there
 static void processLastBlock()
 {
@@ -326,6 +329,12 @@ static int testProgramChanges(Host& host)
     DAF_ASSERT_EQUAL(host.holds(6.0), true, "the same change must leave the edit of its block");
     host.tellController(program, 1);
     DAF_ASSERT_EQUAL(host.holds(second), true, "a new pick after a change that both had must load");
+
+    // the controller first, but a block with an earlier edit is still to come before process() has the program
+    host.tellController(program, 0);
+    host.process({ { old, 3.0 } });
+    host.process({ { program, 0 } });
+    DAF_ASSERT_EQUAL(host.holds(first), true, "a program must follow the edits of the blocks before its own");
 
     // a program that process() had and the controller was never told of, then another one, then a restored state
     host.process({ { program, 0 }, { old, 8.0 } });
@@ -495,6 +504,30 @@ static int testParameterChanges(Host& host)
     host.tellController(old, 8.5);
     (*host.processor)->proc.set_processing(host.processor, false);
     DAF_ASSERT_EQUAL(host.holds(2.0), true, "or when they end");
+
+    // or without a word, and then the host reads the value, or saves the state
+    for (int i = 0; i < 2; ++i)
+    {
+        host.tellController(old, 4.0);
+        gOnNextParameterValue = processFirstBlock;
+        host.tellController(old, 8.5);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+        if (i == 1)
+        {
+            DAF_ASSERT_EQUAL(host.save(), true, "get_state must succeed");
+            host.tellController(old, 4.0);
+            DAF_ASSERT_EQUAL(host.load(), true, "set_state must succeed");
+        }
+        DAF_ASSERT_EQUAL(host.holds(2.0), true, "or when the host looks after they have stopped");
+    }
+
+    // a change beside a host that saves the state off its main thread, with a program's values still to be read again
+    host.process({ { old, 3.0 } });
+    host.tellController(program, 1);
+    (*host.processor)->proc.set_processing(host.processor, false);
+    gOnNextOldRead = changeOld;
+    DAF_ASSERT_EQUAL(host.save(), true, "get_state must succeed");
+    DAF_ASSERT_EQUAL(host.holds(8.5), true, "saving must not undo a change made meanwhile");
 
     // the audio ends before the plugin has the controller's value, and starts again, with a value of its own, while the
     // two are brought together

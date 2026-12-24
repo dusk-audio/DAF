@@ -1170,7 +1170,6 @@ public:
         else
         {
            #if !DAF_VST3_USES_SEPARATE_CONTROLLER
-            settleValues();
             fBlocksRunning = false;
            #endif
             fPlugin.deactivateIfNeeded();
@@ -1413,6 +1412,10 @@ public:
        #if DAF_PLUGIN_WANT_STATE
         // save what the plugin has, even if the main thread did not get to the update yet
         mergeStateUpdates();
+       #endif
+
+       #if !DAF_VST3_USES_SEPARATE_CONTROLLER
+        settleParameterForSaving();
        #endif
 
         const uint32_t paramCount = fPlugin.getParameterCount();
@@ -1670,10 +1673,7 @@ public:
 
        #if !DAF_VST3_USES_SEPARATE_CONTROLLER
         if (! processing)
-        {
-            settleValues();
             fBlocksRunning = false;
-        }
        #endif
 
        #if DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START
@@ -1743,6 +1743,9 @@ public:
         // Program selection precedes ordinary parameter edits for this block.
         // loadProgram is a realtime-capable plugin API; controller callbacks
         // and host restart notifications must not run from this path.
+        // A program that the controller has loaded already is loaded here all
+        // the same: the blocks since then may have set parameters that it
+        // comes after.
         if (v3_param_changes** const changes = data->input_params)
         {
             for (int32_t i=0, count=v3_cpp_obj(changes)->get_param_count(changes); i<count; ++i)
@@ -2443,6 +2446,9 @@ public:
         const uint32_t index = static_cast<uint32_t>(rindex - kVst3InternalParameterCount);
         DAF_SAFE_ASSERT_UINT2_RETURN(index < fParameterCount, index, fParameterCount, 0.0);
 
+       #if !DAF_VST3_USES_SEPARATE_CONTROLLER
+        settleValuesBetweenBlocks();
+       #endif
         return _getNormalizedParameterValue(index, fCachedParameterValues[kVst3InternalParameterBaseCount + index]);
     }
 
@@ -2546,14 +2552,12 @@ public:
 
             // The first block may have begun meanwhile and set this parameter too, and the last one be over again. The
             // plugin and the cache can then have ended up with one value each, for good, so the next block brings them
-            // together, or the end of processing; with no blocks running any more, that is done now.
+            // together. With no blocks running any more, that is done now, and if they stop before the next one, when the
+            // host or the editor asks for the values.
             std::atomic_thread_fence(std::memory_order_seq_cst);
             if (fBlockCount != blocksBefore)
             {
-                // (an earlier change that still waits gives way: the cache takes the plugin's value for that one)
-                const uint32_t waiting = fUnsettledParameter.exchange(index);
-                if (waiting != kNoUnsettledParameter && waiting != index)
-                    fUnsettledValues = true;
+                leaveParameterUnsettled(index);
                 settleValuesBetweenBlocks();
             }
         }
@@ -2584,7 +2588,8 @@ public:
 
     // To be called when the plugin's values were taken into the cache outside of process(). A block may have set one of
     // them between its reading and its writing, and the cache would then keep the older one, so they are all taken
-    // again: by the next block, or right away with no blocks running.
+    // again: by the next block, right away with no blocks running, or if they stop before the next one, when the host or
+    // the editor asks for them.
     void noteValuesTaken()
     {
        #if !DAF_VST3_USES_SEPARATE_CONTROLLER
@@ -2610,8 +2615,8 @@ public:
 
     // Gives the plugin the cache's value of a parameter left unsettled by setParameterNormalized(), then takes the
     // plugin's values into the cache once more after noteValuesTaken(). Not in the middle of a change that the
-    // controller makes, which is in the cache before the plugin has it: only in a block, before the last one counts as
-    // over, or from the controller's own calls.
+    // controller makes, which is in the cache before the plugin has it: only in a block, which keeps the controller's
+    // changes out, or from the controller's own calls. The end of processing is neither.
     void settleValues()
     {
         const uint32_t index = fUnsettledParameter.exchange(kNoUnsettledParameter);
@@ -2637,8 +2642,39 @@ public:
         }
     }
 
-    // The same from the controller's calls, with no blocks running. The first block may begin meanwhile and set a
-    // parameter too, and then the next one does it all again.
+    // Notes a parameter for settleValues(). One that still waits gives way: the cache takes the plugin's value for it.
+    void leaveParameterUnsettled(const uint32_t index)
+    {
+        const uint32_t waiting = fUnsettledParameter.exchange(index);
+        if (waiting != kNoUnsettledParameter && waiting != index)
+            fUnsettledValues = true;
+    }
+
+    // For getState(), which saves the plugin's values and which some hosts call off their main thread. Only the waiting
+    // parameter is settled there: taking all values into the cache could undo a change that the controller makes
+    // meanwhile. If a block or a change meets this one, it waits again.
+    void settleParameterForSaving()
+    {
+        const uint32_t blocksBefore = fBlockCount;
+        if (areBlocksRunning())
+            return;
+
+        const uint32_t index = fUnsettledParameter.exchange(kNoUnsettledParameter);
+        if (index == kNoUnsettledParameter)
+            return;
+
+        const std::atomic<float>& cached(fCachedParameterValues[kVst3InternalParameterBaseCount + index]);
+        const float value = cached;
+        fPlugin.setParameterValue(index, value);
+
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (fBlockCount != blocksBefore || d_isNotEqual(static_cast<float>(cached), value))
+            leaveParameterUnsettled(index);
+    }
+
+    // The same from the controller's calls, with no blocks running: ahead of a change, and before the host or the editor
+    // gets to see the values. The first block may begin meanwhile and set a parameter too, and then the next one does it
+    // all again.
     void settleValuesBetweenBlocks()
     {
         const uint32_t blocksBefore = fBlockCount;
@@ -2809,6 +2845,10 @@ public:
 
         const char* const msgid = v3_cpp_obj(message)->get_message_id(message);
         DAF_SAFE_ASSERT_RETURN(msgid != nullptr, V3_INVALID_ARG);
+
+       #if !DAF_VST3_USES_SEPARATE_CONTROLLER
+        settleValuesBetweenBlocks();
+       #endif
 
         if (std::strcmp(msgid, "init") == 0)
         {
