@@ -830,6 +830,17 @@ endif
 	$(SILENT)$(CXX) $^ $(BUILD_CXX_FLAGS) $(LINK_FLAGS) $(EXTRA_LIBS) $(EXTRA_DSP_LIBS) $(EXTRA_UI_LIBS) $(DGL_LIBS) $(SHARED) $(SYMBOLS_VST2) -o $@
 
 # ---------------------------------------------------------------------------------------------------------------------
+# The VST3 and CLAP wrappers count the host's entry calls under a mutex, with a UI or without one. glibc 2.34 and later
+# have the calls for it in libc, but older ones keep them in libpthread.
+
+ifneq ($(HAIKU),true)
+ifneq ($(WASM),true)
+VST3_LIBS = -lpthread
+CLAP_LIBS = -lpthread
+endif
+endif
+
+# ---------------------------------------------------------------------------------------------------------------------
 # VST3
 
 vst3: $(vst3) $(vst3files)
@@ -841,18 +852,10 @@ $(vst3): $(OBJS_DSP) $(BUILD_DIR)/DafPluginMain_VST3.cpp.o
 endif
 	-@mkdir -p $(shell dirname $@)
 	@echo "Creating VST3 plugin for $(NAME)"
-	$(SILENT)$(CXX) $^ $(BUILD_CXX_FLAGS) $(LINK_FLAGS) $(EXTRA_LIBS) $(EXTRA_DSP_LIBS) $(EXTRA_UI_LIBS) $(DGL_LIBS) $(SHARED) $(SYMBOLS_VST3) -o $@
+	$(SILENT)$(CXX) $^ $(BUILD_CXX_FLAGS) $(LINK_FLAGS) $(EXTRA_LIBS) $(EXTRA_DSP_LIBS) $(EXTRA_UI_LIBS) $(DGL_LIBS) $(VST3_LIBS) $(SHARED) $(SYMBOLS_VST3) -o $@
 
 # ---------------------------------------------------------------------------------------------------------------------
 # CLAP
-
-ifeq ($(HAVE_DGL),true)
-ifneq ($(HAIKU),true)
-ifneq ($(WASM),true)
-CLAP_LIBS = -lpthread
-endif
-endif
-endif
 
 clap: $(clap) $(clapfiles)
 
