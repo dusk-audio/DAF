@@ -41,6 +41,7 @@ enum TextTestParameters {
     kParamVoices,    // an integer without labels, 1..16
     kParamRelease,   // 0..1000 ms, whose 0 has a label
     kParamFactor,    // a list whose labels start with the values, and which skips some
+    kParamDrive,     // a list of decimal values, one of them with its number in the label
     kParamCount
 };
 
@@ -116,6 +117,12 @@ static constexpr const TypedText kTypedTexts[] = {
     { kParamFactor,    "4",         true,  4.0 },
     { kParamFactor,    "3",         true,  3.0 },
     { kParamFactor,    "9",         false, 0.0 },
+    // also where they are no whole numbers, up to both ends of the range
+    { kParamDrive,     "0.1",       true,  0.1f },
+    { kParamDrive,     "0.3",       true,  0.3f },
+    { kParamDrive,     "0.5",       true,  0.5 },
+    { kParamDrive,     "0.7",       true,  0.7f },
+    { kParamDrive,     "0.8",       false, 0.0 },
 };
 
 class TextTestPlugin : public Plugin
@@ -136,7 +143,8 @@ protected:
     void initParameter(const uint32_t index, Parameter& parameter) override
     {
         static constexpr const char* const kNames[kParamCount] = {
-            "ratio", "attack", "mode", "switch", "threshold", "time", "voices", "release", "factor"
+            "ratio", "attack", "mode", "switch", "threshold", "time", "voices", "release", "factor",
+            "drive"
         };
         parameter.name = parameter.symbol = kNames[index];
         parameter.hints = kParameterIsAutomatable;
@@ -190,6 +198,16 @@ protected:
             for (uint8_t i = 0; i < ARRAY_SIZE(kFactors); ++i)
                 parameter.enumValues.values[i] = ParameterEnumerationValue(static_cast<float>(kFactors[i]),
                                                                            String(static_cast<int>(kFactors[i])) + "x");
+            break;
+        case kParamDrive:
+            parameter.ranges.min = parameter.ranges.def = 0.1f;
+            parameter.ranges.max = 0.7f;
+            parameter.enumValues.count = 3;
+            parameter.enumValues.restrictedMode = true;
+            parameter.enumValues.values = new ParameterEnumerationValue[3];
+            parameter.enumValues.values[0] = ParameterEnumerationValue(0.1f, "Low");
+            parameter.enumValues.values[1] = ParameterEnumerationValue(0.3f, "0.3x");
+            parameter.enumValues.values[2] = ParameterEnumerationValue(0.7f, "High");
             break;
         }
     }

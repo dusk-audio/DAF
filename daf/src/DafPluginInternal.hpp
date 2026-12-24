@@ -314,16 +314,18 @@ bool parse_param_value(const char* const text, const ParameterEnumerationValues&
         const char* labelUnit;
         if (! parse_leading_number(enumValues.values[i].label, labelNumber, labelUnit))
             continue;
-        numbered = numbered || d_isNotEqual(labelNumber, static_cast<double>(enumValues.values[i].value));
+        numbered = numbered || d_isNotEqual(static_cast<float>(labelNumber), enumValues.values[i].value);
         if (d_isNotEqual(number, labelNumber) || ! matches_param_label(unit, labelUnit, false))
             continue;
         value = enumValues.values[i].value;
         return true;
     }
-    const double min = ranges.min, max = ranges.max;
-    if (enumValues.count != 0 && enumValues.restrictedMode && (numbered || number < min || number > max))
+    // compared as floats, which the parameter's own values are: 0.7 is past a range that ends at 0.7f otherwise
+    const float plain = static_cast<float>(number);
+    if (enumValues.count != 0 && enumValues.restrictedMode && (numbered || plain < ranges.min || plain > ranges.max))
         return false;
 
+    const double min = ranges.min, max = ranges.max;
     value = std::max(min, std::min(max, isInteger ? std::round(number) : number));
     return true;
 }
