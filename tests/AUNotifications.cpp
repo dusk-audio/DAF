@@ -25,6 +25,8 @@
 //   renders and automates (run under AddressSanitizer as well, in CI: what the listener reads is freed at once).
 // - A listener that another listener of the same property takes off is not called any more, whether the property is told
 //   at once or by the watch.
+// - A unit that a listener puts in the place of its own is not told what the old one still had to tell, also when it
+//   gets the old one's address.
 // - A parameter set on the main thread is told at once; an editor asks for what is left for it with 'DPFt', which is a
 //   call into the unit: what is left for the host's own listeners is not told there.
 // - Bypass set as a parameter is told to the listeners of the host's own bypass property, and the other way round.
@@ -328,6 +330,43 @@ void listenerTakesAnotherOneOff(const bool atOnce)
         onAnotherThread([&host] { host.set(kGain, 0.5f); });
     REQUIRE_EQUAL(spinUntilHeard(other, 5.0), true, "the listeners after one taken off must still hear");
     REQUIRE_EQUAL(editor.calls.load(), 0, "a listener that another one took off must not be called");
+}
+
+// A host that disposes the unit in one of its listeners and makes another one.
+struct Replacer {
+    std::unique_ptr<Host> host;
+    Heard editor, bypass;
+    bool replaced = false;
+};
+
+void replaceUnit(void* const user, AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement)
+{
+    Replacer& replacer(*static_cast<Replacer*>(user));
+    replacer.host.reset();
+    replacer.host.reset(new Host());
+    replacer.host->listen('DPFp', replacer.editor);
+    replacer.host->listen(kAudioUnitProperty_BypassEffect, replacer.bypass);
+    replacer.replaced = true;
+}
+
+void listenerReplacesTheUnit()
+{
+    // the allocator mostly gives the new unit the old one's address, but does not have to
+    for (int round = 0; round < 10; ++round)
+    {
+        Replacer replacer;
+        replacer.host.reset(new Host());
+        REQUIRE_EQUAL(AudioUnitAddPropertyListener(replacer.host->unit, 'DPFp', replaceUnit, &replacer), noErr,
+                      "a listener must register");
+        // the gain is told first, and the bypass still waits when the unit goes
+        onAnotherThread([&replacer] { replacer.host->set(kGain, 0.5f); replacer.host->set(kBypass, 1.0f); });
+        const Clock::time_point start = Clock::now();
+        while (! replacer.replaced && std::chrono::duration<double>(Clock::now() - start).count() < 5.0)
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        REQUIRE_EQUAL(replacer.replaced, true, "a parameter set off the main thread must be told on it");
+        REQUIRE_EQUAL(replacer.editor.calls.load() + replacer.bypass.calls.load(), 0,
+                      "a new unit must not tell what waited in the one it replaces");
+    }
 }
 
 // The host's own parameter listeners (AUEventListener) hear of bypass set as a property.
@@ -650,6 +689,7 @@ int main()
     parameterSetOnTheMainThread();
     listenerTakesAnotherOneOff(true);
     listenerTakesAnotherOneOff(false);
+    listenerReplacesTheUnit();
     bypassPropertyIsAParameterEvent();
     meterMovedByRender();
     editorAsksForItsOwnOnly();

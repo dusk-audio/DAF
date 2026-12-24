@@ -495,6 +495,7 @@ public:
           fPendingParameters(nullptr),
           fHasPendingParameters(false),
           fHasPendingRenderError(false),
+          fWatchId(nextWatchId()),
         #if DAF_PLUGIN_WANT_LATENCY
           fRenderedLatency(0),
           fNotifiedLatency(0),
@@ -2684,6 +2685,7 @@ private:
     std::atomic<bool>* fPendingParameters;
     std::atomic<bool> fHasPendingParameters;
     std::atomic<bool> fHasPendingRenderError;
+    const uint64_t fWatchId; // tells this unit from a later one at the same address
    #if DAF_PLUGIN_WANT_LATENCY
     // the plugin's latency after the last run, and what the listeners last heard
     std::atomic<uint32_t> fRenderedLatency;
@@ -3057,7 +3059,7 @@ private:
     struct ListenerWatch
     {
         struct Call {
-            PluginAU* unit;
+            uint64_t unitId;
             PropertyListener listener;
         };
 
@@ -3075,12 +3077,18 @@ private:
             return std::find(units.begin(), units.end(), unit) != units.end();
         }
 
-        // Whether the main thread is in a listener of `unit` that is one of `which`.
-        template <class Which>
-        bool isCalling(const PluginAU* const unit, const Which& which) const
+        // The same for a unit that a listener may have disposed since `id` was read: a new one can have its address.
+        bool isWatched(const PluginAU* const unit, const uint64_t id) const
         {
-            return std::any_of(calls.begin(), calls.end(), [unit, &which](const Call& call) {
-                return call.unit == unit && which(call.listener);
+            return isWatched(unit) && unit->fWatchId == id;
+        }
+
+        // Whether the main thread is in a listener of the unit with this id that is one of `which`.
+        template <class Which>
+        bool isCalling(const uint64_t unitId, const Which& which) const
+        {
+            return std::any_of(calls.begin(), calls.end(), [unitId, &which](const Call& call) {
+                return call.unitId == unitId && which(call.listener);
             });
         }
     };
@@ -3090,6 +3098,12 @@ private:
     {
         static ListenerWatch* const watch = new ListenerWatch();
         return *watch;
+    }
+
+    static uint64_t nextWatchId() noexcept
+    {
+        static std::atomic<uint64_t> lastId(0);
+        return ++lastId;
     }
 
     // Under the watch's lock, whenever the unit is initialized or uninitialized, or gains or loses a listener.
@@ -3147,7 +3161,7 @@ private:
         removeFromListenerWatch(watch);
         if (pthread_main_np() == 0)
             watch.told.wait(guard, [&watch, this] {
-                return ! watch.isCalling(this, [](const PropertyListener&) { return true; });
+                return ! watch.isCalling(fWatchId, [](const PropertyListener&) { return true; });
             });
     }
 
@@ -3163,7 +3177,7 @@ private:
                                  fPropertyListeners.end());
         updateListenerWatch(watch);
         if (pthread_main_np() == 0)
-            watch.told.wait(guard, [&watch, &removed, this] { return ! watch.isCalling(this, removed); });
+            watch.told.wait(guard, [&watch, &removed, this] { return ! watch.isCalling(fWatchId, removed); });
     }
 
     // Main thread: one pass over the units watched now, each told at most once of each thing, so a latency or a meter
@@ -3187,6 +3201,7 @@ private:
     // is for the host stays for the watch, and the bypass parameter with it, which both have a property for.
     static void tellPendingListeners(ListenerWatch& watch, PluginAU* const unit, const bool editorsOnly)
     {
+        uint64_t id;
         bool renderFailed;
         std::vector<uint32_t> parameters;
         uint32_t bypassParameterIndex;
@@ -3197,6 +3212,7 @@ private:
             const std::lock_guard<std::mutex> guard(watch.lock);
             if (! watch.isWatched(unit))
                 return;
+            id = unit->fWatchId;
            #if DAF_PLUGIN_WANT_LATENCY
             // told while the unit is initialized: a move still pending when it is uninitialized waits for the next
             // Initialize, which may move it again
@@ -3223,16 +3239,16 @@ private:
         }
 
        #if DAF_PLUGIN_WANT_LATENCY
-        if (latencyMoved && ! tellListeners(watch, unit, kAudioUnitProperty_Latency, 0))
+        if (latencyMoved && ! tellListeners(watch, unit, id, kAudioUnitProperty_Latency, 0))
             return;
        #endif
-        if (renderFailed && ! tellListeners(watch, unit, kAudioUnitProperty_LastRenderError, 0))
+        if (renderFailed && ! tellListeners(watch, unit, id, kAudioUnitProperty_LastRenderError, 0))
             return;
         for (const uint32_t index : parameters)
         {
-            if (! tellListeners(watch, unit, 'DPFp', index))
+            if (! tellListeners(watch, unit, id, 'DPFp', index))
                 return;
-            if (index == bypassParameterIndex && ! tellListeners(watch, unit, kAudioUnitProperty_BypassEffect, 0))
+            if (index == bypassParameterIndex && ! tellListeners(watch, unit, id, kAudioUnitProperty_BypassEffect, 0))
                 return;
         }
     }
@@ -3245,14 +3261,15 @@ private:
         });
     }
 
-    // Main thread: tells `unit`'s listeners of `prop` (global scope). False once the unit is no longer watched.
-    static bool tellListeners(ListenerWatch& watch, PluginAU* const unit, const AudioUnitPropertyID prop,
-                              const AudioUnitElement elem)
+    // Main thread: tells the listeners of `unit`, which has this id, of `prop` (global scope). False once the unit is no
+    // longer watched.
+    static bool tellListeners(ListenerWatch& watch, PluginAU* const unit, const uint64_t id,
+                              const AudioUnitPropertyID prop, const AudioUnitElement elem)
     {
         PropertyListeners listeners;
         {
             const std::lock_guard<std::mutex> guard(watch.lock);
-            if (! watch.isWatched(unit))
+            if (! watch.isWatched(unit, id))
                 return false;
             for (const PropertyListener& listener : unit->fPropertyListeners)
                 if (listener.prop == prop)
@@ -3266,12 +3283,12 @@ private:
                 // earlier listener may have disposed the unit or removed this one, and a host thread may have
                 // removed it, and then freed what it reads, since the copy was taken.
                 const std::lock_guard<std::mutex> guard(watch.lock);
-                if (! watch.isWatched(unit))
+                if (! watch.isWatched(unit, id))
                     return false;
                 if (! unit->isRegistered(listener))
                     continue;
                 component = unit->fComponent;
-                const typename ListenerWatch::Call call = { unit, listener };
+                const typename ListenerWatch::Call call = { id, listener };
                 watch.calls.push_back(call);
             }
             listener.proc(listener.userData, component, prop, kAudioUnitScope_Global, elem);
@@ -3345,11 +3362,12 @@ private:
                     listeners.push_back(listener);
         }
         const AudioUnit component = fComponent;
+        const uint64_t id = fWatchId;
         for (const PropertyListener& listener : listeners)
         {
             {
                 const std::lock_guard<std::mutex> guard(watch.lock);
-                if (! watch.isWatched(this))
+                if (! watch.isWatched(this, id))
                     return false;
                 if (! isRegistered(listener))
                     continue;
@@ -3357,7 +3375,7 @@ private:
             listener.proc(listener.userData, component, prop, scope, elem);
         }
         const std::lock_guard<std::mutex> guard(watch.lock);
-        return watch.isWatched(this);
+        return watch.isWatched(this, id);
     }
 
     void notifyRenderListeners(AudioUnitRenderActionFlags* const ioActionFlags,
