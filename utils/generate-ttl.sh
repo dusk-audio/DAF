@@ -41,7 +41,8 @@ for i in ${FOLDERS}; do
   cd ${i}
   FILE="$(ls *.${EXT} 2>/dev/null | sort | head -n 1)"
   if [ -n "${FILE}" ]; then
-    ${EXE_WRAPPER} "${GEN}" "./${FILE}"
+    # A mixed output directory can include non-DAF bundles without lv2_generate_ttl.
+    ${EXE_WRAPPER} "${GEN}" --skip-missing-export "./${FILE}"
   fi
   cd ..
 done

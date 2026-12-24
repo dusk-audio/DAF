@@ -62,7 +62,7 @@ ifeq ($(CAN_GENERATE_TTL),true)
 gen: examples utils/lv2_ttl_generator
 	@$(CURDIR)/utils/generate-ttl.sh
 
-utils/lv2_ttl_generator:
+utils/lv2_ttl_generator: utils/lv2-ttl-generator/lv2_ttl_generator.c
 	$(MAKE) -C utils/lv2-ttl-generator
 else
 gen:

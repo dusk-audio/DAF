@@ -38,13 +38,14 @@ static char* makeNormalPath(const char* path);
 
 int main(int argc, char* argv[])
 {
-    if (argc != 2)
+    const int skipMissingExport = argc > 1 && strcmp(argv[1], "--skip-missing-export") == 0;
+    if (argc != (skipMissingExport ? 3 : 2))
     {
-        printf("usage: %s /path/to/plugin-DLL\n", argv[0]);
+        printf("usage: %s [--skip-missing-export] /path/to/plugin-DLL\n", argv[0]);
         return 1;
     }
 
-    const char* const pluginPath = argv[1];
+    const char* const pluginPath = argv[argc - 1];
 
 #ifdef TTL_GENERATOR_WINDOWS
     const HMODULE handle = LoadLibraryA(pluginPath);
@@ -75,12 +76,26 @@ int main(int argc, char* argv[])
     const TTL_Generator_Function ttlFn = (TTL_Generator_Function)dlsym(handle, "lv2_generate_ttl");
 #endif
 
-    if (ttlFn != NULL)
-    {
-        // convert the paths to a normalized form, such that path separators are
-        // replaced with '/', and duplicate separators are removed
-        char* const normalPath = makeNormalPath(pluginPath);
+    char* const normalPath = ttlFn != NULL ? makeNormalPath(pluginPath) : NULL;
+    int status = 0;
 
+    if (ttlFn == NULL)
+    {
+        if (skipMissingExport)
+            printf("Skipping '%s' without 'lv2_generate_ttl'\n", pluginPath);
+        else
+        {
+            fprintf(stderr, "Failed to find 'lv2_generate_ttl' function in '%s'\n", pluginPath);
+            status = 3;
+        }
+    }
+    else if (normalPath == NULL)
+    {
+        fprintf(stderr, "Failed to allocate memory for plugin path '%s'\n", pluginPath);
+        status = 4;
+    }
+    else
+    {
         // get rid of any "./" prefixes
         char* path = normalPath;
         while (path[0] == '.' && path[1] == '/')
@@ -104,8 +119,6 @@ int main(int argc, char* argv[])
 
         free(normalPath);
     }
-    else
-        printf("Failed to find 'lv2_generate_ttl' function\n");
 
 #ifdef TTL_GENERATOR_WINDOWS
     FreeLibrary(handle);
@@ -113,7 +126,7 @@ int main(int argc, char* argv[])
     dlclose(handle);
 #endif
 
-    return 0;
+    return status;
 }
 
 static int isPathSeparator(char c)
@@ -125,11 +138,15 @@ static int isPathSeparator(char c)
 #endif
 }
 
+// Collapse runs of path separators to a single '/'.
 static char* makeNormalPath(const char* path)
 {
     size_t i, j;
     size_t len = strlen(path);
     char* result = (char*)malloc(len + 1);
+    if (result == NULL)
+        return NULL;
+
     int isSep, wasSep = 0;
     for (i = 0, j = 0; i < len; ++i)
     {
