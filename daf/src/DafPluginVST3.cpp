@@ -2531,6 +2531,9 @@ public:
 
         _setNormalizedPluginParameterValue(index, normalized);
        #else
+        // Values that wait to be taken again are taken first: the first block would do it in the middle of this change.
+        settleValuesBetweenBlocks();
+
         // The host gives the same change to process() too, but with no audio running that can be long after it reads
         // the value back, saves the state or closes the project, so the plugin takes it here.
         // Otherwise these calls only show what process() has had or will have with the next block, and an earlier value
@@ -2571,15 +2574,14 @@ public:
     }
 
     // To be called when the plugin's values were taken into the cache outside of process(). A block may have set one of
-    // them between its reading and its writing, and the cache would then keep the older one, so the next block takes
-    // them all again. Not with no blocks running: the first block to come would then take the values in the middle of
-    // a change that the controller makes.
-    void noteValuesTaken() noexcept
+    // them between its reading and its writing, and the cache would then keep the older one, so they are all taken
+    // again: by the next block, or right away with no blocks running.
+    void noteValuesTaken()
     {
        #if !DAF_VST3_USES_SEPARATE_CONTROLLER
+        fUnsettledValues = true;
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (areBlocksRunning())
-            fUnsettledValues = true;
+        settleValuesBetweenBlocks();
        #endif
     }
 
@@ -2600,12 +2602,13 @@ public:
         settleValues();
     }
 
-    // Takes the plugin's values into the cache once more after noteValuesTaken(). Only where the controller's changes
-    // stay out, which are in the cache before the plugin has them: in a block, or before the last one counts as over.
-    void settleValues()
+    // Takes the plugin's values into the cache once more after noteValuesTaken(), and tells whether it had to. Not in
+    // the middle of a change that the controller makes, which is in the cache before the plugin has it: only in a
+    // block, before the last one counts as over, or from the controller's own calls.
+    bool settleValues()
     {
         if (! fUnsettledValues.exchange(false))
-            return;
+            return false;
 
         for (uint32_t i=0; i<fParameterCount; ++i)
         {
@@ -2621,6 +2624,20 @@ public:
             fParameterValueChangesForUI[kVst3InternalParameterBaseCount + i] = true;
            #endif
         }
+
+        return true;
+    }
+
+    // The same from the controller's calls, with no blocks running. The first block may begin meanwhile and set a
+    // parameter too, and then the next one takes them all again.
+    void settleValuesBetweenBlocks()
+    {
+        if (areBlocksRunning() || ! settleValues())
+            return;
+
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (areBlocksRunning())
+            fUnsettledValues = true;
     }
 
     // Whether the host is calling process(), whatever the transport does. The audio may stop without a word to the

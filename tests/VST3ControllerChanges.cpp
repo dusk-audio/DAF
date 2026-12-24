@@ -261,6 +261,24 @@ static void processFirstBlock()
 }
 static void processEmptyBlock() { gStartingHost->process({}); }
 
+// the host whose last block and the end of processing come there
+static void processLastBlock()
+{
+    processFirstBlock();
+    (*gStartingHost->processor)->proc.set_processing(gStartingHost->processor, false);
+}
+// and whose processing starts again when "old" is read once more
+static void processLastBlockAndRestart()
+{
+    processLastBlock();
+    gOnNextOldRead = []
+    {
+        (*gStartingHost->processor)->proc.set_processing(gStartingHost->processor, true);
+        const v3_param_id old = Host::kOld;
+        gStartingHost->process({ { old, 4.0 } });
+    };
+}
+
 // 0 on success, as the assertion macros return
 static int testProgramChanges(Host& host)
 {
@@ -348,6 +366,37 @@ static int testProgramChanges(Host& host)
     DAF_ASSERT_EQUAL(host.load(), true, "set_state must succeed");
     host.process({});
     DAF_ASSERT_EQUAL(host.holds(2.0), true, "the host must read the plugin's value after a restored state too");
+
+    // a block sets a parameter while a program's values are read, and the plugin is made inactive before another one
+    host.process({ { old, 4.0 } });
+    gOnNextOldRead = processFirstBlock;
+    host.tellController(program, 1);
+    (*host.component)->comp.set_active(host.component, false);
+    DAF_ASSERT_EQUAL(host.holds(2.0), true, "or once the plugin is inactive");
+    (*host.component)->comp.set_active(host.component, true);
+
+    // the block and the end of processing both come while the values are read
+    host.process({ { old, 6.0 } });
+    gOnNextOldRead = processLastBlock;
+    host.tellController(program, 1);
+    DAF_ASSERT_EQUAL(host.holds(2.0), true, "the host must read the last block's value");
+    (*host.processor)->proc.set_processing(host.processor, true);
+
+    // and processing starts again, with a value of its own, while they are read once more
+    host.process({ { old, 6.0 } });
+    gOnNextOldRead = processLastBlockAndRestart;
+    host.tellController(program, 1);
+    host.process({});
+    DAF_ASSERT_EQUAL(host.holds(4.0), true, "the host must read the value of the block that came last");
+
+    // the audio stops without a word, a program within the second after it, and then a change that is on its way to the
+    // plugin when the next block comes
+    host.tellController(program, 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    gOnNextParameterValue = processEmptyBlock;
+    host.tellController(old, 8.5);
+    host.process({});
+    DAF_ASSERT_EQUAL(host.holds(8.5), true, "a change long after a program must survive the first block");
     return 0;
 }
 
