@@ -403,6 +403,38 @@ static int runEmbeddedFocus()
     return 0;
 }
 
+// Also on a Mac that has only the software renderer, as the virtual ones of the CI have.
+static int runContextProfile()
+{
+    PuglWorld* const world = puglNewWorld(PUGL_MODULE, 0);
+    DAF_ASSERT_NOT_EQUAL(world, nullptr, "context profile world exists");
+    NSView* const parent = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 320, 240)];
+    PuglView* const view = puglNewView(world);
+    DAF_ASSERT_NOT_EQUAL(view, nullptr, "context profile view exists");
+    EventCounts counts;
+    puglSetHandle(view, &counts);
+    puglSetEventFunc(view, onEvent);
+    puglSetBackend(view, puglGlBackend());
+    puglSetViewHint(view, PUGL_CONTEXT_PROFILE, PUGL_OPENGL_CORE_PROFILE);
+    puglSetViewHint(view, PUGL_CONTEXT_VERSION_MAJOR, 3);
+    puglSetViewHint(view, PUGL_CONTEXT_VERSION_MINOR, 2);
+    puglSetSizeHint(view, PUGL_DEFAULT_SIZE, 320, 240);
+    puglSetParent(view, reinterpret_cast<PuglNativeView>(parent));
+    DAF_ASSERT_EQUAL(puglRealize(view), PUGL_SUCCESS, "OpenGL view realizes");
+
+    NSOpenGLPixelFormat* const format = [(NSOpenGLView*)view->impl->drawView pixelFormat];
+    DAF_ASSERT_NOT_EQUAL(format, nil, "OpenGL view has a pixel format");
+    GLint profile = 0;
+    [format getValues:&profile forAttribute:NSOpenGLPFAOpenGLProfile forVirtualScreen:0];
+    DAF_ASSERT_EQUAL(profile, static_cast<GLint>(NSOpenGLProfileVersion3_2Core),
+                     "the view has the core profile it asked for");
+
+    puglFreeView(view);
+    [parent release];
+    puglFreeWorld(world);
+    return 0;
+}
+
 struct NativeTextInput {
     PuglEventType type;
     std::string text;
@@ -625,6 +657,8 @@ int main(int argc, char** argv)
             return runTextInput();
         if (argc > 1 && std::strcmp(argv[1], "--draw") == 0)
             return runSingleDraws();
+        if (argc > 1 && std::strcmp(argv[1], "--profile") == 0)
+            return runContextProfile();
         if (argc > 1 && std::strcmp(argv[1], "--free") == 0)
             return runRetirement(false);
         if (argc > 1 && std::strcmp(argv[1], "--unrealize") == 0)
@@ -652,7 +686,7 @@ int main(int argc, char** argv)
             for (const RetiringCallback which : {RetiringCallback::KeyDown, RetiringCallback::KeyUp, RetiringCallback::Flags})
                 if (runFreeingCallback(which, embedded) != 0)
                     return 1;
-        if (runSingleDraws() != 0)
+        if (runSingleDraws() != 0 || runContextProfile() != 0)
             return 1;
     }
     return 0;
