@@ -2546,10 +2546,16 @@ public:
 
             // The first block may have begun meanwhile and set this parameter too, and the last one be over again. The
             // plugin and the cache can then have ended up with one value each, for good, so the next block brings them
-            // together.
+            // together, or the end of processing; with no blocks running any more, that is done now.
             std::atomic_thread_fence(std::memory_order_seq_cst);
             if (fBlockCount != blocksBefore)
-                fUnsettledParameter = index;
+            {
+                // (an earlier change that still waits gives way: the cache takes the plugin's value for that one)
+                const uint32_t waiting = fUnsettledParameter.exchange(index);
+                if (waiting != kNoUnsettledParameter && waiting != index)
+                    fUnsettledValues = true;
+                settleValuesBetweenBlocks();
+            }
         }
        #endif
 
@@ -2591,7 +2597,7 @@ public:
    #if !DAF_VST3_USES_SEPARATE_CONTROLLER
     static constexpr const uint32_t kNoUnsettledParameter = UINT32_MAX;
 
-    // First of all in process(), see setParameterNormalized().
+    // First of all in process().
     void beginBlock()
     {
         fLastBlockTime = timeInMs();
@@ -2599,20 +2605,21 @@ public:
         ++fBlockCount;
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
+        settleValues();
+    }
+
+    // Gives the plugin the cache's value of a parameter left unsettled by setParameterNormalized(), then takes the
+    // plugin's values into the cache once more after noteValuesTaken(). Not in the middle of a change that the
+    // controller makes, which is in the cache before the plugin has it: only in a block, before the last one counts as
+    // over, or from the controller's own calls.
+    void settleValues()
+    {
         const uint32_t index = fUnsettledParameter.exchange(kNoUnsettledParameter);
         if (index != kNoUnsettledParameter)
             fPlugin.setParameterValue(index, fCachedParameterValues[kVst3InternalParameterBaseCount + index]);
 
-        settleValues();
-    }
-
-    // Takes the plugin's values into the cache once more after noteValuesTaken(), and tells whether it had to. Not in
-    // the middle of a change that the controller makes, which is in the cache before the plugin has it: only in a
-    // block, before the last one counts as over, or from the controller's own calls.
-    bool settleValues()
-    {
         if (! fUnsettledValues.exchange(false))
-            return false;
+            return;
 
         for (uint32_t i=0; i<fParameterCount; ++i)
         {
@@ -2628,20 +2635,26 @@ public:
             fParameterValueChangesForUI[kVst3InternalParameterBaseCount + i] = true;
            #endif
         }
-
-        return true;
     }
 
     // The same from the controller's calls, with no blocks running. The first block may begin meanwhile and set a
-    // parameter too, and then the next one takes them all again.
+    // parameter too, and then the next one does it all again.
     void settleValuesBetweenBlocks()
     {
         const uint32_t blocksBefore = fBlockCount;
-        if (areBlocksRunning() || ! settleValues())
+        if (areBlocksRunning())
             return;
 
+        const uint32_t index = fUnsettledParameter;
+        const bool values = fUnsettledValues;
+        settleValues();
+
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (fBlockCount != blocksBefore)
+        if (fBlockCount == blocksBefore)
+            return;
+        if (index != kNoUnsettledParameter)
+            fUnsettledParameter = index;
+        if (values)
             fUnsettledValues = true;
     }
 
@@ -3153,7 +3166,7 @@ private:
    #else
     std::atomic<bool> fBlocksRunning; // see areBlocksRunning()
     std::atomic<uint32_t> fLastBlockTime; // in ms
-    std::atomic<uint32_t> fUnsettledParameter; // for beginBlock()
+    std::atomic<uint32_t> fUnsettledParameter; // for settleValues()
     std::atomic<bool> fUnsettledValues; // for settleValues()
     std::atomic<uint32_t> fBlockCount; // blocks begun so far, wraps around
    #endif

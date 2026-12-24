@@ -267,6 +267,17 @@ static void processLastBlock()
     processFirstBlock();
     (*gStartingHost->processor)->proc.set_processing(gStartingHost->processor, false);
 }
+// and whose processing starts again when the plugin is given "old" once more
+static void processLastBlockThenFirst()
+{
+    processLastBlock();
+    gOnNextParameterValue = []
+    {
+        (*gStartingHost->processor)->proc.set_processing(gStartingHost->processor, true);
+        const v3_param_id old = Host::kOld;
+        gStartingHost->process({ { old, 3.0 } });
+    };
+}
 // and whose processing starts and ends again when "old" is read once more
 static void processLastBlockTwice()
 {
@@ -472,9 +483,26 @@ static int testParameterChanges(Host& host)
     host.tellController(old, 4.0);
     gOnNextParameterValue = processLastBlock;
     host.tellController(old, 8.5);
+    DAF_ASSERT_EQUAL(host.holds(2.0), true, "or at once if they have ended");
     (*host.processor)->proc.set_processing(host.processor, true);
     host.process({});
-    DAF_ASSERT_EQUAL(host.holds(2.0), true, "and once they run again");
+    DAF_ASSERT_EQUAL(host.holds(2.0), true, "and still once they run again");
+
+    // the audio ends just after the change instead
+    (*host.processor)->proc.set_processing(host.processor, false);
+    host.tellController(old, 4.0);
+    gOnNextParameterValue = processFirstBlock;
+    host.tellController(old, 8.5);
+    (*host.processor)->proc.set_processing(host.processor, false);
+    DAF_ASSERT_EQUAL(host.holds(2.0), true, "or when they end");
+
+    // the audio ends before the plugin has the controller's value, and starts again, with a value of its own, while the
+    // two are brought together
+    host.tellController(old, 4.0);
+    gOnNextParameterValue = processLastBlockThenFirst;
+    host.tellController(old, 8.5);
+    host.process({});
+    DAF_ASSERT_EQUAL(host.holds(3.0), true, "or with the next block if they have started again");
 
     // a press has its place in a block, and an output is the plugin's own
     host.process({});
