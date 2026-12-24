@@ -223,6 +223,7 @@ struct Window::PrivateData : IdleCallback {
     /** Modal window setup. */
     struct Modal {
         PrivateData* parent; // parent of this window (so we can become modal)
+        std::weak_ptr<bool> parentAlive;
         PrivateData* child;  // child window to give focus to when modal mode is enabled
         bool enabled;        // wherever modal mode is enabled (only possible if parent != null)
 
@@ -235,6 +236,7 @@ struct Window::PrivateData : IdleCallback {
         /** Constructor for a modal window (with a parent). */
         Modal(PrivateData* const p) noexcept
             : parent(p),
+              parentAlive(p->idleAlive),
               child(nullptr),
               enabled(false) {}
 

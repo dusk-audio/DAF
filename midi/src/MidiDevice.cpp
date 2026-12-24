@@ -9,8 +9,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
-#include <deque>
 #include <exception>
+#include <list>
 #include <mutex>
 #include <system_error>
 #include <thread>
@@ -168,6 +168,13 @@ uint64_t hostTimeNs() noexcept
 {
     using namespace std::chrono;
     return static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+// Older application-defined outputs may only support single-message sends.
+BatchResult Output::sendBatch(int, const std::vector<Message>&, std::string& error)
+{
+    error = "This MIDI output does not support whole batches";
+    return BatchResult::Rejected;
 }
 
 std::vector<Backend> DeviceType::availableBackends()
@@ -436,6 +443,12 @@ void raiseWorkerPriority() noexcept
 }
 
 class OutputScheduler {
+    struct Pending {
+        Message message;
+        int stream;
+        bool inBatch;
+    };
+
 public:
     explicit OutputScheduler(std::unique_ptr<OutputPort> port) : fPort(std::move(port)) {}
 
@@ -451,40 +464,74 @@ public:
             worker.join();
     }
 
-    bool send(const Message& message, std::string& error)
+    BatchResult enqueue(const Message* messages, std::size_t count, int stream, bool inBatch, std::string& error)
     {
-        if (!completeMessage(message.bytes))
+        if (count > outputQueueCapacity)
         {
-            error = "Expected one complete MIDI 1.0 message of at most 65536 bytes";
-            return false;
+            error = "MIDI batch exceeds the output queue capacity";
+            return BatchResult::Rejected;
         }
 
+        // Prepare all the nodes outside the worker lock. Nothing is published
+        // if validation or a copy fails, even for the last message.
+        std::list<Pending> batch;
+        const uint64_t now = hostTimeNs();
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            if (!completeMessage(messages[i].bytes))
+            {
+                error = "Expected one complete MIDI 1.0 message of at most 65536 bytes";
+                return BatchResult::Rejected;
+            }
+            batch.push_back({messages[i], stream, inBatch});
+            if (!batch.back().message.hostTimeNs)
+                batch.back().message.hostTimeNs = now;
+        }
+        const auto earlier = [](const Pending& a, const Pending& b) {
+            return a.message.hostTimeNs < b.message.hostTimeNs;
+        };
+        batch.sort(earlier);
+
         const std::lock_guard<std::mutex> lock(fMutex);
+        if (fPort->needsReconnect())
+        {
+            error = "MIDI output disconnected. Close and reopen the port";
+            return BatchResult::Rejected;
+        }
         if (fFailed.load(std::memory_order_relaxed))
         {
             error = fError;
-            return false;
+            return BatchResult::Rejected;
         }
-        if (fQueue.size() == 256)
+        if (count > outputQueueCapacity - fQueue.size())
         {
             error = "MIDI output queue is full";
-            return false;
+            return BatchResult::QueueFull;
         }
 
-        const uint64_t when = message.hostTimeNs ? message.hostTimeNs : hostTimeNs();
-        const auto where = std::upper_bound(fQueue.begin(), fQueue.end(), when,
-                                          [](uint64_t time, const Message& queued) { return time < queued.hostTimeNs; });
-        Message queued = message;
-        queued.hostTimeNs = when;
-        fQueue.insert(where, std::move(queued));
-        fReady.notify();
+        if (inBatch)
+        {
+            // A message already taken by the single worker cannot be overtaken.
+            // Find the remaining tail without retaining a map of past stream IDs.
+            const auto tail = std::find_if(fQueue.rbegin(), fQueue.rend(), [stream](const Pending& queued) {
+                return queued.inBatch && queued.stream == stream;
+            });
+            if (tail != fQueue.rend())
+                for (auto& item : batch)
+                    item.message.hostTimeNs = std::max(item.message.hostTimeNs, tail->message.hostTimeNs);
+        }
+        // Stable sort before clamping preserves the order of events that
+        // collapse to the same deadline. On ties merge keeps older sends first.
+        fQueue.merge(batch, earlier);
+        if (count)
+            fReady.notify();
         error.clear();
-        return true;
+        return BatchResult::Queued;
     }
 
     bool needsReconnect() const noexcept
     {
-        return fFailed.load(std::memory_order_acquire);
+        return fFailed.load(std::memory_order_acquire) || fPort->needsReconnect();
     }
 
     void run()
@@ -500,7 +547,7 @@ public:
                 continue;
             }
             const uint64_t now = hostTimeNs();
-            const uint64_t when = fQueue.front().hostTimeNs;
+            const uint64_t when = fQueue.front().message.hostTimeNs;
             if (when > now)
             {
                 // Bound the conversion from an arbitrary user deadline to a signed duration.
@@ -508,7 +555,7 @@ public:
                 fReady.waitFor(lock, nanoseconds(std::min(when - now, limit)));
                 continue;
             }
-            Message message = std::move(fQueue.front());
+            Message message = std::move(fQueue.front().message);
             fQueue.pop_front();
             lock.unlock();
             std::string error;
@@ -535,7 +582,7 @@ private:
     std::unique_ptr<OutputPort> fPort;
     std::mutex fMutex;
     WorkerSignal fReady;
-    std::deque<Message> fQueue;
+    std::list<Pending> fQueue;
     std::string fError;
     bool fClosing = false;
     std::atomic<bool> fFailed{false};
@@ -551,7 +598,12 @@ public:
 
     bool send(const Message& message, std::string& error) override
     {
-        return fScheduler->send(message, error);
+        return fScheduler->enqueue(&message, 1, 0, false, error) == BatchResult::Queued;
+    }
+
+    BatchResult sendBatch(int stream, const std::vector<Message>& messages, std::string& error) override
+    {
+        return fScheduler->enqueue(messages.data(), messages.size(), stream, true, error);
     }
 
     bool needsReconnect() const noexcept override { return fScheduler->needsReconnect(); }

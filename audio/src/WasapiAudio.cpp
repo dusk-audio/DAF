@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: ISC
 #include "AudioBackends.hpp"
 #include "WasapiFormats.hpp"
+#include "WasapiCapture.hpp"
 
 #include <avrt.h>
 #include <propkeydef.h>
@@ -384,11 +385,6 @@ struct Endpoint {
     }
 };
 
-uint64_t framesToNs(const uint64_t frames, const DWORD rate) noexcept
-{
-    return frames / rate * 1000000000ull + frames % rate * 1000000000ull / rate;
-}
-
 uint64_t clockTimeNs() noexcept
 {
     LARGE_INTEGER ticks{}, frequency{};
@@ -398,66 +394,6 @@ uint64_t clockTimeNs() noexcept
     const uint64_t scale = static_cast<uint64_t>(frequency.QuadPart);
     return count / scale * 1000000000ull + count % scale * 1000000000ull / scale;
 }
-
-class CaptureFifo {
-public:
-    void resize(const uint32_t channels, const uint32_t capacity)
-    {
-        channels_ = channels;
-        capacity_ = capacity;
-        data_.resize(size_t(channels) * capacity);
-    }
-    void reset() noexcept { read_ = count_ = 0; }
-    uint32_t size() const noexcept { return count_; }
-    uint64_t time() const noexcept { return time_; }
-    bool push(const BYTE* const input, const uint32_t count, const uint64_t time,
-              const Format& format, const DWORD rate) noexcept
-    {
-        const uint32_t skipped = count > capacity_ ? count - capacity_ : 0;
-        const uint32_t incoming = count - skipped;
-        const uint32_t discarded = count_ + incoming > capacity_ ? count_ + incoming - capacity_ : 0;
-        discard(discarded, rate);
-        if (!count_)
-            time_ = time + framesToNs(skipped, rate);
-        uint32_t next = (read_ + count_) % capacity_;
-        for (uint32_t frame = skipped; frame < count; ++frame)
-        {
-            const BYTE* const interleaved = input ? input + size_t(frame) * format.wave.Format.nBlockAlign : nullptr;
-            for (uint32_t ch = 0; ch < channels_; ++ch)
-                data_[size_t(ch) * capacity_ + next] = interleaved ? readSample(interleaved + ch * format.bytes, format) : 0.0f;
-            if (++next == capacity_)
-                next = 0;
-        }
-        count_ += incoming;
-        return skipped || discarded;
-    }
-    uint32_t pop(float* output, const uint32_t frames, const DWORD rate) noexcept
-    {
-        const uint32_t count = std::min(count_, frames);
-        const uint32_t first = std::min(count, capacity_ - read_);
-        const uint32_t second = count - first;
-        for (uint32_t ch = 0; ch < channels_; ++ch)
-        {
-            const float* const source = data_.data() + size_t(ch) * capacity_;
-            float* const dest = output + size_t(ch) * frames;
-            std::copy_n(source + read_, first, dest);
-            std::copy_n(source, second, dest + first);
-            std::fill(dest + count, dest + frames, 0.0f);
-        }
-        discard(count, rate);
-        return count;
-    }
-private:
-    void discard(const uint32_t count, const DWORD rate) noexcept
-    {
-        read_ = (read_ + count) % capacity_;
-        count_ -= count;
-        time_ += framesToNs(count, rate);
-    }
-    std::vector<float> data_;
-    uint64_t time_ = 0;
-    uint32_t channels_ = 0, capacity_ = 0, read_ = 0, count_ = 0;
-};
 
 struct NativeStream {
     Endpoint input;
@@ -503,7 +439,9 @@ struct NativeStream {
         if (FAILED(status = output.find(*enumerator, eRender, config.outputDevice, config.outputChannels)))
             return status;
 
-        operation = "does not support the requested sample rate and channels";
+        operation = input.channels && output.channels
+                  ? "could not open the duplex format. Choose a sample rate supported by both input and output"
+                  : "does not support the requested sample rate and channels";
         const AUDCLNT_SHAREMODE mode = shareMode(config.mode);
         if (config.sampleRate)
         {
@@ -543,10 +481,10 @@ struct NativeStream {
             operation = "could not acquire the capture service";
             if (FAILED(status = input.audio->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(capture.put()))))
                 return status;
-            const uint64_t capacity = uint64_t(input.buffer) + uint64_t(info.bufferSize) * 4;
-            if (capacity * input.channels > 16 * 1024 * 1024)
+            operation = "could not allocate the capture buffer for this endpoint configuration";
+            if (!fifo.configure(input.channels, rate, input.period, input.buffer, info.bufferSize, output.buffer))
                 return E_OUTOFMEMORY;
-            fifo.resize(input.channels, static_cast<uint32_t>(capacity));
+            info.inputLatency += fifo.latency();
             inputData.resize(size_t(info.bufferSize) * input.channels);
             inputPlanes.resize(input.channels);
             for (uint32_t ch = 0; ch < input.channels; ++ch)
@@ -625,8 +563,14 @@ struct NativeStream {
                 fifo.reset();
             }
             receivedInput = true;
-            const uint64_t time = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) || !qpc ? clockTimeNs() : qpc * 100;
-            if (fifo.push(flags & AUDCLNT_BUFFERFLAGS_SILENT ? nullptr : data, frames, time, input.stream, rate))
+            const bool timeValid = qpc && !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR);
+            const uint64_t time = timeValid ? qpc * 100 : clockTimeNs();
+            const Format& format = input.stream;
+            const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data;
+            if (fifo.push(frames, time, [&](const uint32_t frame, const uint32_t ch) {
+                    return silent ? 0.0f : readSample(data + size_t(frame) * format.wave.Format.nBlockAlign
+                                                     + ch * format.bytes, format);
+                }, timeValid))
                 ++xruns;
             status = capture->ReleaseBuffer(frames);
             if (FAILED(status) || exclusive)
@@ -634,10 +578,11 @@ struct NativeStream {
         }
     }
 
-    void processBlock(const Callback callback, const uint64_t hostTime, std::atomic<uint64_t>& xruns) noexcept
+    void processBlock(const Callback callback, const uint64_t hostTime, std::atomic<uint64_t>& xruns,
+                      const bool timeValid = true, const uint32_t pendingFrames = 0) noexcept
     {
         const uint32_t frames = info.bufferSize;
-        if (capture && fifo.pop(inputData.data(), frames, rate) < frames && samplePosition)
+        if (capture && !fifo.pop(inputData.data(), frames, hostTime, timeValid, pendingFrames))
             ++xruns;
         const CallbackTime time = {std::max(lastTime, hostTime), samplePosition};
         callback.process(callback.userData, capture ? inputPlanes.data() : nullptr,
@@ -670,7 +615,8 @@ struct NativeStream {
         const HRESULT clockStatus = clockFrequency ? clock->GetPosition(&devicePosition, &deviceQpc) : S_FALSE;
         if (clockStatus == AUDCLNT_E_DEVICE_INVALIDATED)
             return clockStatus;
-        if (clockStatus == S_OK && deviceQpc)
+        const bool timeValid = clockStatus == S_OK && deviceQpc;
+        if (timeValid)
         {
             const auto played = static_cast<uint64_t>(static_cast<long double>(devicePosition) * rate / clockFrequency);
             if (played > renderedFrames)
@@ -680,6 +626,7 @@ struct NativeStream {
             }
             firstSampleTime = deviceQpc * 100 + framesToNs(renderedFrames - played, rate);
         }
+        available -= available % frames; // only complete blocks are rendered on this wakeup
         while (available >= frames)
         {
             const uint64_t before = clockTimeNs();
@@ -687,7 +634,7 @@ struct NativeStream {
             HRESULT status = render->GetBuffer(frames, &data);
             if (FAILED(status))
                 return status;
-            processBlock(callback, firstSampleTime, xruns);
+            processBlock(callback, firstSampleTime, xruns, timeValid, available - frames);
             const WORD stride = output.stream.wave.Format.nBlockAlign;
             if (output.channels < output.stream.wave.Format.nChannels)
                 std::memset(data, 0, size_t(frames) * stride);
@@ -725,6 +672,7 @@ struct NativeStream {
     }
 };
 
+template<class Driver = NativeStream>
 class WasapiStream final : public Stream {
 public:
     WasapiStream(const StreamConfig& config, const Callback callback) : config_(config), callback_(callback) {}
@@ -774,7 +722,7 @@ public:
     void stop() noexcept override { command(Command::Stop); }
     StreamInfo info() const noexcept override { return info_; }
     uint64_t xruns() const noexcept override { return xruns_.load(std::memory_order_relaxed); }
-    bool needsRestart() const noexcept override { return invalidated_.load(std::memory_order_acquire); }
+    bool needsRestart() const noexcept override { return FAILED(failure_.load(std::memory_order_acquire)); }
 
 private:
     enum class Command { Start, Stop, Close };
@@ -792,26 +740,29 @@ private:
         status_.store(status, std::memory_order_release);
         SetEvent(reply_.handle);
     }
-    void stopNative(NativeStream& native, const HRESULT failure = S_OK) noexcept
+    void stopNative(Driver& native, const HRESULT failure = S_OK) noexcept
     {
-        if (failure == AUDCLNT_E_DEVICE_INVALIDATED)
-            invalidated_.store(true, std::memory_order_release);
-        if (native.stop())
-            invalidated_.store(true, std::memory_order_release);
+        // Publish a terminal error before stopping the endpoints. Keep the original
+        // HRESULT through stop() and any later start() until the stream is reopened.
+        if (FAILED(failure))
+            failure_.store(failure, std::memory_order_release);
+        if (native.stop() && SUCCEEDED(failure))
+            failure_.store(AUDCLNT_E_DEVICE_INVALIDATED, std::memory_order_release);
     }
-    HRESULT startNative(NativeStream& native) noexcept
+    HRESULT startNative(Driver& native) noexcept
     {
-        if (needsRestart())
-            return AUDCLNT_E_DEVICE_INVALIDATED;
+        const HRESULT failure = failure_.load(std::memory_order_acquire);
+        if (FAILED(failure))
+            return failure;
         const HRESULT status = native.start();
         if (FAILED(status))
-            stopNative(native, status);
+            stopNative(native, status == AUDCLNT_E_DEVICE_INVALIDATED ? status : S_OK);
         return status;
     }
     void run() noexcept
     {
         const ComApartment apartment;
-        NativeStream native(config_.mode == Mode::Exclusive);
+        Driver native(config_.mode == Mode::Exclusive);
         HRESULT status = apartment.status;
         if (SUCCEEDED(status))
         {
@@ -901,7 +852,7 @@ private:
     std::atomic<HRESULT> status_{E_FAIL};
     std::atomic<Command> command_{Command::Stop};
     std::atomic<uint64_t> xruns_{0};
-    std::atomic<bool> invalidated_{false};
+    std::atomic<HRESULT> failure_{S_OK};
     std::mutex control_;
     std::thread thread_;
     StreamInfo info_;
@@ -1001,7 +952,7 @@ protected:
     std::unique_ptr<Stream> openStream(const StreamConfig& config, const Callback callback,
                                        std::string& error) override
     {
-        std::unique_ptr<WasapiStream> stream(new WasapiStream(config, callback));
+        std::unique_ptr<WasapiStream<>> stream(new WasapiStream<>(config, callback));
         return stream->open(error) ? std::unique_ptr<Stream>(stream.release()) : nullptr;
     }
 

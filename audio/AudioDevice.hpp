@@ -80,6 +80,7 @@ public:
     virtual StreamInfo info() const noexcept = 0;
     virtual uint64_t xruns() const noexcept = 0;
     // Query on the control thread. Driver reconfiguration can require reopening the stream.
+    // WASAPI also sets this after a terminal processing error. Close and reopen to recover.
     virtual bool needsRestart() const noexcept { return false; }
 };
 

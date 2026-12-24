@@ -714,7 +714,7 @@ bool ImGuiWidget<BaseWidget>::onMouse(const Widget::MouseEvent& event)
    #endif
     // The widget can have moved under a pointer that did not.
     io.AddMousePosEvent(event.pos.getX(), event.pos.getY());
-    io.AddMouseButtonEvent(button, event.press);
+    io.AddMouseButtonEventWithTime(button, event.press, event.time);
     return io.WantCaptureMouse;
 }
 

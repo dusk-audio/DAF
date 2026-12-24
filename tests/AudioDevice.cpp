@@ -23,6 +23,8 @@ struct Probe {
     uint32_t inputs = 0;
     uint32_t outputs = 0;
     uint32_t expectedFrames = 0;
+    uint64_t checkInputAfter = 0;
+    unsigned silentBlocks = 0;
     bool forceOverrun = false;
     bool valid = true;
     uint64_t previousHostTime = 0;
@@ -48,6 +50,15 @@ struct Probe {
                     probe.valid = probe.valid && std::all_of(input[channel], input[channel] + frames,
                                                              [](float sample) { return sample == 0.0f; });
         }
+        if (probe.checkInputAfter && time.samplePosition >= probe.checkInputAfter && input)
+        {
+            bool silent = true;
+            for (uint32_t channel = 0; channel < probe.inputs && silent; ++channel)
+                silent = std::all_of(input[channel], input[channel] + frames,
+                                     [](float sample) { return sample == 0.0f; });
+            if (silent)
+                ++probe.silentBlocks;
+        }
         if (output != nullptr)
             for (uint32_t channel = 0; channel < probe.outputs; ++channel)
                 std::fill_n(output[channel], frames, 0.0f);
@@ -72,6 +83,7 @@ struct Probe {
     void reset()
     {
         valid = true;
+        silentBlocks = 0;
         previousHostTime = nextFrame = 0;
         callbacks.store(0, std::memory_order_relaxed);
     }
@@ -157,7 +169,7 @@ int dummy()
     return 0;
 }
 
-int nativeAudio(const std::string& name, const Audio::Mode mode, const bool duplex)
+int nativeAudio(const std::string& name, const Audio::Mode mode, const bool duplex, const bool soak)
 {
     std::string error;
     for (const auto type : Audio::DeviceType::availableBackends())
@@ -200,6 +212,9 @@ int nativeAudio(const std::string& name, const Audio::Mode mode, const bool dupl
             if (input->inputChannels.empty())
                 return fail("Could not determine the default capture endpoint's channels for " + name);
             config.inputChannels = static_cast<uint32_t>(std::min<size_t>(2, input->inputChannels.size()));
+            std::cout << "Testing " << input->name << " (" << input->defaultSampleRate << " Hz) and "
+                      << selected->name << " (" << selected->defaultSampleRate << " Hz)"
+                      << (soak ? " for ten minutes with continuous nonzero input" : "") << std::endl;
         }
         auto stream = backend->open(config, {Probe::process, &probe}, error);
         if (!stream)
@@ -213,16 +228,39 @@ int nativeAudio(const std::string& name, const Audio::Mode mode, const bool dupl
         for (unsigned attempt = 0; attempt < 2; ++attempt)
         {
             probe.reset();
+            if (soak && attempt == 1)
+                probe.checkInputAfter = static_cast<uint64_t>(info.sampleRate);
             if (!stream->start(error))
                 return fail(error);
-            const bool delivered = probe.wait();
+            bool delivered = probe.wait();
+            uint64_t warmupXruns = 0;
+            if (probe.checkInputAfter && delivered)
+            {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                warmupXruns = stream->xruns();
+                for (unsigned second = 0; second < 600; ++second)
+                {
+                    const unsigned before = probe.callbacks.load();
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                    delivered = probe.callbacks.load() != before;
+                    if (!delivered || stream->needsRestart())
+                        break;
+                }
+            }
             const bool restart = stream->needsRestart();
             stream->stop();
-            if (!delivered || !probe.valid)
+            if (!delivered || !probe.valid || ((soak || type == Audio::Backend::WASAPI) && restart))
                 return fail("Native stream failed to deliver correctly timed planar buffers after " +
                             std::to_string(probe.callbacks.load()) + " callbacks and " +
                             std::to_string(stream->xruns()) + " xruns" +
                             (restart ? " (driver requested restart)" : ""));
+            if (probe.checkInputAfter)
+            {
+                std::cout << "Input latency " << info.inputLatency << " s, " << probe.silentBlocks
+                          << " silent blocks, " << stream->xruns() - warmupXruns << " xruns after warmup\n";
+                if (probe.silentBlocks || stream->xruns() != warmupXruns)
+                    return fail("Duplex capture did not remain continuous");
+            }
         }
         std::cout << name << (duplex ? " duplex " : " output ") << selected->name << " at "
                   << info.sampleRate << " Hz, " << info.bufferSize
@@ -238,12 +276,14 @@ int main(const int argc, char* argv[])
 {
     if (argc == 1)
         return dummy();
-    if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--native")
+    if (argc >= 3 && std::string(argv[1]) == "--native")
     {
-        const std::string option = argc == 4 ? argv[3] : "";
-        if (option.empty() || option == "--exclusive" || option == "--duplex")
-            return nativeAudio(argv[2], option == "--exclusive" ? Audio::Mode::Exclusive : Audio::Mode::Shared,
-                               option == "--duplex");
+        const bool exclusive = argc >= 4 && std::string(argv[3]) == "--exclusive";
+        const int next = exclusive ? 4 : 3;
+        const std::string option = argc > next ? argv[next] : "";
+        if (argc == next || (argc == next + 1 && (option == "--duplex" || option == "--duplex-soak")))
+            return nativeAudio(argv[2], exclusive ? Audio::Mode::Exclusive : Audio::Mode::Shared,
+                               option == "--duplex" || option == "--duplex-soak", option == "--duplex-soak");
     }
-    return fail("Usage: audio-device-tests [--native BACKEND [--exclusive|--duplex]]");
+    return fail("Usage: audio-device-tests [--native BACKEND [--exclusive] [--duplex|--duplex-soak]]");
 }

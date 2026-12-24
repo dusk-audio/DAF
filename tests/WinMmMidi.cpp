@@ -68,6 +68,7 @@ struct Fixture {
     unsigned inputPrepared = 0, inputUnprepared = 0, inputStarts = 0, inputCloses = 0;
     unsigned outputPrepared = 0, outputUnprepared = 0, outputCloses = 0, outputResets = 0;
     unsigned shortOutputAttempts = 0, longOutputAttempts = 0;
+    std::size_t sendsAtLastScan = 0;
     unsigned failInputPrepareAt = 0;
     bool inputRemoved = false, removeInputInPrepare = false;
     uint64_t inputStarted = 0;
@@ -112,6 +113,24 @@ struct Fixture {
     {
         std::unique_lock<std::mutex> lock(mutex);
         assert(ready.wait_for(lock, std::chrono::seconds(3), [&] { return sent.size() >= count; }));
+    }
+    void queueSysExBurst(Output& port, std::size_t length)
+    {
+        deferOutputDone.store(true);
+        std::string error;
+        Message message;
+        message.bytes.assign(length, 1);
+        message.bytes.front() = 0xf0;
+        message.bytes.back() = 0xf7;
+        for (unsigned i = 0; i < 5; ++i)
+            assert(port.send(message, error));
+        message.bytes = {0xb0, 64, 0};
+        assert(port.send(message, error));
+
+        // The worker checks for device removal while waiting for a callback
+        // to free one of the four headers. Wait until it has entered that loop.
+        std::unique_lock<std::mutex> lock(mutex);
+        assert(ready.wait_for(lock, std::chrono::seconds(3), [&] { return sendsAtLastScan == 4; }));
     }
     void waitForOutputAttempts(unsigned count, bool sysEx = false)
     {
@@ -254,7 +273,12 @@ struct Fixture {
 
     static UINT WINAPI inputCount() { return static_cast<UINT>(fixture->inputDevices.size()); }
     static UINT WINAPI outputCount()
-    { return fixture->outputPresent.load() ? static_cast<UINT>(fixture->outputDevices.size()) : 0; }
+    {
+        const std::lock_guard<std::mutex> lock(fixture->mutex);
+        fixture->sendsAtLastScan = fixture->sent.size();
+        fixture->ready.notify_all();
+        return fixture->outputPresent.load() ? static_cast<UINT>(fixture->outputDevices.size()) : 0;
+    }
     static MMRESULT WINAPI inputCaps(UINT_PTR index, LPMIDIINCAPSW result, UINT bytes)
     { return caps(fixture->inputDevices, index, result, bytes); }
     static MMRESULT WINAPI outputCaps(UINT_PTR index, LPMIDIOUTCAPSW result, UINT bytes)
@@ -804,18 +828,16 @@ void outputWaitsForDriverAndCancels()
     std::string error;
     auto output = type->openOutput(deviceId(*type, Direction::Output, "Output"), error);
     assert(output && error.empty());
-    native.deferOutputDone.store(true);
-    Message message;
-    message.bytes = {0xf0, 1, 0xf7};
-    for (unsigned i = 0; i < 5; ++i)
-        assert(output->send(message, error));
-    native.waitForSends(4);
-    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    // A single 8192-byte message takes over 2.6 seconds at MIDI DIN speed.
+    native.queueSysExBurst(*output, 8192);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
     assert(!output->needsReconnect());
     native.completeOldestOutput();
-    native.waitForSends(5);
+    native.waitForSends(6);
+    assert(native.sent[4].header == native.sent[0].header && native.sent[5].packed == 0x40b0);
 
     native.outputNotReady.store(true);
+    Message message;
     message.bytes = {0x92, 60, 64};
     assert(output->send(message, error));
     native.waitForOutputAttempts(3);
@@ -823,7 +845,7 @@ void outputWaitsForDriverAndCancels()
     output.reset();
     assert(std::chrono::steady_clock::now() - closeStarted < std::chrono::seconds(2));
     native.waitForOutputCloses(1);
-    assert(native.sent.size() == 5 && native.outputCloses == 1 && native.outputResets == 1);
+    assert(native.sent.size() == 6 && native.outputCloses == 1 && native.outputResets == 1);
 }
 
 void waitForReconnect(const Output& output)
@@ -836,7 +858,89 @@ void waitForReconnect(const Output& output)
     }
 }
 
-void outputCloseDuringSynchronousSend()
+void outputMissingCompletions()
+{
+    Fixture native;
+    const auto type = makeWinMmMidi(native.api());
+    std::string error;
+    auto output = type->openOutput(deviceId(*type, Direction::Output, "Output"), error);
+    assert(output && error.empty());
+    native.queueSysExBurst(*output, 3);
+    waitForReconnect(*output);
+    assert(hostTimeNs() - native.sent[3].time >= 2000000000);
+    Message message;
+    message.bytes = {0xb0, 64, 0};
+    assert(!output->send(message, error));
+    assert(error.find("SysEx") != std::string::npos && error.find("reopen") != std::string::npos);
+    assert(output->sendBatch(0, std::vector<Message>(2, message), error) == BatchResult::Rejected);
+    assert(error.find("SysEx") != std::string::npos && error.find("reopen") != std::string::npos);
+    // A timeout does not return ownership of the driver's buffers. A late
+    // completion must still be safe and must not revive the failed port.
+    assert(native.outputBuffers.size() == 4 && native.outputUnprepared == 0);
+    native.completeOldestOutput();
+    assert(output->needsReconnect());
+    output.reset();
+    assert(native.sent.size() == 4 && native.outputResets == 1 && native.outputUnprepared == 4);
+}
+
+void outputCloseDuringBufferWait(bool disconnect)
+{
+    Fixture native;
+    const auto type = makeWinMmMidi(native.api());
+    std::string error;
+    auto output = type->openOutput(deviceId(*type, Direction::Output, "Output"), error);
+    assert(output && !output->needsReconnect());
+    native.queueSysExBurst(*output, maxMessageSize);
+    if (disconnect)
+    {
+        native.disconnectOutput();
+        assert(output->needsReconnect());
+        Message message;
+        message.bytes = {0xb0, 64, 0};
+        assert(!output->send(message, error) && error.find("reopen") != std::string::npos);
+    }
+    const auto start = std::chrono::steady_clock::now();
+    output.reset();
+    assert(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+    assert(native.sent.size() == 4 && native.outputCloses == 1);
+    assert(native.outputResets == 1 && native.outputUnprepared == 4);
+}
+
+void outputIdleDisconnect(bool pending)
+{
+    Fixture native;
+    const auto type = makeWinMmMidi(native.api());
+    std::string error;
+    const auto id = deviceId(*type, Direction::Output, "Output");
+    auto output = type->openOutput(id, error);
+    assert(output && !output->needsReconnect());
+    Message message;
+    message.bytes = {0xb0, 64, 0};
+    if (pending)
+    {
+        message.hostTimeNs = UINT64_MAX;
+        assert(output->send(message, error));
+        message.hostTimeNs = 0;
+    }
+    native.disconnectOutput();
+    assert(output->needsReconnect());
+    assert(!output->send(message, error));
+    assert(error.find("disconnected") != std::string::npos && error.find("reopen") != std::string::npos);
+    assert(output->sendBatch(0, std::vector<Message>(2, message), error) == BatchResult::Rejected);
+    assert(error.find("disconnected") != std::string::npos && error.find("reopen") != std::string::npos);
+    output.reset();
+    assert(native.outputCloses == 1 && native.sent.empty());
+
+    output = type->openOutput(id, error);
+    assert(output && error.empty() && !output->needsReconnect());
+    assert(output->send(message, error));
+    native.waitForSends(1);
+    output.reset();
+    native.waitForOutputCloses(2);
+    assert(native.sent.size() == 1 && native.sent[0].packed == 0x40b0);
+}
+
+void outputCloseDuringSynchronousSend(bool disconnect)
 {
     Fixture native;
     const auto type = makeWinMmMidi(native.api());
@@ -849,6 +953,14 @@ void outputCloseDuringSynchronousSend()
     assert(output->send(message, error));
     native.waitForOutputLongPause();
     assert(output->send(message, error));
+    if (disconnect)
+    {
+        // The callback can report a disconnect while the worker is still
+        // inside midiOutLongMsg. Neither the query nor close can wait on it.
+        native.disconnectOutput();
+        assert(output->needsReconnect());
+        assert(!output->send(message, error) && error.find("reopen") != std::string::npos);
+    }
     std::thread control([&] {
         output.reset();
         native.noteControlCloseReturned();
@@ -907,18 +1019,14 @@ void outputDisconnectBeforeSubmission()
     std::string error;
     auto output = type->openOutput(deviceId(*type, Direction::Output, "Output"), error);
     assert(output && error.empty());
-    native.deferOutputDone.store(true);
-    Message message;
-    message.bytes = {0xf0, 1, 0xf7};
-    for (unsigned i = 0; i < 5; ++i)
-        assert(output->send(message, error));
-    native.waitForSends(4);
+    native.queueSysExBurst(*output, 3);
     native.pauseNextOutputPrepare();
     native.completeOldestOutput();
     native.waitForOutputPreparePause();
     native.disconnectOutput();
+    assert(output->needsReconnect());
     native.resumeOutputPrepare();
-    waitForReconnect(*output);
+    output.reset();
     assert(native.sent.size() == 4);
 }
 
@@ -929,14 +1037,11 @@ void outputUnplugWhileWaiting()
     std::string error;
     auto output = type->openOutput(deviceId(*type, Direction::Output, "Output"), error);
     assert(output && error.empty());
-    native.deferOutputDone.store(true);
-    Message message;
-    message.bytes = {0xf0, 1, 0xf7};
-    for (unsigned i = 0; i < 5; ++i)
-        assert(output->send(message, error));
-    native.waitForSends(4);
+    native.queueSysExBurst(*output, 3);
     native.outputPresent.store(false);
     waitForReconnect(*output);
+    Message message;
+    message.bytes = {0xb0, 64, 0};
     assert(!output->send(message, error) && error.find("unavailable") != std::string::npos);
     output.reset();
     assert(native.sent.size() == 4 && native.outputCloses == 1 && native.outputResets == 1);
@@ -958,7 +1063,13 @@ int main()
     closeRetries();
     outputLifecycle();
     outputWaitsForDriverAndCancels();
-    outputCloseDuringSynchronousSend();
+    outputMissingCompletions();
+    outputCloseDuringBufferWait(false);
+    outputCloseDuringBufferWait(true);
+    outputIdleDisconnect(false);
+    outputIdleDisconnect(true);
+    outputCloseDuringSynchronousSend(false);
+    outputCloseDuringSynchronousSend(true);
     outputBusyRetryDeadline(false);
     outputBusyRetryDeadline(true);
     outputUnplugDuringRetry(false);

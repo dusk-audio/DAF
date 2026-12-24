@@ -214,9 +214,11 @@ struct PointerProbe : DGL_NAMESPACE::TopLevelWidget
     explicit PointerProbe(DGL_NAMESPACE::Window& window) : TopLevelWidget(window) {}
 
     unsigned presses = 0, releases = 0, scrolls = 0;
+    uint32_t lastButtonTime = 0;
 
     bool onMouse(const MouseEvent& event) override
     {
+        lastButtonTime = event.time;
         if (event.press)
             ++presses;
         else
@@ -347,7 +349,7 @@ public:
     enum PointerKind { kPointerPress, kPointerRelease, kPointerScroll };
 
     // hand the Window a pugl press, release or scroll as a backend would
-    void sendPointer(const PointerKind kind)
+    void sendPointer(const PointerKind kind, const double time = 0.0)
     {
         USE_NAMESPACE_DGL;
         PuglEvent event = {};
@@ -360,6 +362,7 @@ public:
         else
         {
             event.button.type = kind == kPointerPress ? PUGL_BUTTON_PRESS : PUGL_BUTTON_RELEASE;
+            event.button.time = time;
             event.button.x = event.button.y = 10.0;
         }
         Window::PrivateData::puglEventCallback(pData->view, &event);
@@ -579,6 +582,125 @@ int main()
         }
         DAF_ASSERT_EQUAL(parent.isVisible(), true, "the parent shows without its dialog");
         parent.close();
+    }
+
+    // The nested dispatch can retire its own dialog. The parent must regain input either way.
+    for (const bool blocking : {true, false})
+    {
+        Application app(true);
+        using Parent = DAF_NAMESPACE::PluginWindow;
+        Parent parent(app, 160, 160, 1.0);
+        PointerProbe pointer(parent);
+        parent.show();
+        enum Finish { kCloseAndDestroy, kCloseOnly, kDestroyOnly };
+        for (const Finish mode : {kCloseAndDestroy, kCloseOnly, kDestroyOnly})
+        {
+            std::unique_ptr<Window> dialog(new Window(app, parent));
+            bool wasModal = false;
+            const auto finish = [&] {
+                wasModal = parent.hasModalChild();
+                if (mode != kDestroyOnly)
+                    dialog->close();
+                if (mode != kCloseOnly)
+                    dialog.reset();
+            };
+            if (blocking)
+                DAF_ASSERT_EQUAL(app.post(finish), true, "the modal loop has a close request to dispatch");
+            dialog->runAsModal(blocking);
+            if (!blocking)
+                finish();
+            DAF_ASSERT_EQUAL(wasModal, true, "the dialog has the input before close");
+            DAF_ASSERT_EQUAL(parent.hasModalChild(), false, "the dialog releases its parent on close");
+            DAF_ASSERT_EQUAL(app.isQuitting(), false, "the parent stays open");
+            DAF_ASSERT_EQUAL(mode == kCloseOnly ? dialog && !dialog->isVisible() : !dialog, true,
+                             "the dialog is gone or hidden");
+            const unsigned before = pointer.presses;
+            parent.sendPointer(Parent::kPointerPress);
+            parent.sendPointer(Parent::kPointerRelease);
+            DAF_ASSERT_EQUAL(pointer.presses, before + 1, "parent widgets receive input after the modal loop");
+        }
+        parent.close();
+        DAF_ASSERT_EQUAL(app.isQuitting(), true, "the parent was the last open window");
+    }
+
+    // A hidden editor still counts as open. Wayland has no external editor container.
+    for (const bool hide : {false, true})
+    {
+        Application app(true);
+        if (app.getWindowSystem() == Application::kWindowSystemWayland)
+            continue;
+        using DGL_NAMESPACE::ExternalEditorWindow;
+        {
+            ExternalEditorWindow editor(app);
+            editor.show();
+            DAF_ASSERT_EQUAL(editor.isVisible(), true, "the editor opened");
+            {
+                ExternalEditorWindow neverShown(app);
+                ExternalEditorWindow closed(app);
+                closed.show();
+                closed.close();
+            }
+            DAF_ASSERT_EQUAL(app.isQuitting(), false, "destruction of closed editors leaves the open editor alone");
+            {
+                ExternalEditorWindow other(app);
+                other.show();
+            }
+            DAF_ASSERT_EQUAL(app.isQuitting(), false, "destroying one of two editors keeps the other running");
+            if (hide)
+                editor.hide();
+            DAF_ASSERT_EQUAL(app.isQuitting(), false, "hiding an editor keeps it open");
+        }
+        DAF_ASSERT_EQUAL(app.isQuitting(), true, "destroying the last open editor quits the application");
+        bool timedOut = false;
+        const auto watchdog = app.addTimer(500, [&] { timedOut = true; app.quit(); });
+        app.exec();
+        DAF_ASSERT_EQUAL(app.removeTimer(watchdog) && !timedOut, true, "exec returns without the watchdog");
+    }
+
+   #ifdef DAF_OS_MAC
+    {
+        Application app(true);
+        app.setReopenCallback([] {});
+        {
+            DGL_NAMESPACE::ExternalEditorWindow editor(app);
+            editor.show();
+        }
+        DAF_ASSERT_EQUAL(app.isQuitting(), false, "the Dock can reopen the application after editor destruction");
+        app.setReopenCallback({});
+        Window reopened(app);
+        reopened.show();
+        reopened.close();
+        DAF_ASSERT_EQUAL(app.isQuitting(), true, "closing the new window leaves no editors counted");
+    }
+   #endif
+
+    {
+        Application app(true);
+        if (app.getWindowSystem() != Application::kWindowSystemWayland)
+        {
+            Window host(app);
+            host.show();
+            {
+                Window embedded(app, host.getNativeWindowHandle(), 160, 160, 1.0, false);
+                DAF_ASSERT_EQUAL(embedded.isEmbed() && embedded.getNativeWindowHandle() != 0, true,
+                                 "the embedded window opened");
+                host.close();
+                DAF_ASSERT_EQUAL(app.isQuitting(), false, "the embedded window still counts");
+            }
+            DAF_ASSERT_EQUAL(app.isQuitting(), true, "destroying the embedded window balances its count");
+        }
+    }
+
+    // Both signed Windows message times and long uptimes keep the low 32 bits of the click clock.
+    {
+        using TestWindow = DAF_NAMESPACE::PluginWindow;
+        Application app(true);
+        TestWindow win(app, 160, 160, 1.0);
+        PointerProbe pointer(win);
+        win.sendPointer(TestWindow::kPointerPress, -0.128);
+        DAF_ASSERT_EQUAL(pointer.lastButtonTime, 0xffffff80u, "a signed button time retains its milliseconds");
+        win.sendPointer(TestWindow::kPointerRelease, 4294967.336);
+        DAF_ASSERT_EQUAL(pointer.lastButtonTime, 40u, "a button time wraps after 2^32 milliseconds");
     }
 
     // A host cover holds presses and scrolling back from the widgets, and counts the presses.

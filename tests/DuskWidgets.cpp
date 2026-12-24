@@ -523,6 +523,84 @@ static int testKnobReset()
     return 0;
 }
 
+static int testKnobQueuedClicks()
+{
+    for (const float interval : { 1.0f / 60.0f, 0.125f, 0.160f, 0.200f })
+    {
+        Harness gui;
+        ImGui::GetIO().DeltaTime = interval;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.8f, 0.25f);
+        knob.moveTo(100.0f, 100.0f);
+        for (const bool down : { true, false, true, false })
+            gui.button(ImGuiMouseButton_Left, down);
+
+        int resets = 0;
+        for (int frame = 0; frame < 5; ++frame)
+        {
+            knob.step();
+            if (knob.last.reset)
+                ++resets;
+        }
+        DAF_ASSERT_EQUAL(resets, 1, "two clicks queued before one frame reset exactly once");
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.25f, 0.0f), true, "the reset reaches the default even with slow frames");
+    }
+    // Only a stall between the two presses counts toward their time gap.
+    for (const bool stallBeforeFirstPress : { false, true })
+    {
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.8f, 0.25f);
+        ImGuiIO& io = ImGui::GetIO();
+        knob.moveTo(100.0f, 100.0f);
+        io.DeltaTime = stallBeforeFirstPress ? 0.500f : 0.016f;
+        knob.press();
+        io.DeltaTime = 0.016f;
+        knob.release();
+        io.DeltaTime = stallBeforeFirstPress ? 0.016f : 0.500f;
+        knob.press();
+        DAF_ASSERT_EQUAL(knob.last.reset, stallBeforeFirstPress, "only presses 32 ms apart reset the knob");
+        DAF_ASSERT_EQUAL(approx(knob.value, stallBeforeFirstPress ? 0.25f : 0.8f), true,
+                         "a 516 ms gap leaves the value unchanged");
+        knob.release();
+    }
+    // Both clicks arrive while drawing is stalled. Only the button timestamps
+    // distinguish a double-click from two independent clicks at the same place.
+    struct Pair { ImU32 gapMs; float distance; bool resets; };
+    const Pair pairs[] = { { 299, 5.0f, true }, { 300, 0.0f, false }, { 450, 0.0f, false }, { 100, 7.0f, false } };
+    for (const Pair& pair : pairs)
+    {
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.8f, 0.25f);
+        ImGuiIO& io = ImGui::GetIO();
+        io.MouseDoubleClickTime = 0.3f;
+        io.MouseDoubleClickMaxDist = 6.0f;
+        knob.moveTo(100.0f, 100.0f);
+        io.AddMouseButtonEventWithTime(ImGuiMouseButton_Left, true, 1000);
+        io.AddMouseButtonEventWithTime(ImGuiMouseButton_Left, false, 1050);
+        gui.move(100.0f + pair.distance, 100.0f);
+        io.AddMouseButtonEventWithTime(ImGuiMouseButton_Left, true, 1000 + pair.gapMs);
+        io.AddMouseButtonEventWithTime(ImGuiMouseButton_Left, false, 1050 + pair.gapMs);
+        for (int frame = 0; frame < 5; ++frame)
+            knob.step();
+        DAF_ASSERT_EQUAL(knob.everReset, pair.resets, "queued clicks respect the time and distance limits");
+        DAF_ASSERT_EQUAL(approx(knob.value, pair.resets ? 0.25f : 0.8f), true, "only a valid pair changes the knob");
+    }
+    {
+        Harness gui;
+        KnobRig knob(gui, dw::Range(0.0f, 1.0f), 0.8f, 0.25f);
+        ImGui::GetIO().DeltaTime = 0.200f;
+        knob.moveTo(100.0f, 100.0f);
+        knob.press();
+        knob.step();
+        knob.release();
+        knob.press();
+        DAF_ASSERT_EQUAL(knob.everReset, false, "without timestamps a long first press keeps the clicks separate");
+        knob.moveTo(100.0f, 86.0f);
+        DAF_ASSERT_EQUAL(approx(knob.value, 0.9f), true, "the second press still drags normally");
+        knob.release();
+    }
+    return 0;
+}
+
 static int testKnobRightClickAndWheel()
 {
     {
@@ -2017,6 +2095,7 @@ int main()
     failures += testRangeInterval();
     failures += testKnobDrag();
     failures += testKnobReset();
+    failures += testKnobQueuedClicks();
     failures += testKnobRightClickAndWheel();
     failures += testClicksNeedTheirPress();
     failures += testRightClickNeedsItsPress();

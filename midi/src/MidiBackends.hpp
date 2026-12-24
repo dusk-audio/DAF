@@ -36,6 +36,8 @@ class OutputPort {
 public:
     virtual ~OutputPort() = default;
     virtual bool transmit(const uint8_t* bytes, std::size_t size, std::string& error) = 0;
+    // Queried while idle or concurrently with transmit(). Must not wait on the worker.
+    virtual bool needsReconnect() const noexcept { return false; }
     // Called during close. May race with transmit() to interrupt a device wait.
     virtual void cancelPending() noexcept {}
     // A backend with a blocking native send can take ownership of joining the
