@@ -18,7 +18,8 @@
 #ifndef DAF_PLUGIN_INFO_H_INCLUDED
 #define DAF_PLUGIN_INFO_H_INCLUDED
 
-// The plugins AUMidiSilent, AUMidiOutput and AUSysExEffect link into themselves: a mono effect with MIDI in and out.
+// The plugins AUMidiSilent, AUMidiOutput, AUSysExEffect and LV2MidiOutput link into themselves: a mono effect with MIDI
+// in and out.
 
 #define DAF_PLUGIN_BRAND     "DAF"
 #define DAF_PLUGIN_NAME      "MidiSilentTest"

@@ -47,4 +47,8 @@ AU_VIEW_WATCH_API void auViewWatchForgetTimers(void);
 // where AUViewDispose disposes a unit from another thread while the wrapper sets a new view's UI up.
 AU_VIEW_WATCH_API void auViewWatchBeforeNextPluginTimer(void (*callback)(void* arg), void* arg);
 
+// While true, an idle tick of the plugin's UI does not ask its unit for the parameters that wait ('DPFt'): the unit's
+// own timer tells the UI of them, outside of any call into the unit.
+AU_VIEW_WATCH_API void auViewWatchDropIdleRequests(bool drop);
+
 }

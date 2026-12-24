@@ -16,7 +16,6 @@
 
 // TODO
 // - g_nextBundlePath vs d_nextBundlePath cleanup
-// - scale points to kAudioUnitParameterFlag_ValuesHaveStrings
 
 #include "DafPluginInternal.hpp"
 #include "../DafPluginUtils.hpp"
@@ -44,13 +43,10 @@
 #endif
 
 #include <algorithm>
+#include <condition_variable>
 #include <map>
+#include <mutex>
 #include <vector>
-
-#if DAF_PLUGIN_WANT_LATENCY
-# include <condition_variable>
-# include <mutex>
-#endif
 
 #ifndef DAF_PLUGIN_BRAND_ID
 # error DAF_PLUGIN_BRAND_ID undefined!
@@ -495,6 +491,11 @@ public:
           fAudioBufferList(),
           fChannelInfoCount(0),
           fUsingRenderListeners(false),
+          fInitialized(false),
+          fPendingParameters(nullptr),
+          fHasPendingParameters(false),
+          fHasPendingRenderError(false),
+          fWatchId(nextWatchId()),
         #if DAF_PLUGIN_WANT_LATENCY
           fRenderedLatency(0),
           fNotifiedLatency(0),
@@ -510,7 +511,6 @@ public:
         , fMidiOutputList(kMidiOutputListSize)
        #endif
        #if DAF_PLUGIN_WANT_PROGRAMS
-        , fCurrentProgram(-1)
         , fLastFactoryProgram(0)
         , fProgramCount(fPlugin.getProgramCount())
         , fFactoryPresetsData(nullptr)
@@ -521,12 +521,13 @@ public:
     {
         if (fParameterCount != 0)
         {
-            fLastParameterValues = new float[fParameterCount];
-            std::memset(fLastParameterValues, 0, sizeof(float) * fParameterCount);
+            fLastParameterValues = new std::atomic<float>[fParameterCount];
+            fPendingParameters = new std::atomic<bool>[fParameterCount];
 
             for (uint32_t i=0; i<fParameterCount; ++i)
             {
                 fLastParameterValues[i] = fPlugin.getParameterValue(i);
+                fPendingParameters[i] = false;
                 if (fPlugin.isParameterOutputOrTrigger(i))
                     fOutputOrTriggerIndices.push_back(i);
 
@@ -586,8 +587,8 @@ public:
         }
        #endif
 
-        fUserPresetData.presetNumber = -1;
-        fUserPresetData.presetName = CFSTR("");
+        fPresentPreset.presetNumber = -1;
+        fPresentPreset.presetName = CFSTR("");
 
        #if DAF_PLUGIN_WANT_STATE
         for (uint32_t i=0; i<fStateCount; ++i)
@@ -610,11 +611,10 @@ public:
         fUILink->unitDisposed();
         fUILink->release();
        #endif
-       #if DAF_PLUGIN_WANT_LATENCY
-        unwatchLatency(true);
-       #endif
+        leaveListenerWatch();
         delete[] fLastParameterValues;
-        CFRelease(fUserPresetData.presetName);
+        delete[] fPendingParameters;
+        CFRelease(fPresentPreset.presetName);
 
         reallocAudioBufferList(false);
 
@@ -651,16 +651,14 @@ public:
         // activate() may have moved the latency (a new sample rate or buffer size). The watch tells the listeners
         // on the main thread, whichever thread initializes the unit, and from then on whenever render sees it move.
         fRenderedLatency.store(fPlugin.getLatency(), std::memory_order_relaxed);
-        watchLatency();
        #endif
+        setInitialized(true);
         return noErr;
     }
 
     OSStatus auUninitialize()
     {
-       #if DAF_PLUGIN_WANT_LATENCY
-        unwatchLatency(false);
-       #endif
+        setInitialized(false);
         fPlugin.deactivateIfNeeded();
 
         reallocAudioBufferList(false);
@@ -724,6 +722,15 @@ public:
             DAF_SAFE_ASSERT_UINT_RETURN(inScope == kAudioUnitScope_Global, inScope, kAudioUnitErr_InvalidScope);
             DAF_SAFE_ASSERT_UINT_RETURN(inElement < fParameterCount, inElement, kAudioUnitErr_InvalidElement);
             outDataSize = sizeof(AudioUnitParameterInfo);
+            outWritable = false;
+            return noErr;
+
+        case kAudioUnitProperty_ParameterValueStrings:
+            DAF_SAFE_ASSERT_UINT_RETURN(inScope == kAudioUnitScope_Global, inScope, kAudioUnitErr_InvalidScope);
+            DAF_SAFE_ASSERT_UINT_RETURN(inElement < fParameterCount, inElement, kAudioUnitErr_InvalidElement);
+            if (! hasParameterValueStrings(inElement))
+                return kAudioUnitErr_InvalidProperty;
+            outDataSize = sizeof(CFArrayRef);
             outWritable = false;
             return noErr;
 
@@ -947,6 +954,13 @@ public:
             outWritable = true;
             return noErr;
 
+        case 'DPFt':
+            DAF_SAFE_ASSERT_UINT_RETURN(inScope == kAudioUnitScope_Global, inScope, kAudioUnitErr_InvalidScope);
+            DAF_SAFE_ASSERT_UINT_RETURN(inElement == 0, inElement, kAudioUnitErr_InvalidElement);
+            outDataSize = sizeof(uint16_t);
+            outWritable = true;
+            return noErr;
+
         case 'DPFe':
             DAF_SAFE_ASSERT_UINT_RETURN(inScope == kAudioUnitScope_Global, inScope, kAudioUnitErr_InvalidScope);
             DAF_SAFE_ASSERT_UINT_RETURN(inElement < fParameterCount, inElement, kAudioUnitErr_InvalidElement);
@@ -1076,6 +1090,9 @@ public:
                 std::memset(info, 0, sizeof(*info));
 
                 const ParameterRanges& ranges(fPlugin.getParameterRanges(inElement));
+                // hosts show the unit after a text too: one that the text has in it is not reported
+                const bool valuesHaveStrings = fPlugin.hasCustomParameterText(inElement)
+                                            || fPlugin.getParameterEnumValues(inElement).count != 0;
 
                 info->flags = kAudioUnitParameterFlag_IsHighResolution
                             | kAudioUnitParameterFlag_IsReadable
@@ -1111,15 +1128,17 @@ public:
                         info->unit = kAudioUnitParameterUnit_Boolean;
                     else if (hints & kParameterIsInteger)
                         info->unit = kAudioUnitParameterUnit_Indexed;
-                    else
+                    else if (valuesHaveStrings)
                         info->unit = kAudioUnitParameterUnit_Generic;
+                    else
+                        setParameterUnit(*info, fPlugin.getParameterUnit(inElement));
 
                     const String& name(fPlugin.getParameterName(inElement));
                     d_strncpy(info->name, name, sizeof(info->name));
                     info->cfNameString = CFStringCreateWithCString(nullptr, name, kCFStringEncodingUTF8);
                 }
 
-                if (fPlugin.hasCustomParameterText(inElement))
+                if (valuesHaveStrings)
                     info->flags |= kAudioUnitParameterFlag_ValuesHaveStrings;
 
                 info->minValue = ranges.min;
@@ -1128,18 +1147,22 @@ public:
             }
             return noErr;
 
+        case kAudioUnitProperty_ParameterValueStrings:
+            *static_cast<CFArrayRef*>(outData) = createParameterValueStrings(inElement);
+            if (*static_cast<CFArrayRef*>(outData) == nullptr)
+                return kAudio_ParamError;
+            return noErr;
+
         case kAudioUnitProperty_ParameterStringFromValue:
             {
                 AudioUnitParameterStringFromValue* const request = static_cast<AudioUnitParameterStringFromValue*>(outData);
                 if (request == nullptr || request->inParamID >= fParameterCount)
                     return kAudio_ParamError;
-                if (!fPlugin.hasCustomParameterText(request->inParamID))
-                    return kAudioUnitErr_InvalidPropertyValue;
 
                 char text[256];
                 const float value = request->inValue != nullptr
                                   ? *request->inValue : fPlugin.getParameterValue(request->inParamID);
-                if (!fPlugin.getParameterValueText(request->inParamID, value, text, sizeof(text)))
+                if (!getParameterStringForValue(request->inParamID, value, text, sizeof(text)))
                     return kAudioUnitErr_InvalidPropertyValue;
                 request->outString = CFStringCreateWithCString(nullptr, text, kCFStringEncodingUTF8);
                 if (request->outString == nullptr)
@@ -1152,16 +1175,26 @@ public:
                 AudioUnitParameterValueFromString* const request = static_cast<AudioUnitParameterValueFromString*>(outData);
                 if (request == nullptr || request->inParamID >= fParameterCount || request->inString == nullptr)
                     return kAudio_ParamError;
-                if (!fPlugin.hasCustomParameterText(request->inParamID))
-                    return kAudioUnitErr_InvalidPropertyValue;
 
                 char text[256];
                 if (!CFStringGetCString(request->inString, text, sizeof(text), kCFStringEncodingUTF8))
                     return kAudioUnitErr_InvalidPropertyValue;
-                float value;
-                if (!fPlugin.getParameterValueFromText(request->inParamID, text, value))
+                if (fPlugin.hasCustomParameterText(request->inParamID))
+                {
+                    float value;
+                    if (!fPlugin.getParameterValueFromText(request->inParamID, text, value))
+                        return kAudioUnitErr_InvalidPropertyValue;
+                    request->outValue = value;
+                    return noErr;
+                }
+                if (fPlugin.getParameterEnumValues(request->inParamID).count == 0)
+                    return kAudioUnitErr_InvalidPropertyValue; // the host reads a number itself, as it shows one
+                double value;
+                if (!parse_param_value(text, fPlugin.getParameterEnumValues(request->inParamID),
+                                       fPlugin.getParameterRanges(request->inParamID),
+                                       fPlugin.isParameterInteger(request->inParamID), value))
                     return kAudioUnitErr_InvalidPropertyValue;
-                request->outValue = value;
+                request->outValue = static_cast<AudioUnitParameterValue>(value);
                 return noErr;
             }
 
@@ -1280,8 +1313,7 @@ public:
             return noErr;
 
         case kAudioUnitProperty_LastRenderError:
-            *static_cast<OSStatus*>(outData) = fLastRenderError;
-            fLastRenderError = noErr;
+            *static_cast<OSStatus*>(outData) = fLastRenderError.exchange(noErr, std::memory_order_relaxed);
             return noErr;
 
         case kAudioUnitProperty_BypassEffect:
@@ -1331,18 +1363,7 @@ public:
        #endif
 
         case kAudioUnitProperty_PresentPreset:
-           #if DAF_PLUGIN_WANT_PROGRAMS
-            if (fCurrentProgram >= 0)
-            {
-                std::memcpy(outData, &fFactoryPresetsData[fCurrentProgram], sizeof(AUPreset));
-            }
-            else
-           #endif
-            {
-                std::memcpy(outData, &fUserPresetData, sizeof(AUPreset));
-            }
-            if (static_cast<AUPreset*>(outData)->presetName != nullptr)
-                CFRetain(static_cast<AUPreset*>(outData)->presetName);
+            *static_cast<AUPreset*>(outData) = copyPresentPreset();
             return noErr;
 
        #if DAF_PLUGIN_WANT_MIDI_AS_MPE
@@ -1506,7 +1527,8 @@ public:
                 }
             }
             for (uint32_t i = 0; i < toldCount; ++i)
-                notifyPropertyListeners(told[i].prop, told[i].scope, told[i].element);
+                if (! notifyPropertyListeners(told[i].prop, told[i].scope, told[i].element))
+                    break;
             return status;
         }
         return applyProperty(inProp, inScope, inElement, inData, inDataSize);
@@ -1824,7 +1846,8 @@ private:
                     const float value = bypass ? 1.f : 0.f;
                     fLastParameterValues[fBypassParameterIndex] = value;
                     fPlugin.setParameterValue(fBypassParameterIndex, value);
-                    notifyPropertyListeners(inProp, inScope, inElement);
+                    sendParameterEvent(kAudioUnitEvent_ParameterValueChange, fBypassParameterIndex);
+                    notifyParameterListeners(fBypassParameterIndex);
                 }
             }
             return noErr;
@@ -1894,44 +1917,27 @@ private:
 
                #if DAF_PLUGIN_WANT_PROGRAMS
                 // a negative number is a user preset, a positive one must match an advertised factory preset;
-                // reject anything else before touching state, fCurrentProgram indexes fFactoryPresetsData
+                // reject anything else before touching state, the number indexes fFactoryPresetsData
                 DAF_SAFE_ASSERT_INT_RETURN(presetNumber < static_cast<int32_t>(fProgramCount),
                                                presetNumber, kAudioUnitErr_InvalidPropertyValue);
 
                 if (presetNumber >= 0)
                 {
-                    if (fCurrentProgram != presetNumber)
-                    {
-                        fCurrentProgram = presetNumber;
-                        fLastFactoryProgram = presetNumber;
-                        fPlugin.loadProgram(fLastFactoryProgram);
-                        for (uint32_t i=0; i<fParameterCount; ++i)
-                            fLastParameterValues[i] = fPlugin.getParameterValue(i);
-                        notifyPropertyListeners('DPFo', kAudioUnitScope_Global, 0);
-                    }
+                    // Every pick loads, the current one's too: that is the way back to a preset after an edit.
+                    setPresentPreset(presetNumber, fFactoryPresetsData[presetNumber].presetName);
+                    fLastFactoryProgram = presetNumber;
+                    fPlugin.loadProgram(fLastFactoryProgram);
+                    for (uint32_t i=0; i<fParameterCount; ++i)
+                        fLastParameterValues[i] = fPlugin.getParameterValue(i);
+                    notifyPropertyListeners('DPFo', kAudioUnitScope_Global, 0);
                 }
                 else
                 {
-                    fCurrentProgram = presetNumber;
-                    const CFStringRef presetName =
-                        static_cast<const AUPreset*>(inData)->presetName;
-                    if (presetName != nullptr)
-                        CFRetain(presetName);
-                    CFRelease(fUserPresetData.presetName);
-                    fUserPresetData.presetNumber = presetNumber;
-                    fUserPresetData.presetName =
-                        presetName != nullptr ? presetName : CFSTR("");
+                    setPresentPreset(presetNumber, static_cast<const AUPreset*>(inData)->presetName);
                 }
                #else
                 DAF_SAFE_ASSERT_INT_RETURN(presetNumber < 0, presetNumber, kAudioUnitErr_InvalidPropertyValue);
-                const CFStringRef presetName =
-                    static_cast<const AUPreset*>(inData)->presetName;
-                if (presetName != nullptr)
-                    CFRetain(presetName);
-                CFRelease(fUserPresetData.presetName);
-                fUserPresetData.presetNumber = presetNumber;
-                fUserPresetData.presetName =
-                    presetName != nullptr ? presetName : CFSTR("");
+                setPresentPreset(presetNumber, static_cast<const AUPreset*>(inData)->presetName);
                #endif
             }
             return noErr;
@@ -1971,6 +1977,16 @@ private:
             }
             return noErr;
 
+        case 'DPFt':
+            // An open editor, on its idle: the editors hear now of the parameters that wait for them (ListenerWatch),
+            // so that its meters move at the pace it draws and not at the watch's.
+            DAF_SAFE_ASSERT_UINT_RETURN(inScope == kAudioUnitScope_Global, inScope, kAudioUnitErr_InvalidScope);
+            DAF_SAFE_ASSERT_UINT_RETURN(inElement == 0, inElement, kAudioUnitErr_InvalidElement);
+            DAF_SAFE_ASSERT_UINT_RETURN(inDataSize == sizeof(uint16_t), inDataSize, kAudioUnitErr_InvalidPropertyValue);
+            if (pthread_main_np() != 0)
+                tellPendingListeners(listenerWatch(), this, true);
+            return noErr;
+
         case 'DPFe':
             DAF_SAFE_ASSERT_UINT_RETURN(inScope == kAudioUnitScope_Global, inScope, kAudioUnitErr_InvalidScope);
             DAF_SAFE_ASSERT_UINT_RETURN(inElement < fParameterCount, inElement, kAudioUnitErr_InvalidElement);
@@ -1981,15 +1997,8 @@ private:
                 if (flag != 1 && flag != 2)
                     return noErr;
 
-                AudioUnitEvent event;
-                std::memset(&event, 0, sizeof(event));
-
-                event.mEventType                        = flag == 1 ? kAudioUnitEvent_BeginParameterChangeGesture
-                                                                    : kAudioUnitEvent_EndParameterChangeGesture;
-                event.mArgument.mParameter.mAudioUnit   = fComponent;
-                event.mArgument.mParameter.mParameterID = inElement;
-                event.mArgument.mParameter.mScope       = kAudioUnitScope_Global;
-                AUEventListenerNotify(NULL, NULL, &event);
+                sendParameterEvent(flag == 1 ? kAudioUnitEvent_BeginParameterChangeGesture
+                                             : kAudioUnitEvent_EndParameterChangeGesture, inElement);
             }
             return noErr;
 
@@ -2001,20 +2010,12 @@ private:
                 const float value = *static_cast<const float*>(inData);
                 DAF_SAFE_ASSERT_RETURN(d_isFinite(value), kAudioUnitErr_InvalidParameterValue);
 
-                if (d_isEqual(fLastParameterValues[inElement], value))
+                if (d_isEqual(fLastParameterValues[inElement].load(std::memory_order_relaxed), value))
                     return noErr;
 
                 fLastParameterValues[inElement] = value;
                 fPlugin.setParameterValue(inElement, value);
-
-                AudioUnitEvent event;
-                std::memset(&event, 0, sizeof(event));
-
-                event.mEventType                        = kAudioUnitEvent_ParameterValueChange;
-                event.mArgument.mParameter.mAudioUnit   = fComponent;
-                event.mArgument.mParameter.mParameterID = inElement;
-                event.mArgument.mParameter.mScope       = kAudioUnitScope_Global;
-                AUEventListenerNotify(NULL, NULL, &event);
+                sendParameterEvent(kAudioUnitEvent_ParameterValueChange, inElement);
 
                 if (fBypassParameterIndex == inElement)
                     notifyPropertyListeners(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
@@ -2110,29 +2111,23 @@ public:
                                    const AudioUnitPropertyListenerProc proc,
                                    void* const userData)
     {
-       #if DAF_PLUGIN_WANT_LATENCY
-        // Serialised with the latency watch's copy of the listeners (tellLatencyListeners).
-        const std::lock_guard<std::mutex> guard(latencyWatch().lock);
-       #endif
         const PropertyListener pl = {
             prop, proc, userData
         };
 
+        // Whoever tells the listeners copies them out under the same lock.
+        ListenerWatch& watch(listenerWatch());
+        const std::lock_guard<std::mutex> guard(watch.lock);
         fPropertyListeners.push_back(pl);
+        updateListenerWatch(watch);
         return noErr;
     }
 
     OSStatus auRemovePropertyListener(const AudioUnitPropertyID prop, const AudioUnitPropertyListenerProc proc)
     {
-        const auto removed = [prop, proc](const PropertyListener& pl) { return pl.prop == prop && pl.proc == proc; };
-       #if DAF_PLUGIN_WANT_LATENCY
-        std::unique_lock<std::mutex> guard(latencyWatch().lock);
-       #endif
-        fPropertyListeners.erase(std::remove_if(fPropertyListeners.begin(), fPropertyListeners.end(), removed),
-                                 fPropertyListeners.end());
-       #if DAF_PLUGIN_WANT_LATENCY
-        waitForRemovedLatencyListener(guard, removed);
-       #endif
+        removePropertyListeners([prop, proc](const PropertyListener& pl) {
+            return pl.prop == prop && pl.proc == proc;
+        });
         return noErr;
     }
 
@@ -2140,17 +2135,9 @@ public:
                                                   const AudioUnitPropertyListenerProc proc,
                                                   void* const userData)
     {
-        const auto removed = [prop, proc, userData](const PropertyListener& pl) {
+        removePropertyListeners([prop, proc, userData](const PropertyListener& pl) {
             return pl.prop == prop && pl.proc == proc && pl.userData == userData;
-        };
-       #if DAF_PLUGIN_WANT_LATENCY
-        std::unique_lock<std::mutex> guard(latencyWatch().lock);
-       #endif
-        fPropertyListeners.erase(std::remove_if(fPropertyListeners.begin(), fPropertyListeners.end(), removed),
-                                 fPropertyListeners.end());
-       #if DAF_PLUGIN_WANT_LATENCY
-        waitForRemovedLatencyListener(guard, removed);
-       #endif
+        });
         return noErr;
     }
 
@@ -2210,16 +2197,11 @@ public:
         DAF_SAFE_ASSERT_UINT_RETURN(elem == 0, elem, kAudioUnitErr_InvalidElement);
         DAF_SAFE_ASSERT_RETURN(d_isFinite(value), kAudioUnitErr_InvalidParameterValue);
 
-        if (d_isNotEqual(fLastParameterValues[param], value))
+        if (d_isNotEqual(fLastParameterValues[param].load(std::memory_order_relaxed), value))
         {
             fLastParameterValues[param] = value;
             fPlugin.setParameterValue(param, value);
-
-            // TODO flag param only, notify listeners later on bg thread (sem_post etc)
-            notifyPropertyListeners('DPFp', kAudioUnitScope_Global, param);
-
-            if (fBypassParameterIndex == elem)
-                notifyPropertyListeners(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
+            notifyParameterListeners(param);
         }
 
         return noErr;
@@ -2668,8 +2650,8 @@ private:
    #endif
 
     // AUv2 related fields
-    OSStatus fLastRenderError;
-    PropertyListeners fPropertyListeners;
+    std::atomic<OSStatus> fLastRenderError;
+    PropertyListeners fPropertyListeners; // guarded by the listener watch's lock
     RenderListeners fRenderListeners;
   #if DAF_PLUGIN_NUM_INPUTS != 0
     AUInputBus fInputBuses[DAF_PLUGIN_NUM_INPUTS];
@@ -2694,11 +2676,18 @@ private:
     uint16_t fChannelInfoCount;
     bool fUsingRenderListeners;
 
+    // What render, or a host setting a parameter off the main thread, leaves for this unit's property listeners. One
+    // of them may lock, allocate or draw, and an editor's reads an object that goes when its window closes, on the
+    // main thread: called from another thread, it could be running, or about to, when that object is freed. So the
+    // thread making the change only leaves word here, and the process's listener watch (ListenerWatch) tells the
+    // listeners on the main thread.
+    bool fInitialized; // between Initialize and Uninitialize, guarded by the watch's lock
+    std::atomic<bool>* fPendingParameters;
+    std::atomic<bool> fHasPendingParameters;
+    std::atomic<bool> fHasPendingRenderError;
+    const uint64_t fWatchId; // tells this unit from a later one at the same address
    #if DAF_PLUGIN_WANT_LATENCY
-    // A latency change reaches the host's kAudioUnitProperty_Latency listeners on the main thread: render records
-    // the plugin's latency after each run (fRenderedLatency), and while the unit is initialized the process's
-    // latency watch (LatencyWatch) compares it with what the listeners last heard (fNotifiedLatency) and tells them
-    // when it moved. A listener is a host callback that may lock or allocate, so it is never called from render.
+    // the plugin's latency after the last run, and what the listeners last heard
     std::atomic<uint32_t> fRenderedLatency;
     uint32_t fNotifiedLatency;
    #endif
@@ -2766,7 +2755,7 @@ private:
 
     // Caching
     const uint32_t fParameterCount;
-    float* fLastParameterValues;
+    std::atomic<float>* fLastParameterValues;
     std::vector<uint32_t> fOutputOrTriggerIndices;
     uint32_t fBypassParameterIndex;
     uint32_t fResetParameterIndex;
@@ -2784,12 +2773,12 @@ private:
    #endif
 
    #if DAF_PLUGIN_WANT_PROGRAMS
-    int32_t fCurrentProgram;
     uint32_t fLastFactoryProgram;
     uint32_t fProgramCount;
     AUPreset* fFactoryPresetsData;
    #endif
-    AUPreset fUserPresetData;
+    AUPreset fPresentPreset; // see setPresentPreset()
+    mutable std::mutex fPresentPresetLock;
 
    #if DAF_PLUGIN_WANT_STATE
     const uint32_t fStateCount;
@@ -3052,58 +3041,100 @@ private:
 
     // ----------------------------------------------------------------------------------------------------------------
 
-   #if DAF_PLUGIN_WANT_LATENCY
-    // Every initialized unit in the process shares one timer on the main run loop: a unit joins the watch at
-    // Initialize and leaves it at Uninitialize and in its destructor. The watch's lock guards the list of units and
-    // every unit's property listeners, and is never held while a host listener runs: a listener may wait for another
-    // thread that initializes, uninitializes or disposes a unit, or adds a listener. Each tick makes one pass over the
-    // units watched when it began. For a unit still watched whose latency moved, it copies the latency listeners out
-    // under the lock and calls them without it. A unit disposed on another thread meanwhile waits for its own
-    // listeners to return (`notifying`); on the main thread, from inside one of them, it does not wait for itself, and
-    // the watch reads nothing of it once its listeners have run.
-    struct LatencyWatch
+    // Every unit in the process that is initialized or has property listeners shares one timer on the main run loop,
+    // and leaves it in its destructor at the latest. The watch's lock guards the list of units and every unit's
+    // property listeners, and is never held while a listener runs: a listener may wait for another thread that
+    // initializes, uninitializes or disposes a unit, or adds a listener. Each tick makes one pass over the units
+    // watched when it began. For a unit still watched that has something to tell, it copies the listeners out under
+    // the lock and calls them without it. A unit disposed on another thread meanwhile waits for its own listeners to
+    // return (`calls`); on the main thread, from inside one of them, it does not wait for itself, and the watch reads
+    // nothing of it once its listeners have run.
+    //
+    // Known limit: a listener removed off the main thread is waited for as well, and that is a deadlock if the remover
+    // holds a lock that the listener takes. The system's own event listeners are such a pair: a host that calls
+    // AUEventListenerRemoveEventType() for a property on another thread, in the moment the main thread tells that
+    // property, hangs. For the latency it has always been so, for the bypass since the watch tells of it too. The moment
+    // is short: it takes constant automation and thousands of removals to hit it. Not to wait is no way out, and nor is
+    // to give up after a while: the listener's object is freed when the removal returns. AUListenerDispose() is fine.
+    struct ListenerWatch
     {
+        struct Call {
+            uint64_t unitId;
+            PropertyListener listener;
+        };
+
         std::mutex lock;
-        std::condition_variable told;   // `notifying` was cleared
+        std::condition_variable told;   // a call has returned
         std::vector<PluginAU*> units;
-        PluginAU* notifying;            // the unit whose latency listener the main thread is calling,
-        PropertyListener calling;       // and that listener
+        std::vector<Call> calls;        // what the main thread is in: a listener that runs the main run loop, for a
+                                        // dialog say, has an editor's idle, and the listeners told there, inside it
         CFRunLoopTimerRef timer;
 
-        LatencyWatch() : lock(), told(), units(), notifying(nullptr), calling(), timer(nullptr) {}
+        ListenerWatch() : lock(), told(), units(), calls(), timer(nullptr) {}
+
+        bool isWatched(const PluginAU* const unit) const
+        {
+            return std::find(units.begin(), units.end(), unit) != units.end();
+        }
+
+        // The same for a unit that a listener may have disposed since `id` was read: a new one can have its address.
+        bool isWatched(const PluginAU* const unit, const uint64_t id) const
+        {
+            return isWatched(unit) && unit->fWatchId == id;
+        }
+
+        // Whether the main thread is in a listener of the unit with this id that is one of `which`.
+        template <class Which>
+        bool isCalling(const uint64_t unitId, const Which& which) const
+        {
+            return std::any_of(calls.begin(), calls.end(), [unitId, &which](const Call& call) {
+                return call.unitId == unitId && which(call.listener);
+            });
+        }
     };
 
     // Never destroyed: the main run loop can fire the timer while the process tears its statics down.
-    static LatencyWatch& latencyWatch()
+    static ListenerWatch& listenerWatch()
     {
-        static LatencyWatch* const watch = new LatencyWatch();
+        static ListenerWatch* const watch = new ListenerWatch();
         return *watch;
     }
 
-    void watchLatency()
+    static uint64_t nextWatchId() noexcept
     {
-        LatencyWatch& watch(latencyWatch());
-        const std::lock_guard<std::mutex> guard(watch.lock);
-        if (std::find(watch.units.begin(), watch.units.end(), this) == watch.units.end())
-            watch.units.push_back(this);
+        static std::atomic<uint64_t> lastId(0);
+        return ++lastId;
+    }
+
+    // Under the watch's lock, whenever the unit is initialized or uninitialized, or gains or loses a listener.
+    void updateListenerWatch(ListenerWatch& watch)
+    {
+        const bool wanted = fInitialized || ! fPropertyListeners.empty();
+        if (wanted == watch.isWatched(this))
+            return;
+
+        if (! wanted)
+        {
+            removeFromListenerWatch(watch);
+            return;
+        }
+
+        watch.units.push_back(this);
         if (watch.timer != nullptr)
             return;
-        // 50 ms keeps a lookahead change's compensation close behind the change; the tolerance lets the system
-        // coalesce the wake-ups with others.
+        // 50 ms keeps a lookahead change's compensation close behind the change, and an open editor asks for what
+        // concerns it more often than that ('DPFt'); the tolerance lets the system coalesce the wake-ups with others.
         constexpr CFTimeInterval kInterval = 0.05;
         watch.timer = CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + kInterval, kInterval,
-                                           0, 0, latencyTimerCallback, nullptr);
+                                           0, 0, listenerTimerCallback, nullptr);
         DAF_SAFE_ASSERT_RETURN(watch.timer != nullptr,);
         CFRunLoopTimerSetTolerance(watch.timer, 0.5 * kInterval);
         CFRunLoopAddTimer(CFRunLoopGetMain(), watch.timer, kCFRunLoopCommonModes);
     }
 
-    // `disposing`: the unit is going away, so it waits for its listeners to return if the main thread is calling
-    // them, unless this is the main thread.
-    void unwatchLatency(const bool disposing)
+    // Under the watch's lock.
+    void removeFromListenerWatch(ListenerWatch& watch)
     {
-        LatencyWatch& watch(latencyWatch());
-        std::unique_lock<std::mutex> guard(watch.lock);
         watch.units.erase(std::remove(watch.units.begin(), watch.units.end(), this), watch.units.end());
         if (watch.units.empty() && watch.timer != nullptr)
         {
@@ -3111,90 +3142,199 @@ private:
             CFRelease(watch.timer);
             watch.timer = nullptr;
         }
-        if (disposing && pthread_main_np() == 0)
-            watch.told.wait(guard, [&watch, this] { return watch.notifying != this; });
     }
 
-    // Under the watch's lock: a latency listener removed off the main thread may be the one the main thread is calling
-    // right now, and the host may free what it reads once the removal returns. Wait for that call to end (on the main
-    // thread it is the listener's own call, removing itself). The watch calls no listener that is not registered.
+    void setInitialized(const bool initialized)
+    {
+        ListenerWatch& watch(listenerWatch());
+        const std::lock_guard<std::mutex> guard(watch.lock);
+        fInitialized = initialized;
+        updateListenerWatch(watch);
+    }
+
+    // The unit is going away: it waits for its listeners to return if the main thread is calling them, unless this is
+    // the main thread.
+    void leaveListenerWatch()
+    {
+        ListenerWatch& watch(listenerWatch());
+        std::unique_lock<std::mutex> guard(watch.lock);
+        removeFromListenerWatch(watch);
+        if (pthread_main_np() == 0)
+            watch.told.wait(guard, [&watch, this] {
+                return ! watch.isCalling(fWatchId, [](const PropertyListener&) { return true; });
+            });
+    }
+
+    // A listener removed off the main thread may be the one the main thread is calling right now, and the host may
+    // free what it reads once the removal returns. Wait for that call to end (on the main thread it is the listener's
+    // own call, removing itself). The watch calls no listener that is not registered.
     template <class Removed>
-    void waitForRemovedLatencyListener(std::unique_lock<std::mutex>& guard, const Removed& removed)
+    void removePropertyListeners(const Removed& removed)
     {
-        if (pthread_main_np() != 0)
-            return;
-        LatencyWatch& watch(latencyWatch());
-        watch.told.wait(guard, [&watch, &removed, this] {
-            return watch.notifying != this || ! removed(watch.calling);
-        });
+        ListenerWatch& watch(listenerWatch());
+        std::unique_lock<std::mutex> guard(watch.lock);
+        fPropertyListeners.erase(std::remove_if(fPropertyListeners.begin(), fPropertyListeners.end(), removed),
+                                 fPropertyListeners.end());
+        updateListenerWatch(watch);
+        if (pthread_main_np() == 0)
+            watch.told.wait(guard, [&watch, &removed, this] { return ! watch.isCalling(fWatchId, removed); });
     }
 
-    // Main thread: one pass over the units watched now, each told at most once, so a latency that moves on every
-    // block cannot hold the main run loop.
-    static void latencyTimerCallback(CFRunLoopTimerRef, void*)
+    // Main thread: one pass over the units watched now, each told at most once of each thing, so a latency or a meter
+    // that moves on every block cannot hold the main run loop.
+    static void listenerTimerCallback(CFRunLoopTimerRef, void*)
     {
-        LatencyWatch& watch(latencyWatch());
+        ListenerWatch& watch(listenerWatch());
         std::vector<PluginAU*> pass;
         {
             const std::lock_guard<std::mutex> guard(watch.lock);
             pass = watch.units;
         }
         for (PluginAU* const unit : pass)
-            tellLatencyListeners(watch, unit);
+            tellPendingListeners(watch, unit, false);
     }
 
-    // Main thread: tells `unit`'s latency listeners, if it is still watched and its latency moved since they last
-    // heard. `unit` is not read unless it is still watched (it may have been disposed since the pass began).
-    static void tellLatencyListeners(LatencyWatch& watch, PluginAU* const unit)
+    // Main thread: tells `unit`'s listeners what waits for them, if it is still watched. `unit` is not read unless it
+    // is (it may have been disposed since the pass began, or by one of the listeners told here).
+    // With `editorsOnly` it is an editor that asks, inside a call into the unit. A host's own listener must not run
+    // there: it may dispose the unit, which waits for that call, or close the editor that is still in its idle. What
+    // is for the host stays for the watch, and the bypass parameter with it, which both have a property for.
+    static void tellPendingListeners(ListenerWatch& watch, PluginAU* const unit, const bool editorsOnly)
     {
-        static constexpr size_t kMaxListeners = 16;
-        PropertyListener listeners[kMaxListeners];
-        size_t count = 0;
+        uint64_t id;
+        bool renderFailed;
+        std::vector<uint32_t> parameters;
+        uint32_t bypassParameterIndex;
+       #if DAF_PLUGIN_WANT_LATENCY
+        bool latencyMoved;
+       #endif
         {
             const std::lock_guard<std::mutex> guard(watch.lock);
-            if (std::find(watch.units.begin(), watch.units.end(), unit) == watch.units.end())
+            if (! watch.isWatched(unit))
                 return;
+            id = unit->fWatchId;
+           #if DAF_PLUGIN_WANT_LATENCY
+            // told while the unit is initialized: a move still pending when it is uninitialized waits for the next
+            // Initialize, which may move it again
             const uint32_t latency = unit->fRenderedLatency.load(std::memory_order_relaxed);
-            if (latency == unit->fNotifiedLatency)
-                return;
-            unit->fNotifiedLatency = latency;
-            for (size_t i = 0; i < unit->fPropertyListeners.size() && count < kMaxListeners; ++i)
-                if (unit->fPropertyListeners[i].prop == kAudioUnitProperty_Latency)
-                    listeners[count++] = unit->fPropertyListeners[i];
+            latencyMoved = ! editorsOnly && unit->fInitialized && latency != unit->fNotifiedLatency;
+            if (latencyMoved)
+                unit->fNotifiedLatency = latency;
+           #endif
+            renderFailed = ! editorsOnly && unit->fHasPendingRenderError.exchange(false, std::memory_order_acquire);
+            bypassParameterIndex = unit->fBypassParameterIndex;
+            if (unit->fHasPendingParameters.exchange(false, std::memory_order_acquire))
+                for (uint32_t i = 0; i < unit->fParameterCount; ++i)
+                {
+                    if (editorsOnly && i == bypassParameterIndex)
+                    {
+                        if (unit->fPendingParameters[i].load(std::memory_order_relaxed))
+                            unit->fHasPendingParameters.store(true, std::memory_order_release);
+                    }
+                    else if (unit->fPendingParameters[i].exchange(false, std::memory_order_acquire))
+                    {
+                        parameters.push_back(i);
+                    }
+                }
         }
-        for (size_t i = 0; i < count; ++i)
+
+       #if DAF_PLUGIN_WANT_LATENCY
+        if (latencyMoved && ! tellListeners(watch, unit, id, kAudioUnitProperty_Latency, 0))
+            return;
+       #endif
+        if (renderFailed && ! tellListeners(watch, unit, id, kAudioUnitProperty_LastRenderError, 0))
+            return;
+        for (const uint32_t index : parameters)
         {
-            const PropertyListener& listener(listeners[i]);
+            if (! tellListeners(watch, unit, id, 'DPFp', index))
+                return;
+            if (index == bypassParameterIndex && ! tellListeners(watch, unit, id, kAudioUnitProperty_BypassEffect, 0))
+                return;
+        }
+    }
+
+    // Under the watch's lock.
+    bool isRegistered(const PropertyListener& listener) const
+    {
+        return std::any_of(fPropertyListeners.begin(), fPropertyListeners.end(), [&listener](const PropertyListener& pl) {
+            return pl.prop == listener.prop && pl.proc == listener.proc && pl.userData == listener.userData;
+        });
+    }
+
+    // Main thread: tells the listeners of `unit`, which has this id, of `prop` (global scope). False once the unit is no
+    // longer watched.
+    static bool tellListeners(ListenerWatch& watch, PluginAU* const unit, const uint64_t id,
+                              const AudioUnitPropertyID prop, const AudioUnitElement elem)
+    {
+        PropertyListeners listeners;
+        {
+            const std::lock_guard<std::mutex> guard(watch.lock);
+            if (! watch.isWatched(unit, id))
+                return false;
+            for (const PropertyListener& listener : unit->fPropertyListeners)
+                if (listener.prop == prop)
+                    listeners.push_back(listener);
+        }
+        for (const PropertyListener& listener : listeners)
+        {
             AudioUnit component;
             {
                 // Each call checks again, under the lock, that the unit is watched and the listener registered: an
                 // earlier listener may have disposed the unit or removed this one, and a host thread may have
                 // removed it, and then freed what it reads, since the copy was taken.
                 const std::lock_guard<std::mutex> guard(watch.lock);
-                if (std::find(watch.units.begin(), watch.units.end(), unit) == watch.units.end())
-                    return;
-                bool registered = false;
-                for (size_t j = 0; j < unit->fPropertyListeners.size() && ! registered; ++j)
-                    registered = unit->fPropertyListeners[j].prop == listener.prop
-                        && unit->fPropertyListeners[j].proc == listener.proc
-                        && unit->fPropertyListeners[j].userData == listener.userData;
-                if (! registered)
+                if (! watch.isWatched(unit, id))
+                    return false;
+                if (! unit->isRegistered(listener))
                     continue;
                 component = unit->fComponent;
-                watch.notifying = unit;
-                watch.calling = listener;
+                const typename ListenerWatch::Call call = { id, listener };
+                watch.calls.push_back(call);
             }
-            listener.proc(listener.userData, component, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0);
+            listener.proc(listener.userData, component, prop, kAudioUnitScope_Global, elem);
             {
                 const std::lock_guard<std::mutex> guard(watch.lock);
-                watch.notifying = nullptr;
+                watch.calls.pop_back();
             }
             watch.told.notify_all();
         }
+        return true;
     }
-   #endif
 
-    void notifyPropertyListeners(const AudioUnitPropertyID prop, const AudioUnitScope scope, const AudioUnitElement elem)
+    // A parameter has a new value: tells the editors ('DPFp') and, for the bypass parameter, the host's listeners of
+    // that property. At once on the main thread; from any other, render's included, when the watch next runs.
+    void notifyParameterListeners(const uint32_t index)
+    {
+        if (pthread_main_np() == 0)
+        {
+            leaveForParameterListeners(index);
+            return;
+        }
+        if (notifyPropertyListeners('DPFp', kAudioUnitScope_Global, index) && fBypassParameterIndex == index)
+            notifyPropertyListeners(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
+    }
+
+    void leaveForParameterListeners(const uint32_t index) noexcept
+    {
+        fPendingParameters[index].store(true, std::memory_order_release);
+        fHasPendingParameters.store(true, std::memory_order_release);
+    }
+
+    void sendParameterEvent(const AudioUnitEventType type, const uint32_t index)
+    {
+        AudioUnitEvent event;
+        std::memset(&event, 0, sizeof(event));
+        event.mEventType                        = type;
+        event.mArgument.mParameter.mAudioUnit   = fComponent;
+        event.mArgument.mParameter.mParameterID = index;
+        event.mArgument.mParameter.mScope       = kAudioUnitScope_Global;
+        AUEventListenerNotify(NULL, NULL, &event);
+    }
+
+    // Tells the listeners of `prop` at once, on the calling thread. False if the unit is not to be read any more: one of
+    // the listeners may have disposed it. (The watch also counts an uninitialized unit without listeners as gone, and
+    // then there is nobody left to tell.)
+    bool notifyPropertyListeners(const AudioUnitPropertyID prop, const AudioUnitScope scope, const AudioUnitElement elem)
     {
         // Inside a guarded property set, on its thread: queued, and told once its reconfiguration is over.
         if (fNotificationQueueOwner.load(std::memory_order_relaxed) == currentThreadId())
@@ -3202,23 +3342,40 @@ private:
             for (uint32_t i = 0; i < fQueuedNotificationCount; ++i)
                 if (fQueuedNotifications[i].prop == prop && fQueuedNotifications[i].scope == scope
                     && fQueuedNotifications[i].element == elem)
-                    return;
-            DAF_SAFE_ASSERT_RETURN(fQueuedNotificationCount < kMaxQueuedNotifications,);
+                    return true;
+            DAF_SAFE_ASSERT_RETURN(fQueuedNotificationCount < kMaxQueuedNotifications, true);
             const QueuedNotification notification = { prop, scope, elem };
             fQueuedNotifications[fQueuedNotificationCount++] = notification;
-            return;
+            return true;
         }
 
-        // The listeners to tell are copied out first: one may add or remove a listener, or dispose the unit.
-        static constexpr size_t kMaxListeners = 64;
-        PropertyListener listeners[kMaxListeners];
-        size_t count = 0;
-        for (size_t i = 0; i < fPropertyListeners.size() && count < kMaxListeners; ++i)
-            if (fPropertyListeners[i].prop == prop)
-                listeners[count++] = fPropertyListeners[i];
+        // The listeners to tell are copied out first: one may add or remove a listener, or dispose the unit. Each call
+        // checks again that the unit is there and the listener registered, for the same reason. What the watch does
+        // beyond that, making a removal on another thread wait for the call, is not done here: a host may set a
+        // property while it holds a lock that the remover has to take (see ListenerWatch).
+        ListenerWatch& watch(listenerWatch());
+        PropertyListeners listeners;
+        {
+            const std::lock_guard<std::mutex> guard(watch.lock);
+            for (const PropertyListener& listener : fPropertyListeners)
+                if (listener.prop == prop)
+                    listeners.push_back(listener);
+        }
         const AudioUnit component = fComponent;
-        for (size_t i = 0; i < count; ++i)
-            listeners[i].proc(listeners[i].userData, component, prop, scope, elem);
+        const uint64_t id = fWatchId;
+        for (const PropertyListener& listener : listeners)
+        {
+            {
+                const std::lock_guard<std::mutex> guard(watch.lock);
+                if (! watch.isWatched(this, id))
+                    return false;
+                if (! isRegistered(listener))
+                    continue;
+            }
+            listener.proc(listener.userData, component, prop, scope, elem);
+        }
+        const std::lock_guard<std::mutex> guard(watch.lock);
+        return watch.isWatched(this, id);
     }
 
     void notifyRenderListeners(AudioUnitRenderActionFlags* const ioActionFlags,
@@ -3366,38 +3523,27 @@ private:
         (void)inTimeStamp;
        #endif
 
-        float value;
-        AudioUnitEvent event;
-        std::memset(&event, 0, sizeof(event));
-        event.mEventType                      = kAudioUnitEvent_ParameterValueChange;
-        event.mArgument.mParameter.mAudioUnit = fComponent;
-        event.mArgument.mParameter.mScope     = kAudioUnitScope_Global;
-
         // Parameter hints are fixed at construction. Only poll the parameters
         // that can publish a value from the render callback.
         for (const uint32_t i : fOutputOrTriggerIndices)
         {
-            value = fPlugin.getParameterValue(i);
+            const float value = fPlugin.getParameterValue(i);
 
-            if (d_isEqual(fLastParameterValues[i], value))
+            if (d_isEqual(fLastParameterValues[i].load(std::memory_order_relaxed), value))
                 continue;
 
             fLastParameterValues[i] = value;
-
-            // TODO flag param only, notify listeners later on bg thread (sem_post etc)
-            event.mArgument.mParameter.mParameterID = i;
-            AUEventListenerNotify(NULL, NULL, &event);
-            notifyPropertyListeners('DPFp', kAudioUnitScope_Global, i);
+            sendParameterEvent(kAudioUnitEvent_ParameterValueChange, i);
+            leaveForParameterListeners(i);
         }
     }
 
+    // The first error since the host last read the property, from render.
     void setLastRenderError(const OSStatus err)
     {
-        if (fLastRenderError != noErr)
-            return;
-
-        fLastRenderError = err;
-        notifyPropertyListeners(kAudioUnitProperty_LastRenderError, kAudioUnitScope_Global, 0);
+        OSStatus none = noErr;
+        if (fLastRenderError.compare_exchange_strong(none, err, std::memory_order_relaxed))
+            fHasPendingRenderError.store(true, std::memory_order_release);
     }
 
     // ----------------------------------------------------------------------------------------------------------------
@@ -3453,6 +3599,168 @@ private:
 
     // ----------------------------------------------------------------------------------------------------------------
 
+    // What a host shows behind the parameter's value: the standard unit its text names, else one of that name.
+    static void setParameterUnit(AudioUnitParameterInfo& info, const String& unit)
+    {
+        static constexpr const struct { const char* text; AudioUnitParameterUnit unit; } kStandardUnits[] = {
+            { "db",  kAudioUnitParameterUnit_Decibels },
+            { "hz",  kAudioUnitParameterUnit_Hertz },
+            { "ms",  kAudioUnitParameterUnit_Milliseconds },
+            { "s",   kAudioUnitParameterUnit_Seconds },
+            { "%",   kAudioUnitParameterUnit_Percent },
+            { "bpm", kAudioUnitParameterUnit_BPM },
+        };
+
+        info.unit = kAudioUnitParameterUnit_Generic;
+
+        if (unit.isEmpty())
+            return;
+
+        String lowerUnit(unit);
+        lowerUnit.toLower();
+
+        for (const auto& standard : kStandardUnits)
+        {
+            if (lowerUnit != standard.text)
+                continue;
+            info.unit = standard.unit;
+            return;
+        }
+
+        // the host releases it as it does the parameter's name (kAudioUnitParameterFlag_CFNameRelease)
+        info.unitName = CFStringCreateWithCString(nullptr, unit, kCFStringEncodingUTF8);
+        if (info.unitName != nullptr)
+            info.unit = kAudioUnitParameterUnit_CustomUnit;
+    }
+
+    // The text the plugin has for a value of a parameter whose values have strings
+    // (kAudioUnitParameterFlag_ValuesHaveStrings): its own text, or the value's label. A value between the labels has
+    // none, and is a number with the parameter's unit. False for any other parameter: the host shows its numbers.
+    bool getParameterStringForValue(const uint32_t index, float value, char* const text, const uint32_t size) const
+    {
+        if (fPlugin.hasCustomParameterText(index))
+            return fPlugin.getParameterValueText(index, value, text, size);
+        if (fPlugin.getParameterEnumValues(index).count == 0)
+            return false;
+
+        const ParameterRanges& ranges(fPlugin.getParameterRanges(index));
+        const uint32_t hints = fPlugin.getParameterHints(index);
+        if (hints & kParameterIsBoolean)
+            value = value > ranges.min + (ranges.max - ranges.min) * 0.5f ? ranges.max : ranges.min;
+        else if (hints & kParameterIsInteger)
+            value = std::round(value);
+
+        if (const char* const label = fPlugin.getParameterValueLabel(index, value))
+        {
+            d_strncpy(text, label, size);
+            return true;
+        }
+        snprintf_param_value(text, value, ranges.min, ranges.max, size);
+        append_param_unit(text, fPlugin.getParameterUnit(index), size);
+        return true;
+    }
+
+    // Whether every step of an integer parameter has a label: kAudioUnitProperty_ParameterValueStrings names them all.
+    bool hasParameterValueStrings(const uint32_t index) const noexcept
+    {
+        if ((fPlugin.getParameterHints(index) & (kParameterIsInteger | kParameterIsBoolean)) != kParameterIsInteger)
+            return false;
+
+        const ParameterRanges& ranges(fPlugin.getParameterRanges(index));
+        const uint32_t labels = fPlugin.getParameterEnumValues(index).count;
+        if (labels == 0 || d_isNotEqual(ranges.max - ranges.min, static_cast<float>(labels - 1)))
+            return false;
+
+        for (uint32_t i = 0; i < labels; ++i)
+            if (fPlugin.getParameterValueLabel(index, ranges.min + static_cast<float>(i)) == nullptr)
+                return false;
+
+        return true;
+    }
+
+    CFArrayRef createParameterValueStrings(const uint32_t index) const
+    {
+        const float min = fPlugin.getParameterRanges(index).min;
+        const uint32_t labels = fPlugin.getParameterEnumValues(index).count;
+        const CFMutableArrayRef strings = CFArrayCreateMutable(nullptr, labels, &kCFTypeArrayCallBacks);
+
+        for (uint32_t i = 0; i < labels && strings != nullptr; ++i)
+        {
+            const char* const label = fPlugin.getParameterValueLabel(index, min + static_cast<float>(i));
+            const CFStringRef string = CFStringCreateWithCString(nullptr, label, kCFStringEncodingUTF8);
+            // a label that is not UTF-8 still takes its place, which stands for the value
+            CFArrayAppendValue(strings, string != nullptr ? string : CFSTR("?"));
+            if (string != nullptr)
+                CFRelease(string);
+        }
+
+        return strings;
+    }
+
+    // The preset that the unit has: one of the factory's, or with a negative number one of the user's or none. `name` is
+    // of any type, as the host or a restored state has it, or null for none.
+    // Number and name go together, and under a lock: a host may restore a state on one thread and read the preset on
+    // another, to show its name.
+    void setPresentPreset(const SInt32 number, const CFTypeRef name)
+    {
+        AUPreset preset;
+        preset.presetNumber = number;
+        preset.presetName = name != nullptr && CFGetTypeID(name) == CFStringGetTypeID()
+                          ? static_cast<CFStringRef>(CFRetain(name)) : CFSTR("");
+        {
+            const std::lock_guard<std::mutex> guard(fPresentPresetLock);
+            std::swap(fPresentPreset, preset);
+        }
+        CFRelease(preset.presetName);
+    }
+
+    // The caller releases the name.
+    AUPreset copyPresentPreset() const
+    {
+        const std::lock_guard<std::mutex> guard(fPresentPresetLock);
+        CFRetain(fPresentPreset.presetName);
+        return fPresentPreset;
+    }
+
+   #if DAF_PLUGIN_WANT_PROGRAMS
+    bool hasFactoryPreset() const
+    {
+        const std::lock_guard<std::mutex> guard(fPresentPresetLock);
+        return fPresentPreset.presetNumber >= 0;
+    }
+
+    // The factory preset that a state was saved with, negative for none. Restored data is not trusted input and the
+    // number indexes fFactoryPresetsData, so one that this build does not have is none as well.
+    SInt32 getStateProgram(const CFDictionaryRef data) const
+    {
+        const CFTypeRef programRef = CFDictionaryGetValue(data, CFSTR("program"));
+        SInt32 program = -1;
+        if (programRef != nullptr && CFGetTypeID(programRef) == CFNumberGetTypeID()
+            && CFNumberGetValue(static_cast<CFNumberRef>(programRef), kCFNumberSInt32Type, &program)
+            && program >= 0 && static_cast<uint32_t>(program) < fProgramCount)
+            return program;
+        return -1;
+    }
+   #endif
+
+    // The name that a state has for a preset of the user's. One saved with a factory preset in the unit has that preset's
+    // name, whatever was edited since: it is no name for what the user made of it, unless the host has put another there.
+    CFTypeRef getUserPresetName(const CFDictionaryRef clsInfo, const CFDictionaryRef data) const
+    {
+        const CFTypeRef name = CFDictionaryGetValue(clsInfo, CFSTR(kAUPresetNameKey));
+
+       #if DAF_PLUGIN_WANT_PROGRAMS
+        const SInt32 program = getStateProgram(data);
+        if (name != nullptr && program >= 0 && CFEqual(name, fFactoryPresetsData[program].presetName))
+            return nullptr;
+       #else
+        // unused
+        (void)data;
+       #endif
+
+        return name;
+    }
+
     CFMutableDictionaryRef retrieveClassInfo()
     {
         CFMutableDictionaryRef clsInfo = CFDictionaryCreateMutable(nullptr,
@@ -3489,16 +3797,9 @@ private:
             CFRelease(num);
         }
 
-       #if DAF_PLUGIN_WANT_PROGRAMS
-        if (fCurrentProgram >= 0)
-        {
-            CFDictionarySetValue(clsInfo, CFSTR(kAUPresetNameKey), fFactoryPresetsData[fCurrentProgram].presetName);
-        }
-        else
-       #endif
-        {
-            CFDictionarySetValue(clsInfo, CFSTR(kAUPresetNameKey), fUserPresetData.presetName);
-        }
+        const AUPreset preset = copyPresentPreset();
+        CFDictionarySetValue(clsInfo, CFSTR(kAUPresetNameKey), preset.presetName);
+        CFRelease(preset.presetName);
 
         if (const CFMutableDictionaryRef data = CFDictionaryCreateMutable(nullptr,
                                                                           0,
@@ -3506,7 +3807,7 @@ private:
                                                                           &kCFTypeDictionaryValueCallBacks))
         {
            #if DAF_PLUGIN_WANT_PROGRAMS
-            const SInt32 program = fCurrentProgram;
+            const SInt32 program = preset.presetNumber;
             if (const CFNumberRef programRef = CFNumberCreate(nullptr, kCFNumberSInt32Type, &program))
             {
                CFDictionarySetValue(data, CFSTR("program"), programRef);
@@ -3673,31 +3974,27 @@ private:
        #endif
 
        #if DAF_PLUGIN_WANT_PROGRAMS
-        CFNumberRef programRef = nullptr;
-        if (!parameterSnapshot && CFDictionaryGetValueIfPresent(data, CFSTR("program"), reinterpret_cast<const void**>(&programRef))
-            && CFGetTypeID(programRef) == CFNumberGetTypeID())
+        const SInt32 program = parameterSnapshot ? -1 : getStateProgram(data);
+        if (program >= 0)
         {
-            SInt32 program = -1;
-            // ignore a program that this build does not have, restored data is not trusted input and
-            // fCurrentProgram indexes fFactoryPresetsData; negative means user preset, which is fine
-            if (CFNumberGetValue(programRef, kCFNumberSInt32Type, &program)
-                && program < static_cast<SInt32>(fProgramCount))
-            {
-                fCurrentProgram = program;
-
-                if (program >= 0)
-                {
-                    fLastFactoryProgram = program;
-                    fPlugin.loadProgram(fLastFactoryProgram);
-                    for (uint32_t i=0; i<fParameterCount; ++i)
-                        fLastParameterValues[i] = fPlugin.getParameterValue(i);
-                    notifyPropertyListeners('DPFo', kAudioUnitScope_Global, 0);
-                }
-
-                notifyPropertyListeners(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
-            }
+            setPresentPreset(program, fFactoryPresetsData[program].presetName);
+            fLastFactoryProgram = program;
+            fPlugin.loadProgram(fLastFactoryProgram);
+            for (uint32_t i=0; i<fParameterCount; ++i)
+                fLastParameterValues[i] = fPlugin.getParameterValue(i);
+            notifyPropertyListeners('DPFo', kAudioUnitScope_Global, 0);
         }
+        else
        #endif
+        {
+            // the user's, unless a parameter snapshot turns out to be one of the factory's
+            setPresentPreset(-1, getUserPresetName(clsInfo, data));
+        }
+
+        // Also for a state without a program, which has a name all the same. With programs, syncParameterSnapshot()
+        // below tells of the preset that a parameter snapshot is.
+        if (! DAF_PLUGIN_WANT_PROGRAMS || ! parameterSnapshot)
+            notifyPropertyListeners(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
 
        #if DAF_PLUGIN_WANT_STATE
         for (const auto& item : pendingStates)
@@ -3728,10 +4025,7 @@ private:
             {
                 fLastParameterValues[index] = value;
                 fPlugin.setParameterValue(index, value);
-                notifyPropertyListeners('DPFp', kAudioUnitScope_Global, index);
-
-                if (fBypassParameterIndex == index)
-                    notifyPropertyListeners(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
+                notifyParameterListeners(index);
             };
            #if DAF_PLUGIN_DEFAULT_MISSING_PARAMETERS_ON_RESTORE
             std::vector<bool> restoredParameters(fParameterCount, false);
@@ -3818,16 +4112,9 @@ private:
    #if DAF_PLUGIN_WANT_PARAMETER_VALUE_CHANGE_REQUEST
     bool requestParameterValueChange(const uint32_t index, const float value)
     {
-        AudioUnitEvent event;
-        std::memset(&event, 0, sizeof(event));
-        event.mEventType                        = kAudioUnitEvent_ParameterValueChange;
-        event.mArgument.mParameter.mAudioUnit   = fComponent;
-        event.mArgument.mParameter.mParameterID = index;
-        event.mArgument.mParameter.mScope       = kAudioUnitScope_Global;
-
         fLastParameterValues[index] = value;
-        AUEventListenerNotify(NULL, NULL, &event);
-        notifyPropertyListeners('DPFp', kAudioUnitScope_Global, index);
+        sendParameterEvent(kAudioUnitEvent_ParameterValueChange, index);
+        notifyParameterListeners(index);
         return true;
     }
 
@@ -3841,32 +4128,22 @@ private:
     void syncParameterSnapshot()
     {
        #if DAF_PLUGIN_WANT_PROGRAMS
+        // The program these values are, or a preset of the user's own: the unit no longer has the factory's it had.
         const int32_t program = fPlugin.getCurrentProgram();
-        if (program >= 0 && static_cast<uint32_t>(program) < fPlugin.getProgramCount())
-        {
-            fCurrentProgram = program;
-            notifyPropertyListeners(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
-        }
+        if (program >= 0 && static_cast<uint32_t>(program) < fProgramCount)
+            setPresentPreset(program, fFactoryPresetsData[program].presetName);
+        else if (hasFactoryPreset())
+            setPresentPreset(-1, nullptr);
+        notifyPropertyListeners(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
        #endif
         for (uint32_t i=0; i<fParameterCount; ++i)
         {
             if (fPlugin.isParameterOutputOrTrigger(i))
                 continue;
 
-            const float value = fPlugin.getParameterValue(i);
-            fLastParameterValues[i] = value;
-
-            AudioUnitEvent event;
-            std::memset(&event, 0, sizeof(event));
-            event.mEventType                        = kAudioUnitEvent_ParameterValueChange;
-            event.mArgument.mParameter.mAudioUnit   = fComponent;
-            event.mArgument.mParameter.mParameterID = i;
-            event.mArgument.mParameter.mScope       = kAudioUnitScope_Global;
-            AUEventListenerNotify(NULL, NULL, &event);
-            notifyPropertyListeners('DPFp', kAudioUnitScope_Global, i);
-
-            if (fBypassParameterIndex == i)
-                notifyPropertyListeners(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
+            fLastParameterValues[i] = fPlugin.getParameterValue(i);
+            sendParameterEvent(kAudioUnitEvent_ParameterValueChange, i);
+            notifyParameterListeners(i);
         }
     }
 

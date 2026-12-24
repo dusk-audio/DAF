@@ -142,17 +142,18 @@ jobs:
         make -C tests ../build/tests/FileDrop ../build/tests/FileDropCocoa USE_WEB_VIEW=false -j5
         ./build/tests/FileDrop
         ./build/tests/FileDropCocoa
-    - name: AU wrapper, sidechain-on-mono-main, latency-notification, reconfiguration-while-rendering, host-reset, MIDI and missing-parameter restore regressions
+    - name: AU wrapper, sidechain-on-mono-main, latency- and parameter-notification, reconfiguration-while-rendering, host-reset, MIDI, missing-parameter restore and host text regressions
       if: ${{ runner.os == 'macOS' }}
       env:
         CFLAGS: -Werror
         CXXFLAGS: -Werror
       run: |
-        make -C tests ../build/tests/AUWrapper ../build/tests/AUSidechainLayout ../build/tests/AULatency ../build/tests/AULatencyWatch ../build/tests/AUIoRender ../build/tests/AUMidiSilent ../build/tests/AUMidiOnly ../build/tests/AUReset ../build/tests/AUMidiOffsets ../build/tests/AUMidiOutput ../build/tests/AUSilentOutput ../build/tests/AUSysEx ../build/tests/AUSysExEffect ../build/tests/AUMidiInputQueue ../build/tests/AUMidiPacketList ../build/tests/AUMissingParameters ../build/tests/AUMissingParametersLegacy USE_WEB_VIEW=false -j5
+        make -C tests ../build/tests/AUWrapper ../build/tests/AUSidechainLayout ../build/tests/AULatency ../build/tests/AULatencyWatch ../build/tests/AUNotifications ../build/tests/AUIoRender ../build/tests/AUMidiSilent ../build/tests/AUMidiOnly ../build/tests/AUReset ../build/tests/AUMidiOffsets ../build/tests/AUMidiOutput ../build/tests/AUSilentOutput ../build/tests/AUSysEx ../build/tests/AUSysExEffect ../build/tests/AUMidiInputQueue ../build/tests/AUMidiPacketList ../build/tests/AUMissingParameters ../build/tests/AUMissingParametersLegacy ../build/tests/AUHostText ../build/tests/CLAPHostText ../build/tests/VST3HostText ../build/tests/VST3ControllerChanges USE_WEB_VIEW=false -j5
         ./build/tests/AUWrapper
         ./build/tests/AUSidechainLayout
         ./build/tests/AULatency
         ./build/tests/AULatencyWatch
+        ./build/tests/AUNotifications
         ./build/tests/AUIoRender
         ./build/tests/AUMidiSilent
         ./build/tests/AUMidiOnly
@@ -166,6 +167,11 @@ jobs:
         ./build/tests/AUMidiPacketList
         ./build/tests/AUMissingParameters
         ./build/tests/AUMissingParametersLegacy
+        # the last three run on Linux too, but only here are locales without a decimal point sure to be installed
+        ./build/tests/AUHostText
+        ./build/tests/CLAPHostText
+        ./build/tests/VST3HostText
+        ./build/tests/VST3ControllerChanges
     # The MIDI output list fills a fixed buffer to its last byte, and a sysex whose host buffer is freed once the call
     # returns must never be read again: a packet placed past the list's end or a sysex read from the freed buffer
     # passes the tests above and is a memory error here.
@@ -186,21 +192,24 @@ jobs:
         ./build/tests/AUSysExEffect
         ./build/tests/AUMidiInputQueue
         ./build/tests/AUMidiPacketList
-    # A latency watch that reads a disposed unit passes the tests above and is a use after free here.
-    - name: AU latency watch under AddressSanitizer
+    # A listener watch that reads a disposed unit, or tells a listener the host has removed, can pass the tests above
+    # and is a use after free here.
+    - name: AU latency watch and notifications under AddressSanitizer
       if: ${{ runner.os == 'macOS' }}
       env:
         CFLAGS: -Werror -fsanitize=address -fno-omit-frame-pointer
         CXXFLAGS: -Werror -fsanitize=address -fno-omit-frame-pointer
         LDFLAGS: -fsanitize=address
       run: |
-        rm -f build/tests/AULatency build/tests/AULatency.cpp.o build/tests/AULatencyWatch build/tests/AULatencyWatch.cpp.o
-        make -C tests ../build/tests/AULatency ../build/tests/AULatencyWatch USE_WEB_VIEW=false -j5
+        for test in AULatency AULatencyWatch AUNotifications; do rm -f build/tests/$test build/tests/$test.cpp.o; done
+        make -C tests ../build/tests/AULatency ../build/tests/AULatencyWatch ../build/tests/AUNotifications USE_WEB_VIEW=false -j5
         ./build/tests/AULatency
         ./build/tests/AULatencyWatch
+        ./build/tests/AUNotifications
     # A host keeping an AU's view past its unit, on a real bundle loaded by its path. USE_WEB_VIEW=true matches the DGL
-    # library the first step built, which the bundle links. A failure's last lines also go into an annotation, which the
-    # run's summary shows without the log.
+    # library the first step built, which the bundle links. Scenario 11 runs again with guard malloc: letting go of the
+    # lock in a freed link is only seen there. A failure's last lines also go into an annotation, which the run's summary
+    # shows without the log.
     - name: AU view outliving its unit
       if: ${{ runner.os == 'macOS' }}
       env:
@@ -211,6 +220,8 @@ jobs:
         make -C tests ../build/tests/AUViewDispose USE_WEB_VIEW=false -j5
         status=0
         ./build/tests/AUViewDispose bin/d_au_view_test.component > build/tests/AUViewDispose.log 2>&1 || status=$?
+        [ "$status" -ne 0 ] || DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib ./build/tests/AUViewDispose \
+          bin/d_au_view_test.component 11 >> build/tests/AUViewDispose.log 2>&1 || status=$?
         cat build/tests/AUViewDispose.log
         if [ "$status" -ne 0 ]; then
           message=$(grep -v 'TODO Lookup' build/tests/AUViewDispose.log | tail -n 3 | tr '\n' ' ')

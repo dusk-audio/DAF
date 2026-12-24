@@ -24,6 +24,7 @@
 #include "DafPluginInternal.hpp"
 #include "DafPluginStateParser.hpp"
 #include "DafPluginStateUpdates.hpp"
+#include "extra/Mutex.hpp"
 #include "extra/ScopedPointer.hpp"
 
 #ifndef DAF_PLUGIN_CLAP_ID
@@ -37,7 +38,6 @@
 
 #if DAF_PLUGIN_HAS_UI
 # include "DafUIInternal.hpp"
-# include "../extra/Mutex.hpp"
 #endif
 
 #if DAF_PLUGIN_HAS_UI && DAF_PLUGIN_WANT_MIDI_INPUT
@@ -1793,14 +1793,7 @@ public:
 
         // CLAP has no unit field, so the text carries it. Custom text (returned
         // above) already does.
-        const String& unit(fPlugin.getParameterUnit(param_id));
-        const size_t used = std::strlen(display);
-        if (unit.isNotEmpty() && used + 1 + unit.length() < size)
-        {
-            display[used] = ' ';
-            std::memcpy(display + used + 1, unit.buffer(), unit.length() + 1);
-        }
-
+        append_param_unit(display, fPlugin.getParameterUnit(param_id), size);
         return true;
     }
 
@@ -1815,23 +1808,8 @@ public:
             *value = parsed;
             return true;
         }
-        const bool isInteger = fPlugin.isParameterInteger(param_id);
-
-        for (uint32_t i=0; i < enumValues.count; ++i)
-        {
-            if (std::strcmp(display, enumValues.values[i].label) == 0)
-            {
-                *value = enumValues.values[i].value;
-                return true;
-            }
-        }
-
-        if (isInteger)
-            *value = std::atoi(display);
-        else
-            *value = std::atof(display);
-
-        return true;
+        return parse_param_value(display, enumValues, fPlugin.getParameterRanges(param_id),
+                                 fPlugin.isParameterInteger(param_id), *value);
     }
 
     void flushParameters(const clap_input_events_t* const in,
@@ -3809,8 +3787,18 @@ static const clap_plugin_factory_t clap_plugin_factory = {
 // --------------------------------------------------------------------------------------------------------------------
 // plugin entry
 
+// Several loaders in one process may init the entry, a host and a plugin that hosts plugins for example: what the
+// first init sets up stays until the last matching deinit (see clap/entry.h).
+static Mutex sEntryMutex;
+static uint32_t sEntryCount = 0;
+
 static bool CLAP_ABI clap_plugin_entry_init(const char* const plugin_path)
 {
+    const MutexLocker cml(sEntryMutex);
+
+    if (sEntryCount++ != 0)
+        return true;
+
     static String bundlePath;
     bundlePath = plugin_path;
 
@@ -3869,7 +3857,10 @@ static bool CLAP_ABI clap_plugin_entry_init(const char* const plugin_path)
 
 static void CLAP_ABI clap_plugin_entry_deinit(void)
 {
-    sPlugin = nullptr;
+    const MutexLocker cml(sEntryMutex);
+
+    if (sEntryCount != 0 && --sEntryCount == 0)
+        sPlugin = nullptr;
 }
 
 static const void* CLAP_ABI clap_plugin_entry_get_factory(const char* const factory_id)

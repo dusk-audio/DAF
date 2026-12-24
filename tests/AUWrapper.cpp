@@ -18,6 +18,8 @@
 // must report failure before touching state; valid optional recalls still work.
 // A reset deactivates and activates a plugin without DAF_PLUGIN_WANT_RESET or a reset designation.
 // Latency is answered (as none) for a plugin without DAF_PLUGIN_WANT_LATENCY.
+// A plugin without programs has the preset that a restored state names, and tells the host (AUNotifications covers a
+// plugin with programs).
 #define DAF_PLUGIN_TARGET_AU
 #define DAF_TEST_NO_DGL
 #include "tests.hpp"
@@ -60,6 +62,21 @@ OSStatus load(AudioUnit unit, CFDictionaryRef root)
 {
     CFPropertyListRef object = root;
     return AudioUnitSetProperty(unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &object, sizeof(object));
+}
+void countPresetCalls(void* const calls, AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement)
+{
+    ++*static_cast<int*>(calls);
+}
+bool hasPreset(AudioUnit unit, const CFStringRef name)
+{
+    AUPreset preset = {0, nullptr};
+    UInt32 size = sizeof(preset);
+    if (AudioUnitGetProperty(unit, kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, &preset, &size) != noErr
+        || preset.presetName == nullptr)
+        return false;
+    const bool same = preset.presetNumber < 0 && CFEqual(preset.presetName, name);
+    CFRelease(preset.presetName);
+    return same;
 }
 float value(AudioUnit unit)
 {
@@ -153,7 +170,17 @@ int main()
     edit(valid); CFDictionaryRemoveValue(data(valid), CFSTR("states"));
     DAF_ASSERT_EQUAL(load(optional, valid), noErr, "omitted optional state must retain its existing restore policy");
     DAF_ASSERT_EQUAL(value(optional), 9, "optional-state parameter-only recall must still apply");
+    CFRelease(valid);
+
+    int presetCalls = 0;
+    DAF_ASSERT_EQUAL(AudioUnitAddPropertyListener(optional, kAudioUnitProperty_PresentPreset, countPresetCalls, &presetCalls),
+                     noErr, "a preset listener must register");
+    valid = copy(static_cast<CFDictionaryRef>(saved));
+    CFDictionarySetValue(valid, CFSTR(kAUPresetNameKey), CFSTR("Kept"));
+    DAF_ASSERT_EQUAL(load(optional, valid), noErr, "a named state must restore");
     CFRelease(valid); CFRelease(saved);
+    DAF_ASSERT_EQUAL(hasPreset(optional, CFSTR("Kept")), true, "a restored state must bring the name of its preset");
+    DAF_ASSERT_EQUAL(presetCalls, 1, "a restored state must tell the host of its preset once");
     DAF_ASSERT_EQUAL(AudioComponentInstanceDispose(optional), noErr, "optional-state AU must dispose");
 
     // Without DAF_PLUGIN_WANT_RESET or a reset designation a reset deactivates and activates the plugin, once each

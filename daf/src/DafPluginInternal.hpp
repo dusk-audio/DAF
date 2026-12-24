@@ -27,6 +27,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 
@@ -154,8 +155,14 @@ void snprintf_param_value(char* const dst, const double value, const double rang
     if (span > 0.0 && d_isFinite(span))
         decimals = std::max(decimals, std::min(9, static_cast<int>(std::ceil(-std::log10(span * 1.0e-4) - 1.0e-9))));
     std::snprintf(dst, size, "%.*f", decimals, value);
-    if (char* const point = std::strchr(dst, '.'))
+    char* const point = dst + std::strspn(dst, "-0123456789");
+    if (*point != '\0')
     {
+        // printf follows LC_NUMERIC, which a host may set to its user's language: the separator is then a comma, or one
+        // of more than one byte. The text has a point in its place.
+        const char* const fraction = point + std::strcspn(point, "0123456789");
+        *point = '.';
+        std::memmove(point + 1, fraction, std::strlen(fraction) + 1);
         char* end = point + std::strlen(point) - 1;
         while (end > point && *end == '0')
             *end-- = '\0';
@@ -164,6 +171,163 @@ void snprintf_param_value(char* const dst, const double value, const double rang
     }
     if (std::strcmp(dst, "-0") == 0)
         std::strcpy(dst, "0");
+}
+
+// Puts the unit of a parameter behind the number in `text`, if there is room for both.
+static inline
+void append_param_unit(char* const text, const String& unit, const size_t size) noexcept
+{
+    const size_t used = std::strlen(text);
+    if (unit.isEmpty() || used + 1 + unit.length() >= size)
+        return;
+    text[used] = ' ';
+    std::memcpy(text + used + 1, unit.buffer(), unit.length() + 1);
+}
+
+// The number a text starts with, behind any spaces, and the text that follows it. False when it starts with none.
+// Not strtod(), which follows LC_NUMERIC as printf does: the decimals are behind a point, a comma or the Arabic
+// separator, whichever of them the process has. As exact as strtod() for up to 15 digits.
+static inline
+bool parse_leading_number(const char* text, double& number, const char*& rest) noexcept
+{
+    const auto isDigit = [](const char c) noexcept { return c >= '0' && c <= '9'; };
+
+    while (*text == ' ' || *text == '\t')
+        ++text;
+
+    const bool negative = *text == '-';
+    if (*text == '-' || *text == '+')
+        ++text;
+
+    uint64_t digits = 0;
+    int exponent = 0;
+    bool any = false;
+    const auto readDigits = [&](const int step) noexcept {
+        for (; isDigit(*text); ++text)
+        {
+            any = true;
+            // past 18 digits a further one is too small to matter
+            if (digits < 100000000000000000ull)
+            {
+                digits = digits * 10 + static_cast<uint64_t>(*text - '0');
+                exponent -= step;
+            }
+            else
+            {
+                exponent += 1 - step;
+            }
+        }
+    };
+
+    readDigits(0);
+    const size_t separator = *text == '.' || *text == ',' ? 1 : std::strncmp(text, "\xD9\xAB", 2) == 0 ? 2 : 0;
+    if (separator != 0 && (any || isDigit(text[separator])))
+    {
+        text += separator;
+        readDigits(1);
+    }
+    if (! any)
+        return false;
+
+    if (*text == 'e' || *text == 'E')
+    {
+        const char* power = text + 1;
+        const bool down = *power == '-';
+        if (*power == '-' || *power == '+')
+            ++power;
+        if (isDigit(*power))
+        {
+            int value = 0;
+            for (; isDigit(*power); ++power)
+                value = std::min(value * 10 + (*power - '0'), 9999);
+            exponent += down ? -value : value;
+            text = power;
+        }
+    }
+
+    // a power of ten up to 10^22 is exact, and so is the quotient or the product but for its one rounding
+    double scale = 1.0;
+    for (int i = std::min(std::abs(exponent), 400); i > 0; --i)
+        scale *= 10.0;
+    number = static_cast<double>(digits);
+    if (digits != 0)
+        number = exponent < 0 ? number / scale : number * scale;
+    if (negative)
+        number = -number;
+    rest = text;
+    return d_isFinite(number);
+}
+
+// Whether a text is how a label starts, or with `whole` all of it, without regard to spaces and to the case of ASCII.
+static inline
+bool matches_param_label(const char* text, const char* label, const bool whole) noexcept
+{
+    const auto lower = [](const char c) noexcept { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 'a' - 'A') : c; };
+
+    for (;; ++text, ++label)
+    {
+        while (*text == ' ' || *text == '\t')
+            ++text;
+        while (*label == ' ' || *label == '\t')
+            ++label;
+        if (*text == '\0')
+            return ! whole || *label == '\0';
+        if (lower(*text) != lower(*label))
+            return false;
+    }
+}
+
+// The value a text typed into a host names, for a parameter without text of its own. That is the value of one of its
+// labels: to the letter, then as matches_param_label() reads it, then by the number both start with ("4" for "4:1";
+// for "10 ms" also "10" and "10 m" but not "10 s"). Failing that it is the number itself, or the end of the range it is
+// past. If the parameter takes its labelled values only, a number is a value only within the range, and only where no
+// label starts with the number of another value than its own. False when the text names no value: the host keeps the
+// one it has.
+static inline
+bool parse_param_value(const char* const text, const ParameterEnumerationValues& enumValues,
+                       const ParameterRanges& ranges, const bool isInteger, double& value) noexcept
+{
+    for (uint32_t i = 0; i < enumValues.count; ++i)
+    {
+        if (enumValues.values[i].label != text)
+            continue;
+        value = enumValues.values[i].value;
+        return true;
+    }
+    for (uint32_t i = 0; i < enumValues.count; ++i)
+    {
+        if (! matches_param_label(text, enumValues.values[i].label, true))
+            continue;
+        value = enumValues.values[i].value;
+        return true;
+    }
+
+    double number;
+    const char* unit;
+    if (! parse_leading_number(text, number, unit))
+        return false;
+
+    bool numbered = false;
+    for (uint32_t i = 0; i < enumValues.count; ++i)
+    {
+        double labelNumber;
+        const char* labelUnit;
+        if (! parse_leading_number(enumValues.values[i].label, labelNumber, labelUnit))
+            continue;
+        numbered = numbered || d_isNotEqual(static_cast<float>(labelNumber), enumValues.values[i].value);
+        if (d_isNotEqual(number, labelNumber) || ! matches_param_label(unit, labelUnit, false))
+            continue;
+        value = enumValues.values[i].value;
+        return true;
+    }
+    // compared as floats, which the parameter's own values are: 0.7 is past a range that ends at 0.7f otherwise
+    const float plain = static_cast<float>(number);
+    if (enumValues.count != 0 && enumValues.restrictedMode && (numbered || plain < ranges.min || plain > ranges.max))
+        return false;
+
+    const double min = ranges.min, max = ranges.max;
+    value = std::max(min, std::min(max, isInteger ? std::round(number) : number));
+    return true;
 }
 
 static inline
@@ -920,6 +1084,18 @@ public:
         DAF_SAFE_ASSERT_RETURN(fData != nullptr && index < fData->parameterCount, sFallbackEnumValues);
 
         return fData->parameters[index].enumValues;
+    }
+
+    // The label of a value the parameter can have, or null when it has none.
+    const char* getParameterValueLabel(const uint32_t index, const float value) const noexcept
+    {
+        const ParameterEnumerationValues& enumValues(getParameterEnumValues(index));
+
+        for (uint32_t i = 0; i < enumValues.count; ++i)
+            if (d_isEqual(enumValues.values[i].value, value))
+                return enumValues.values[i].label;
+
+        return nullptr;
     }
 
     const ParameterRanges& getParameterRanges(const uint32_t index) const noexcept

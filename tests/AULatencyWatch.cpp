@@ -28,7 +28,11 @@
 //   return; a listener that disposes its own unit on the main thread does not wait for itself. A listener that
 //   disposes another unit the same tick is about to tell: that unit is not read again.
 // - A latency listener removed on another thread while the main thread calls it: the removal waits for the call to
-//   end. Removed while an earlier listener runs, it is not called at all (the host may free what it reads).
+//   end. Removed while an earlier listener runs, it is not called at all (the host may free what it reads). A listener
+//   may run the main run loop, where another unit's editor has its idle and is told of parameters: the removal, or the
+//   unit's disposal, still waits for the outer call.
+// - An open editor asks on its idle for the parameters that wait, inside a call into the unit. A latency listener is not
+//   called there: one that disposes the unit would wait for that call for ever.
 //
 // Run under AddressSanitizer as well (CI): a watch that reads a disposed unit is a use after free there.
 #define DAF_PLUGIN_TARGET_AU
@@ -475,6 +479,78 @@ void removalAgainstARunningListener(const bool removeTheRunningOne)
     AudioComponentInstanceDispose(unit);
 }
 
+// what an open editor does on every tick of its idle timer
+void askAsAnEditor(CFRunLoopTimerRef, void* const unit)
+{
+    const uint16_t magic = 1337;
+    REQUIRE_EQUAL(AudioUnitSetProperty(static_cast<AudioUnit>(unit), 'DPFt', kAudioUnitScope_Global, 0, &magic,
+                                       sizeof(magic)), noErr, "an editor must be able to ask for what waits");
+}
+
+std::atomic<bool> gLoopingInCall(false), gLoopingReturned(false), gEditorTold(false);
+
+// A host that puts up a dialog, say.
+void listenerRunningTheRunLoop(void*, AudioUnit, const AudioUnitPropertyID property, AudioUnitScope, AudioUnitElement)
+{
+    if (property != kAudioUnitProperty_Latency || gLoopingInCall.load())
+        return;
+    gLoopingInCall.store(true);
+    std::atomic<bool> never(false);
+    spinUntil(never, 0.3);
+    gLoopingReturned.store(true);
+}
+
+void editorListener(void*, AudioUnit, const AudioUnitPropertyID property, AudioUnitScope, AudioUnitElement)
+{
+    if (property == 'DPFp')
+        gEditorTold.store(true);
+}
+
+void removalAgainstAListenerRunningTheRunLoop(const bool dispose)
+{
+    gScenario = dispose ? "disposing a unit whose latency listener runs the main run loop, another's editor open"
+                        : "removing a latency listener that runs the main run loop, another unit's editor open";
+    gLoopingInCall.store(false);
+    gLoopingReturned.store(false);
+    gEditorTold.store(false);
+    AudioUnit unit = newUnit(), edited = newUnit();
+    addLatencyListener(unit, listenerRunningTheRunLoop);
+    REQUIRE_EQUAL(AudioUnitAddPropertyListener(edited, 'DPFp', editorListener, nullptr), noErr,
+                  "an editor's listener must register");
+    REQUIRE_EQUAL(AudioUnitInitialize(unit), noErr, "the unit must initialize");
+    CFRunLoopTimerContext context = {0, edited, nullptr, nullptr, nullptr};
+    CFRunLoopTimerRef const idle = CFRunLoopTimerCreate(nullptr, CFAbsoluteTimeGetCurrent(), 0.005, 0, 0, askAsAnEditor,
+                                                        &context);
+    CFRunLoopAddTimer(CFRunLoopGetMain(), idle, kCFRunLoopCommonModes);
+
+    std::atomic<bool> done(false), sawReturn(false);
+    std::thread other([unit, edited, dispose, &done, &sawReturn] {
+        while (! gLoopingInCall.load())
+            sched_yield();
+        AudioUnitSetParameter(edited, 0, kAudioUnitScope_Global, 0, 7.0f, 0);
+        while (! gEditorTold.load())
+            sched_yield();
+        if (dispose)
+            AudioComponentInstanceDispose(unit);
+        else
+            AudioUnitRemovePropertyListenerWithUserData(unit, kAudioUnitProperty_Latency, listenerRunningTheRunLoop,
+                                                        nullptr);
+        sawReturn.store(gLoopingReturned.load());
+        done.store(true);
+    });
+    moveLatency(unit, 100.0f);
+    const bool ended = spinUntil(done, 5.0);
+    other.join();
+    CFRunLoopTimerInvalidate(idle);
+    CFRelease(idle);
+    REQUIRE_EQUAL(ended && sawReturn.load(), true,
+                  dispose ? "disposing a unit must wait for its listener that runs the run loop"
+                          : "removing a listener that runs the run loop must wait for its call to end");
+    if (! dispose)
+        AudioComponentInstanceDispose(unit);
+    AudioComponentInstanceDispose(edited);
+}
+
 std::atomic<bool> gSelfDisposed(false);
 
 void disposingListener(void*, AudioUnit unit, const AudioUnitPropertyID property, AudioUnitScope, AudioUnitElement)
@@ -485,13 +561,20 @@ void disposingListener(void*, AudioUnit unit, const AudioUnitPropertyID property
     gSelfDisposed.store(true);
 }
 
-void listenerDisposesItsUnit()
+void listenerDisposesItsUnit(const bool editorOpen)
 {
-    gScenario = "a latency listener disposing its own unit";
+    gScenario = editorOpen ? "a latency listener disposing its own unit, an editor asking first"
+                           : "a latency listener disposing its own unit";
+    gSelfDisposed.store(false);
     AudioUnit unit = newUnit();
     addLatencyListener(unit, disposingListener);
     REQUIRE_EQUAL(AudioUnitInitialize(unit), noErr, "the unit must initialize");
     moveLatency(unit, 100.0f);
+    if (editorOpen)
+    {
+        askAsAnEditor(nullptr, unit);
+        REQUIRE_EQUAL(gSelfDisposed.load(), false, "a latency listener must not be called when an editor asks");
+    }
     REQUIRE_EQUAL(spinUntil(gSelfDisposed, 5.0), true,
                      "a latency listener that disposes its own unit must not wait for itself");
     // The watch reads nothing of the disposed unit on its next ticks (AddressSanitizer: no use after free).
@@ -522,9 +605,12 @@ int main()
                                 "another unit");
     movingLatencyLeavesTheRunLoopFree();
     disposeWaitsForTheListener();
-    listenerDisposesItsUnit();
+    listenerDisposesItsUnit(false);
+    listenerDisposesItsUnit(true);
     listenerDisposesAnotherUnitMidPass();
     removalAgainstARunningListener(true);
     removalAgainstARunningListener(false);
+    removalAgainstAListenerRunningTheRunLoop(false);
+    removalAgainstAListenerRunningTheRunLoop(true);
     return 0;
 }

@@ -29,7 +29,36 @@
 #include <string>
 #include <vector>
 
+#ifndef DAF_OS_WINDOWS
+# include <unistd.h>
+#endif
+
 // --------------------------------------------------------------------------------------------------------------------
+
+// How much `function` prints to the standard output, which the audio thread may not (0 on Windows, not measured).
+template <class Function>
+static long bytesPrintedBy(const Function& function)
+{
+   #ifdef DAF_OS_WINDOWS
+    function();
+    return 0;
+   #else
+    std::FILE* const capture = std::tmpfile();
+    if (capture == nullptr)
+        return -1;
+    std::fflush(stdout);
+    const int console = dup(STDOUT_FILENO);
+    dup2(fileno(capture), STDOUT_FILENO);
+    function();
+    std::fflush(stdout);
+    dup2(console, STDOUT_FILENO);
+    close(console);
+    std::fseek(capture, 0, SEEK_END);
+    const long bytes = std::ftell(capture);
+    std::fclose(capture);
+    return bytes;
+   #endif
+}
 
 static std::vector<std::string> gUris;
 
@@ -86,11 +115,11 @@ struct Host {
         lv2_atom_forge_sequence_head(&forge, &frame, 0);
     }
 
-    void run()
+    void run(const uint32_t outCapacity = kAtomCapacity)
     {
         LV2_Atom_Sequence* const out = eventsOutSeq();
         out->atom.type = uridMap(nullptr, LV2_ATOM__Chunk);
-        out->atom.size = kAtomCapacity - sizeof(LV2_Atom);
+        out->atom.size = outCapacity - sizeof(LV2_Atom);
 
         desc->run(handle, kFrames);
 
@@ -180,7 +209,13 @@ static int testStateEchoedAfterPatchSet(Host& host, const LV2_Worker_Interface* 
                                   static_cast<uint32_t>(gScheduledWork.size()), gScheduledWork.data()),
                      LV2_WORKER_SUCCESS, "the worker must apply the state");
 
-    // the next run must tell the other side (the UI, through the host) what the state now is
+    // while the host's buffer has no room for the message it waits, and the audio thread prints nothing about it
+    const long printed = bytesPrintedBy([&host] { host.run(64); host.run(64); });
+    DAF_ASSERT_EQUAL(printed, 0L, "run must not print");
+    DAF_ASSERT_EQUAL(host.eventsOutSeq()->atom.size, static_cast<uint32_t>(sizeof(LV2_Atom_Sequence_Body)),
+                     "a message without room must not be written");
+
+    // the next run with room must tell the other side (the UI, through the host) what the state now is
     host.run();
 
     const LV2_URID patchSet = uridMap(nullptr, LV2_PATCH__Set);

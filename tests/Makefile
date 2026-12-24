@@ -99,6 +99,25 @@ ifeq ($(LINUX),true)
 ../build/tests/VST3MissingParameters$(APP_EXT): LINK_FLAGS += -ldl
 ../build/tests/VST3MissingParametersLegacy$(APP_EXT): LINK_FLAGS += -ldl
 endif
+# changes that a host hands to process() and to the edit controller, on the same plugin
+WRAPPER_TESTS += VST3ControllerChanges
+../build/tests/VST3ControllerChanges.cpp.o: BUILD_CXX_FLAGS += -Iplugin-programs -I../daf
+ifeq ($(LINUX),true)
+../build/tests/VST3ControllerChanges$(APP_EXT): LINK_FLAGS += -ldl
+endif
+# what a host shows for a parameter's value and reads from its user, through the CLAP and VST3 wrappers (AU below), on a
+# plugin with lists and numbers (see plugin-text/)
+WRAPPER_TESTS += CLAPHostText VST3HostText
+../build/tests/CLAPHostText.cpp.o ../build/tests/VST3HostText.cpp.o: BUILD_CXX_FLAGS += -Iplugin-text -I../daf
+ifeq ($(LINUX),true)
+../build/tests/CLAPHostText$(APP_EXT) ../build/tests/VST3HostText$(APP_EXT): LINK_FLAGS += -ldl
+endif
+# MIDI output into the LV2 host's buffer, up to its end (see au-midi/)
+WRAPPER_TESTS += LV2MidiOutput
+../build/tests/LV2MidiOutput.cpp.o: BUILD_CXX_FLAGS += -Iau-midi -I../daf
+ifeq ($(LINUX),true)
+../build/tests/LV2MidiOutput$(APP_EXT): LINK_FLAGS += -ldl
+endif
 ifeq ($(MACOS),true)
 WRAPPER_TESTS += AUWrapper
 ../build/tests/AUWrapper$(APP_EXT): LINK_FLAGS += -framework AudioToolbox -framework CoreFoundation
@@ -114,6 +133,15 @@ WRAPPER_TESTS += AULatency
 WRAPPER_TESTS += AULatencyWatch
 ../build/tests/AULatencyWatch.cpp.o: BUILD_CXX_FLAGS += -Iau-latency -I../daf
 ../build/tests/AULatencyWatch$(APP_EXT): LINK_FLAGS += -framework AudioToolbox -framework CoreFoundation
+# the parameter info, value names and text of the AU wrapper, on the texts CLAPHostText and VST3HostText check
+WRAPPER_TESTS += AUHostText
+../build/tests/AUHostText.cpp.o: BUILD_CXX_FLAGS += -Iplugin-text -I../daf
+../build/tests/AUHostText$(APP_EXT): LINK_FLAGS += -framework AudioToolbox -framework CoreFoundation
+# what the AU wrapper tells its property listeners, and on which thread, on a plugin without latency (see
+# au-notifications/)
+WRAPPER_TESTS += AUNotifications
+../build/tests/AUNotifications.cpp.o: BUILD_CXX_FLAGS += -Iau-notifications -I../daf
+../build/tests/AUNotifications$(APP_EXT): LINK_FLAGS += -framework AudioToolbox -framework CoreFoundation
 # MIDI against the AU wrapper's reconfigurations: a block that plays silence (see au-midi/), and a plugin without
 # audio, which runs from the host's renders (see au-midi-only/)
 WRAPPER_TESTS += AUMidiSilent AUMidiOnly

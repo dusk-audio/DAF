@@ -783,12 +783,10 @@ public:
                     msgSize = static_cast<uint32_t>(key.length()+value.length())+3U;
                 }
 
+                // No room for it in this block: it waits for one that has. A host may give the port no more than the
+                // plugin asks for (DAF_PLUGIN_MINIMUM_BUFFER_SIZE), so that has to hold the plugin's longest state.
                 if (sizeof(LV2_Atom_Event) + msgSize > capacity - fEventsOutData.offset)
-                {
-                    d_stdout("Sending key '%s' to UI failed, out of space (needs %u bytes)",
-                             key.buffer(), msgSize);
                     break;
-                }
 
                 // put data
                 aev = (LV2_Atom_Event*)(LV2_ATOM_CONTENTS(LV2_Atom_Sequence, fEventsOutData.port) + fEventsOutData.offset);
@@ -1339,7 +1337,10 @@ private:
             if (capacity != 0)
                 return;
 
-            capacity = port->atom.size;
+            // the size the host gives also counts the body in front of the events, which are padded to 8 bytes
+            capacity = port->atom.size > sizeof(LV2_Atom_Sequence_Body)
+                     ? (port->atom.size - sizeof(LV2_Atom_Sequence_Body)) & ~7u
+                     : 0;
 
             port->atom.size = sizeof(LV2_Atom_Sequence_Body);
             port->atom.type = uridAtomSequence;

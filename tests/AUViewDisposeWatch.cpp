@@ -38,6 +38,7 @@ const char* gFirstCall = nullptr;
 // see auViewWatchBeforeNextPluginTimer: set, and taken and cleared, together under gLock
 void (*gBeforeNextTimer)(void*) = nullptr;
 void* gBeforeNextTimerArg = nullptr;
+std::atomic<bool> gDropIdleRequests(false);
 
 bool calledFromPlugin(const void* const returnAddress)
 {
@@ -68,6 +69,8 @@ OSStatus watchedSetProperty(AudioUnit const unit, const AudioUnitPropertyID prop
                             const AudioUnitElement element, const void* const data, const UInt32 size)
 {
     noteCall("AudioUnitSetProperty", unit, __builtin_return_address(0));
+    if (property == 'DPFt' && gDropIdleRequests.load() && calledFromPlugin(__builtin_return_address(0)))
+        return noErr;
     return AudioUnitSetProperty(unit, property, scope, element, data, size);
 }
 
@@ -169,6 +172,11 @@ void auViewWatchBeforeNextPluginTimer(void (*const callback)(void*), void* const
     const std::lock_guard<std::mutex> guard(gLock);
     gBeforeNextTimer = callback;
     gBeforeNextTimerArg = arg;
+}
+
+void auViewWatchDropIdleRequests(const bool drop)
+{
+    gDropIdleRequests.store(drop);
 }
 
 void auViewWatchForgetTimers(void)

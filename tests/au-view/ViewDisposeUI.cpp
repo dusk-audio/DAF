@@ -14,6 +14,9 @@
  * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+// before DafUI.hpp: both have a Point
+#include <CoreFoundation/CoreFoundation.h>
+
 #include "DafUI.hpp"
 #include "ViewDisposePlugin.hpp"
 
@@ -35,6 +38,11 @@ START_NAMESPACE_DAF
 //   resize grip does. It reads nothing of the plugin after the sleep, as the plugin may be gone by then.
 // - "construct": the constructor sleeps, as one loading fonts or images does. It reads nothing of the plugin after
 //   the sleep either.
+// - "parameter": parameterChanged() for "Edit" takes the pointer and sleeps, then reads through it. The pointer must
+//   still be there.
+// - "modal": parameterChanged() for an "Edit" of 1 runs the main run loop for a while, as one showing an alert does, and
+//   touches nothing afterwards: the host closes the view in there, which destroys this UI. The wrapper must not idle it
+//   then.
 //
 // The first paint after the plugin is gone edits a parameter, as a click into a view the host kept does: the UI must
 // not call the unit then (AUViewDispose watches).
@@ -50,6 +58,9 @@ public:
           fPeak(0.0f),
           fEdit(0.0f)
     {
+        if (gDestroyed == this)
+            gDestroyed = nullptr;
+
         if (fSlow == kSlowConstruct)
             if (void* const instance = getPluginInstancePointer())
             {
@@ -58,11 +69,38 @@ public:
             }
     }
 
+    ~ViewDisposeUI() override
+    {
+        gDestroyed = this;
+    }
+
 protected:
-    void parameterChanged(uint32_t, float) override {}
+    void parameterChanged(const uint32_t index, const float value) override
+    {
+        if ((fSlow != kSlowParameter && fSlow != kSlowModal) || index != ViewDisposePlugin::kParameterEdit)
+            return;
+        if (fSlow == kSlowModal && value < 0.5f) // told as the view is made
+            return;
+        void* const instance = getPluginInstancePointer();
+        if (instance == nullptr)
+            return;
+        static_cast<ViewDisposePlugin*>(instance)->setUIBusy(true);
+        if (fSlow == kSlowModal)
+        {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, false);
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (getPluginInstancePointer() != instance)
+            fail("the plugin went away while the UI was told of a parameter");
+        readMeter(instance);
+        static_cast<ViewDisposePlugin*>(instance)->setUIBusy(false);
+    }
 
     void uiIdle() override
     {
+        if (gDestroyed == this)
+            fail("the UI was idled after it was destroyed");
         if (fInstance != nullptr && fInstance == deletedViewDisposePlugin().load())
             fail("the idle timer ran after the plugin was deleted");
 
@@ -101,7 +139,10 @@ protected:
     }
 
 private:
-    enum Slow { kSlowNone, kSlowIdle, kSlowResize, kSlowConstruct };
+    enum Slow { kSlowNone, kSlowIdle, kSlowResize, kSlowConstruct, kSlowParameter, kSlowModal };
+
+    // the UI last destroyed, main thread only
+    static const void* gDestroyed;
 
     const void* const fInstance;
     const Slow fSlow;
@@ -149,7 +190,11 @@ private:
             return kSlowResize;
         if (std::strcmp(place, "construct") == 0)
             return kSlowConstruct;
-        fail("DAF_TEST_AU_VIEW_SLOW must be idle, resize or construct");
+        if (std::strcmp(place, "parameter") == 0)
+            return kSlowParameter;
+        if (std::strcmp(place, "modal") == 0)
+            return kSlowModal;
+        fail("DAF_TEST_AU_VIEW_SLOW must be idle, resize, construct, parameter or modal");
         return kSlowNone;
     }
 
@@ -159,6 +204,8 @@ private:
         std::_Exit(1);
     }
 };
+
+const void* ViewDisposeUI::gDestroyed = nullptr;
 
 UI* createUI()
 {
