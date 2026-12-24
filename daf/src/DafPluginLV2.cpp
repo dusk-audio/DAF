@@ -1337,7 +1337,10 @@ private:
             if (capacity != 0)
                 return;
 
-            capacity = port->atom.size;
+            // the size the host gives also counts the body in front of the events, which are padded to 8 bytes
+            capacity = port->atom.size > sizeof(LV2_Atom_Sequence_Body)
+                     ? (port->atom.size - sizeof(LV2_Atom_Sequence_Body)) & ~7u
+                     : 0;
 
             port->atom.size = sizeof(LV2_Atom_Sequence_Body);
             port->atom.type = uridAtomSequence;

@@ -112,6 +112,12 @@ WRAPPER_TESTS += CLAPHostText VST3HostText
 ifeq ($(LINUX),true)
 ../build/tests/CLAPHostText$(APP_EXT) ../build/tests/VST3HostText$(APP_EXT): LINK_FLAGS += -ldl
 endif
+# MIDI output into the LV2 host's buffer, up to its end (see au-midi/)
+WRAPPER_TESTS += LV2MidiOutput
+../build/tests/LV2MidiOutput.cpp.o: BUILD_CXX_FLAGS += -Iau-midi -I../daf
+ifeq ($(LINUX),true)
+../build/tests/LV2MidiOutput$(APP_EXT): LINK_FLAGS += -ldl
+endif
 ifeq ($(MACOS),true)
 WRAPPER_TESTS += AUWrapper
 ../build/tests/AUWrapper$(APP_EXT): LINK_FLAGS += -framework AudioToolbox -framework CoreFoundation
