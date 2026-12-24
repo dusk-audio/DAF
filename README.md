@@ -65,10 +65,13 @@ output through the ALSA sequencer, CoreMIDI or WinMM. See the [MIDI device guide
   delays and anything else whose output outlasts its input: VST3, AU and CLAP hosts are told, so a
   bounce or an idle suspend does not cut the decay short. `kTailInfinite` is for a tail that never
   ends.
-- **Host reset.** With `DAF_PLUGIN_WANT_RESET`, a CLAP or AU host reset calls `reset()`, which
-  clears the processing state in place: on the audio thread in CLAP, while render holds off in AU.
-  Without it a host reset presses the plugin's reset-designated parameter if it has one; if not, a
-  CLAP reset only asks the host for a restart, and an AU reset deactivates and activates the plugin.
+- **Host reset.** If your plugin keeps processing state between blocks, add
+  `#define DAF_PLUGIN_WANT_RESET 1` to `DafPluginInfo.h` and clear that state in `Plugin::reset()`.
+  CLAP calls it on the audio thread. AU silences blocks that start during the reset.
+  With the macro disabled, both formats trigger a parameter designated `kParameterDesignationReset`
+  if one exists. Otherwise AU deactivates and reactivates the plugin, and CLAP requests a restart.
+  REAPER resets CLAP plugins at the start of every bounce. It can act on that restart request a few
+  seconds later, leaving a [dropout in the rendered audio](https://github.com/dusk-audio/DAF/issues/143).
 - **Remote control pages.** With `DAF_PLUGIN_WANT_REMOTE_CONTROLS`, `initRemoteControlPage()` gives
   CLAP hosts pages of up to eight parameters for their hardware controls, by section, so a
   controller lands on controls the plugin chose rather than on its first eight parameters.
