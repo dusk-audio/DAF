@@ -281,6 +281,18 @@ static void processLastBlockThenFirst()
         gStartingHost->process({ { old, 3.0 } });
     };
 }
+// and ends again as well
+static void processLastBlockThenLast()
+{
+    processLastBlock();
+    gOnNextParameterValue = []
+    {
+        (*gStartingHost->processor)->proc.set_processing(gStartingHost->processor, true);
+        const v3_param_id old = Host::kOld;
+        gStartingHost->process({ { old, 3.0 } });
+        (*gStartingHost->processor)->proc.set_processing(gStartingHost->processor, false);
+    };
+}
 // and whose processing starts and ends again when "old" is read once more
 static void processLastBlockTwice()
 {
@@ -349,7 +361,15 @@ static int testProgramChanges(Host& host)
     host.tellController(program, 0);
     DAF_ASSERT_EQUAL(host.holds(first), true, "a pick after a restored state must load");
 
-    // automation that the controller was never told of, and the user's pick of the same program after it
+    // automation that the controller was never told of, and the user's pick of the same program right after it, which the
+    // controller cannot tell from the host showing it that automation: it loads when process() has it
+    host.process({ { program, 1 } });
+    host.process({ { old, 4.0 } });
+    host.tellController(program, 1);
+    host.process({ { program, 1 } });
+    DAF_ASSERT_EQUAL(host.holds(second), true, "a pick right after the same automation must load with its block");
+
+    // the same, and the pick comes later
     host.process({ { program, 1 } });
     host.process({ { old, 4.0 } });
     std::this_thread::sleep_for(std::chrono::milliseconds(1200));
@@ -536,6 +556,17 @@ static int testParameterChanges(Host& host)
     host.tellController(old, 8.5);
     host.process({});
     DAF_ASSERT_EQUAL(host.holds(3.0), true, "or with the next block if they have started again");
+
+    // the same, and it ends again, and the host saves the state before there is another block or look at the values
+    (*host.processor)->proc.set_processing(host.processor, false);
+    host.tellController(old, 4.0);
+    gOnNextParameterValue = processLastBlockThenLast;
+    host.tellController(old, 8.5);
+    DAF_ASSERT_EQUAL(host.save(), true, "get_state must succeed");
+    host.tellController(old, 4.0);
+    DAF_ASSERT_EQUAL(host.load(), true, "set_state must succeed");
+    DAF_ASSERT_EQUAL(host.holds(3.0), true, "a state saved right then must have the value the host reads");
+    (*host.processor)->proc.set_processing(host.processor, true);
 
     // a press has its place in a block, and an output is the plugin's own
     host.process({});

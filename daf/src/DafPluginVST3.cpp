@@ -2719,6 +2719,8 @@ public:
     // first leaves a note (the program's number from 1, negative from the controller), and the other takes it away.
     // Returns whether the change is new. The two sides hear of it together: a note left alone, by automation that the
     // host never showed the controller for one, is no longer good when the user picks that program later.
+    // Known limit: a pick within a second of such automation looks the same as the host showing it, and to load the
+    // program then would undo edits made since. The controller leaves it, and it loads when process() has it.
     bool noteProgramChange(const int32_t note) noexcept
     {
         if (fProgramChangeNote.exchange(0) == -note && isRecent(fProgramChangeNoteTime))
