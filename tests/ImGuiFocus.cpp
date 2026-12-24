@@ -30,7 +30,8 @@ namespace
 struct State
 {
     bool ctrl = false, shift = false, alt = false, super = false;
-    bool up = false, a = false, mouse = false, doubleClicked = false;
+    bool up = false, a = false, mouse = false;
+    int clicks = 0;
     bool enter = false, keypadEnter = false;
     int characters = 0;
     float pressedAt = 0;
@@ -176,7 +177,7 @@ private:
         state.enter = ImGui::IsKeyDown(ImGuiKey_Enter);
         state.keypadEnter = ImGui::IsKeyDown(ImGuiKey_KeypadEnter);
         state.mouse = io.MouseDown[0];
-        state.doubleClicked = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+        state.clicks = ImGui::GetMouseClickedCount(ImGuiMouseButton_Left);
         state.pressedAt = io.MouseClickedPos[0].x;
         state.characters = io.InputQueueCharacters.Size;
     }
@@ -335,6 +336,26 @@ int main()
         check(!view.frame().mouse, "mouse release did not finish the drag");
     }
     {
+        // The second press already has a frame time. Only the third needs one
+        // after focus loss filters the intervening key and text events.
+        Harness view(window);
+        view.frameInterval = 0.5f;
+        view.frame();
+        view.mouse(true);
+        view.mouse(false);
+        view.mouse(true);
+        view.mouse(false);
+        check(view.frame().clicks == 1, "the first queued press starts a click sequence");
+        view.key('a', 0, true);
+        view.character('a');
+        view.mouse(true);
+        view.loseFocus();
+        view.frame();
+        check(view.frame().clicks == 2, "focus loss preserves the deferred double-click");
+        view.frame();
+        check(view.frame().clicks == 1, "the later press starts a new sequence after focus loss");
+    }
+    {
         Harness view(window);
         view.frameInterval = 0.2f;
         view.frame();
@@ -343,7 +364,7 @@ int main()
         view.mouse(false, 0xffffff90u);
         view.frame();
         view.mouse(true, 40);
-        check(view.frame().doubleClicked, "a quick pair across timestamp rollover survives slow frames");
+        check(view.frame().clicks == 2, "a quick pair across timestamp rollover survives slow frames");
         view.mouse(false, 60);
         view.frame();
         view.frameInterval = 0.01f;
@@ -353,7 +374,7 @@ int main()
         view.mouse(false, 1520);
         view.frame();
         view.frame();
-        check(!view.frame().doubleClicked, "a pair queued together still respects the DGL time gap");
+        check(view.frame().clicks == 1, "a pair queued together still respects the DGL time gap");
         view.frame();
     }
     {
