@@ -801,6 +801,9 @@ public:
         , fBlocksRunning(false)
         , fLastBlockTime(0)
         , fUnsettledParameter(kNoUnsettledParameter)
+        #if DAF_PLUGIN_WANT_PROGRAMS
+        , fUnsettledProgram(false)
+        #endif
        #endif
        #if DAF_PLUGIN_HAS_UI
         , fParameterValueChangesForUI(nullptr)
@@ -2495,6 +2498,12 @@ public:
                     fCachedParameterValues[kVst3InternalParameterBaseCount + i] = fPlugin.getParameterValue(i);
                 }
 
+               #if !DAF_VST3_USES_SEPARATE_CONTROLLER
+                // A block may have set some of these values between the read and the write, and the cache would then keep
+                // the older one, so the next block reads them all again.
+                fUnsettledProgram = true;
+               #endif
+
                #if DAF_PLUGIN_HAS_UI
                 fParameterValueChangesForUI[kVst3InternalParameterProgram] = true;
                #endif
@@ -2574,6 +2583,15 @@ public:
         const uint32_t index = fUnsettledParameter.exchange(kNoUnsettledParameter);
         if (index != kNoUnsettledParameter)
             fPlugin.setParameterValue(index, fCachedParameterValues[kVst3InternalParameterBaseCount + index]);
+
+       #if DAF_PLUGIN_WANT_PROGRAMS
+        if (fUnsettledProgram.exchange(false))
+        {
+            for (uint32_t i=0; i<fParameterCount; ++i)
+                if (! fPlugin.isParameterOutputOrTrigger(i))
+                    fCachedParameterValues[kVst3InternalParameterBaseCount + i] = fPlugin.getParameterValue(i);
+        }
+       #endif
     }
 
     // Whether the host is calling process(), whatever the transport does. The audio may stop without a word to the
@@ -3083,6 +3101,9 @@ private:
     std::atomic<bool> fBlocksRunning; // see areBlocksRunning()
     std::atomic<uint32_t> fLastBlockTime; // in ms
     std::atomic<uint32_t> fUnsettledParameter; // for beginBlock()
+    #if DAF_PLUGIN_WANT_PROGRAMS
+    std::atomic<bool> fUnsettledProgram; // likewise
+    #endif
    #endif
    #if DAF_PLUGIN_HAS_UI
     std::atomic<bool>* fParameterValueChangesForUI; // basic offset + real

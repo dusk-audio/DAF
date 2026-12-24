@@ -82,6 +82,8 @@ static uint32_t gOutputWrites = 0;
 
 // Called once, before the plugin takes the next value: for a test to stand in for a thread that comes in between.
 static void (*gOnNextParameterValue)() = nullptr;
+// The same, between the next time "old" is read and what the reader does with the value.
+static void (*gOnNextOldRead)() = nullptr;
 
 // what the plugin holds, which a test compares with what the format reports to the host; one instance at a time
 static float gPluginValues[kParamCount] = {};
@@ -182,7 +184,13 @@ protected:
 
     float getParameterValue(const uint32_t index) const override
     {
-        return fValues[index];
+        const float value = fValues[index];
+        if (void (*const callback)() = index == kParamOld ? gOnNextOldRead : nullptr)
+        {
+            gOnNextOldRead = nullptr;
+            callback();
+        }
+        return value;
     }
 
     void setParameterValue(const uint32_t index, const float value) override

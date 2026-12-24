@@ -254,7 +254,11 @@ struct Host {
 
 // the host whose audio starts within the next value that the plugin is given
 static Host* gStartingHost = nullptr;
-static void processFirstBlock() { gStartingHost->process({ { Host::kOld, 2.0 } }); }
+static void processFirstBlock()
+{
+    const v3_param_id old = Host::kOld;
+    gStartingHost->process({ { old, 2.0 } });
+}
 
 // 0 on success, as the assertion macros return
 static int testProgramChanges(Host& host)
@@ -311,6 +315,14 @@ static int testProgramChanges(Host& host)
     std::this_thread::sleep_for(std::chrono::milliseconds(1200));
     host.tellController(program, 1);
     DAF_ASSERT_EQUAL(host.holds(second), true, "a later pick of a program that only process() had must load");
+
+    // a block sets a parameter while the controller, which has just loaded a program, is reading the plugin's values:
+    // the next block must leave the plugin and the host with the same one
+    gStartingHost = &host;
+    gOnNextOldRead = processFirstBlock;
+    host.tellController(program, 0);
+    host.process({});
+    DAF_ASSERT_EQUAL(host.holds(2.0), true, "the host must read the plugin's value once blocks run");
     return 0;
 }
 
