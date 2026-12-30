@@ -21,6 +21,9 @@
 #include "travesty/host.h"
 #include "travesty/view.h"
 
+#include <algorithm>
+#include <vector>
+
 /* TODO items:
  * - mousewheel event
  * - file request?
@@ -192,6 +195,7 @@ public:
           fFrame(frame),
           fScaleFactor(scaleFactor),
           fReadyForPluginData(false),
+          fHasEndedEdits(false),
           fIsResizingFromPlugin(false),
           fIsResizingFromHost(willResizeFromHost),
           fNeedsResizeFromPlugin(needsResizeFromPlugin),
@@ -388,6 +392,10 @@ public:
 
         d_debug("requesting current plugin state");
 
+        // The controller hears nothing before "init", so the host knows of no edit that the UI began by now.
+        fOpenEdits.clear();
+        fHasEndedEdits = false;
+
         v3_message** const message = createMessage("init");
         DAF_SAFE_ASSERT_RETURN(message != nullptr,);
 
@@ -406,6 +414,17 @@ public:
 
         d_debug("reporting UI closed");
         fReadyForPluginData = false;
+
+        // A control can be held while the editor closes. The UI ends that edit only as it is destroyed, if it does,
+        // and by then there is no connection. Without an end the host keeps the parameter as touched.
+        // One at a time, as the host can run code of the UI while it hears of one.
+        fHasEndedEdits = true;
+        while (! fOpenEdits.empty())
+        {
+            const uint32_t rindex = fOpenEdits.back();
+            fOpenEdits.pop_back();
+            sendParameterEdit(rindex, false);
+        }
 
         v3_message** const message = createMessage("close");
         DAF_SAFE_ASSERT_RETURN(message != nullptr,);
@@ -604,10 +623,12 @@ private:
     // Temporary data
     float fScaleFactor;
     bool fReadyForPluginData;
+    bool fHasEndedEdits; // disconnect() has, so what the UI ends from then on may be ended already
     bool fIsResizingFromPlugin;
     bool fIsResizingFromHost;
     bool fNeedsResizeFromPlugin;
     v3_view_rect fNextPluginRect; // for when plugin requests a new size
+    std::vector<uint32_t> fOpenEdits; // what the UI has begun and not ended, once for each begin
 
     // Plugin UI (after VST3 stuff so the UI can call into us during its constructor)
     UIExporter fUI;
@@ -649,10 +670,25 @@ private:
     // ----------------------------------------------------------------------------------------------------------------
     // DAF callbacks
 
-    void editParameter(const uint32_t rindex, const bool started) const
+    void editParameter(const uint32_t rindex, const bool started)
     {
+        const std::vector<uint32_t>::iterator open = std::find(fOpenEdits.begin(), fOpenEdits.end(), rindex);
+
+        if (! started && open == fOpenEdits.end() && fHasEndedEdits)
+            return;
+
         DAF_SAFE_ASSERT_RETURN(fConnection != nullptr,);
 
+        if (started)
+            fOpenEdits.push_back(rindex);
+        else if (open != fOpenEdits.end())
+            fOpenEdits.erase(open);
+
+        sendParameterEdit(rindex, started);
+    }
+
+    void sendParameterEdit(const uint32_t rindex, const bool started) const
+    {
         v3_message** const message = createMessage("parameter-edit");
         DAF_SAFE_ASSERT_RETURN(message != nullptr,);
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(DafPluginEditorHost LANGUAGES CXX)
+project(DafPluginEditorHost LANGUAGES C CXX)
 enable_testing()
 
 get_filename_component(DAF_ROOT "../.." ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -21,6 +21,23 @@ if(APPLE)
   find_library(CORE_FOUNDATION_FRAMEWORK CoreFoundation)
   target_link_libraries(plugin-embed-host PRIVATE "${CORE_FOUNDATION_FRAMEWORK}")
 endif()
+
+# an editor that is closed with edits open (see tests/edit-at-close)
+daf_add_plugin(edit-at-close
+  TARGETS vst3
+  UI_TYPE external
+  FILES_DSP "${DAF_ROOT}/tests/edit-at-close/EditAtClosePlugin.cpp"
+  FILES_UI "${DAF_ROOT}/tests/edit-at-close/EditAtCloseUI.cpp")
+target_include_directories(edit-at-close PUBLIC "${DAF_ROOT}/tests/edit-at-close")
+add_dependencies(plugin-embed-host edit-at-close-vst3)
+if(APPLE)
+  set(edit_at_close "${PROJECT_BINARY_DIR}/bin/edit-at-close.vst3")
+else()
+  set(edit_at_close "$<TARGET_FILE:edit-at-close-vst3>")
+endif()
+add_test(NAME plugin-edits-at-close COMMAND plugin-embed-host edits "vst3=${edit_at_close}")
+# the UI ends some of its edits after the view has: DAF must take that without an assertion
+set_tests_properties(plugin-edits-at-close PROPERTIES TIMEOUT 45 FAIL_REGULAR_EXPRESSION "assertion failure")
 
 set(DAF_EDITOR_TEST_PLUGIN_DIR "" CACHE PATH "Directory containing the built d_meters plug-ins")
 if(DAF_EDITOR_TEST_PLUGIN_DIR)
