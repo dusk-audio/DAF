@@ -195,6 +195,7 @@ public:
           fFrame(frame),
           fScaleFactor(scaleFactor),
           fReadyForPluginData(false),
+          fHasEndedEdits(false),
           fIsResizingFromPlugin(false),
           fIsResizingFromHost(willResizeFromHost),
           fNeedsResizeFromPlugin(needsResizeFromPlugin),
@@ -393,6 +394,7 @@ public:
 
         // The controller hears nothing before "init", so the host knows of no edit that the UI began by now.
         fOpenEdits.clear();
+        fHasEndedEdits = false;
 
         v3_message** const message = createMessage("init");
         DAF_SAFE_ASSERT_RETURN(message != nullptr,);
@@ -416,6 +418,7 @@ public:
         // A control can be held while the editor closes. The UI ends that edit only as it is destroyed, if it does,
         // and by then there is no connection. Without an end the host keeps the parameter as touched.
         // One at a time, as the host can run code of the UI while it hears of one.
+        fHasEndedEdits = true;
         while (! fOpenEdits.empty())
         {
             const uint32_t rindex = fOpenEdits.back();
@@ -620,6 +623,7 @@ private:
     // Temporary data
     float fScaleFactor;
     bool fReadyForPluginData;
+    bool fHasEndedEdits; // disconnect() has, so what the UI ends from then on may be ended already
     bool fIsResizingFromPlugin;
     bool fIsResizingFromHost;
     bool fNeedsResizeFromPlugin;
@@ -670,8 +674,7 @@ private:
     {
         const std::vector<uint32_t>::iterator open = std::find(fOpenEdits.begin(), fOpenEdits.end(), rindex);
 
-        // disconnect() has ended this edit already
-        if (! started && open == fOpenEdits.end() && fConnection == nullptr)
+        if (! started && open == fOpenEdits.end() && fHasEndedEdits)
             return;
 
         DAF_SAFE_ASSERT_RETURN(fConnection != nullptr,);

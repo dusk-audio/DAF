@@ -23,13 +23,31 @@ class EditAtCloseUI : public UI
 public:
     EditAtCloseUI()
         : UI(64, 64),
-          fEdited(false) {}
+          fEdited(false)
+    {
+        sOpen = this;
+    }
 
     ~EditAtCloseUI() override
     {
+        sOpen = nullptr;
         editParameter(kParamEndedLate, false);
         editParameter(kParamTwice, false);
     }
+
+    // The control of the parameter is let go. With one of them another control is used as well.
+    void act(const uint32_t index)
+    {
+        editParameter(index, false);
+
+        if (index == kParamNotEnded)
+        {
+            editParameter(kParamEnded, true);
+            editParameter(kParamEnded, false);
+        }
+    }
+
+    static EditAtCloseUI* sOpen;
 
 protected:
     // the plugin side sends every value once the two are connected, so from here on edits reach the host
@@ -57,6 +75,14 @@ protected:
 private:
     bool fEdited;
 };
+
+EditAtCloseUI* EditAtCloseUI::sOpen = nullptr;
+
+void actInUI(const uint32_t index)
+{
+    if (EditAtCloseUI::sOpen != nullptr)
+        EditAtCloseUI::sOpen->act(index);
+}
 
 UI* createUI()
 {

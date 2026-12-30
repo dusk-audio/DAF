@@ -20,6 +20,8 @@
 
 START_NAMESPACE_DAF
 
+void actInUI(uint32_t index); // EditAtCloseUI.cpp
+
 class EditAtClosePlugin : public Plugin
 {
 public:
@@ -41,7 +43,12 @@ protected:
     }
 
     float getParameterValue(const uint32_t index) const override { return fValues[index]; }
-    void setParameterValue(const uint32_t index, const float value) override { fValues[index] = value; }
+    void setParameterValue(const uint32_t index, const float value) override
+    {
+        fValues[index] = value;
+        if (d_isEqual(value, EDIT_AT_CLOSE_ACT))
+            actInUI(index);
+    }
 
     void run(const float** const inputs, float** const outputs, const uint32_t frames) override
     {

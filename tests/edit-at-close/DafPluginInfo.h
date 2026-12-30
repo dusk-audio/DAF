@@ -38,4 +38,8 @@ enum EditAtCloseParameters {
     kParamCount
 };
 
+// The host sets a parameter to this as it hears of an end while the editor closes, and the UI acts at once: a stand-in
+// for the window events that reach a UI when the host runs an event loop there.
+#define EDIT_AT_CLOSE_ACT 1.0f
+
 #endif // DAF_PLUGIN_INFO_H_INCLUDED

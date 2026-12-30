@@ -193,6 +193,10 @@ static void* sRunLoop = &sRunLoopTable;
 struct Edits { int begins, values, ends; };
 static std::map<v3_param_id, Edits> sEdits;
 
+// set while the editor of tests/edit-at-close closes
+static v3_edit_controller** sClosing;
+static bool sActWhileClosing;
+
 static uint32_t V3_API v3NoRefCount(void*)
 {
     return 1;
@@ -377,6 +381,8 @@ static v3_result V3_API handlerPerformEdit(void*, const v3_param_id id, double)
 static v3_result V3_API handlerEndEdit(void*, const v3_param_id id)
 {
     ++sEdits[id].ends;
+    if (sClosing != nullptr) // EDIT_AT_CLOSE_ACT in tests/edit-at-close/DafPluginInfo.h
+        v3_cpp_obj(sClosing)->set_parameter_normalised(sClosing, id, 1.0);
     return V3_OK;
 }
 
@@ -565,7 +571,9 @@ static bool embedVst3(const char* const path, const uintptr_t parent)
     {
         if (sEditor != nullptr)
             sEditor->focusContent();
+        sClosing = sActWhileClosing ? controller : nullptr;
         v3_cpp_obj(view)->removed(view);
+        sClosing = nullptr;
     }
 
     // The window has closed, but the host may still hold the view. DAF's
@@ -739,7 +747,8 @@ static bool floatClapOnWayland(const char* const path)
 // --------------------------------------------------------------------------------------------------------------------
 
 // tests/edit-at-close: one edit ended while the editor was open, one that the UI ends as it is destroyed, one that it
-// never ends, and one begun twice
+// never ends, and one begun twice. The host makes the UI act each time it hears of an end while the editor closes:
+// the UI ends that edit itself, and in one case makes another one, the second of the first parameter.
 static int checkEdits(const int argc, char* argv[], const uintptr_t parent)
 {
     if (argc != 3 || std::strncmp(argv[2], "vst3=", 5) != 0)
@@ -749,13 +758,14 @@ static int checkEdits(const int argc, char* argv[], const uintptr_t parent)
     }
 
     setUpVst3Host();
+    sActWhileClosing = true;
     if (! embedVst3(argv[2] + 5, parent))
     {
         fprintf(stderr, "vst3 refused the native parent\n");
         return 1;
     }
 
-    const int expectedBegins[] = { 1, 1, 1, 2 };
+    const int expectedBegins[] = { 2, 1, 1, 2 };
     int status = sEdits.size() == 4 ? 0 : 1;
     int number = 0;
     for (const auto& entry : sEdits)
