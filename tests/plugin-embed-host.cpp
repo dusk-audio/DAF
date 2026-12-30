@@ -16,6 +16,10 @@
 // Embeds a plug-in editor in a DGL ExternalEditorWindow using its native parent.
 //
 //   plugin-embed-host embedded [vst3=PATH] [clap=PATH]
+//   plugin-embed-host edits vst3=PATH
+//
+// The second one is for the plug-in in tests/edit-at-close, whose editor begins edits as soon as it is connected and
+// has not ended all of them when it is closed: by then the host must have heard one end for each begin.
 //
 // Linux also accepts vst2=PATH and clap-wayland=PATH and modes mixed (a Wayland main window with an X11
 // editor) and refused (a Wayland compositor with no X server, where an X11 attach must be rejected).
@@ -38,6 +42,7 @@
 #include "travesty/edit_controller.h"
 #include "travesty/factory.h"
 #include "travesty/host.h"
+#include "travesty/message.h"
 #include "travesty/view.h"
 
 #ifdef __linux__
@@ -48,11 +53,15 @@
 # include "xaymar-vst2/vst.h"
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <string>
+#include <vector>
 
 using DGL_NAMESPACE::Application;
 using DGL_NAMESPACE::ExternalEditorWindow;
@@ -166,22 +175,214 @@ static bool embedVst2(const char* const path, const uintptr_t parent)
 // --------------------------------------------------------------------------------------------------------------------
 // VST3
 //
-// The VST3 host application, editor frame, and Linux run loop used during attachment.
+// The VST3 host application, component handler, editor frame, and Linux run loop used during attachment.
 // Each object is a pointer to its static function table, and lives as long as the process, so references are
-// not counted. The host application makes no messages: a plugin that connects its view to its controller,
-// which attaching a view does, reports failing to make them, and attaches the view all the same.
+// not counted. The messages that the host application makes are counted (see HostMessage).
 
 static v3_host_application_cpp sHostApplicationTable;
+static v3_component_handler_cpp sComponentHandlerTable;
 static v3_plugin_frame_cpp sPluginFrameTable;
 static v3_run_loop_cpp sRunLoopTable;
 
 static void* sHostApplication = &sHostApplicationTable;
+static void* sComponentHandler = &sComponentHandlerTable;
 static void* sPluginFrame = &sPluginFrameTable;
 static void* sRunLoop = &sRunLoopTable;
+
+// what the component handler heard, by parameter
+struct Edits { int begins, values, ends; };
+static std::map<v3_param_id, Edits> sEdits;
 
 static uint32_t V3_API v3NoRefCount(void*)
 {
     return 1;
+}
+
+static v3_result V3_API v3NoInterface(void*, const v3_tuid, void** const obj)
+{
+    *obj = nullptr;
+    return V3_NO_INTERFACE;
+}
+
+// A message, through which a view and its controller talk to each other, with its attributes. A pointer to either
+// is one to its first member, the table.
+struct HostAttributes {
+    const v3_attribute_list_cpp* table;
+    std::map<std::string, int64_t> integers;
+    std::map<std::string, double> floats;
+    std::map<std::string, std::vector<int16_t>> strings;
+    std::map<std::string, std::vector<uint8_t>> binaries;
+
+    HostAttributes();
+    static HostAttributes& of(void* const self) { return *static_cast<HostAttributes*>(self); }
+};
+
+struct HostMessage {
+    const v3_message_cpp* table;
+    uint32_t references;
+    std::string id;
+    HostAttributes attributes;
+
+    HostMessage();
+    static HostMessage& of(void* const self) { return *static_cast<HostMessage*>(self); }
+};
+
+template <typename T>
+static v3_result findAttribute(const std::map<std::string, T>& values, const char* const id, T* const value)
+{
+    const typename std::map<std::string, T>::const_iterator it = values.find(id);
+    if (it == values.end())
+        return V3_INVALID_ARG;
+    *value = it->second;
+    return V3_OK;
+}
+
+static v3_result V3_API attributesSetInt(void* const self, const char* const id, const int64_t value)
+{
+    HostAttributes::of(self).integers[id] = value;
+    return V3_OK;
+}
+
+static v3_result V3_API attributesGetInt(void* const self, const char* const id, int64_t* const value)
+{
+    return findAttribute(HostAttributes::of(self).integers, id, value);
+}
+
+static v3_result V3_API attributesSetFloat(void* const self, const char* const id, const double value)
+{
+    HostAttributes::of(self).floats[id] = value;
+    return V3_OK;
+}
+
+static v3_result V3_API attributesGetFloat(void* const self, const char* const id, double* const value)
+{
+    return findAttribute(HostAttributes::of(self).floats, id, value);
+}
+
+static v3_result V3_API attributesSetString(void* const self, const char* const id, const int16_t* const string)
+{
+    const int16_t* end = string;
+    while (*end != 0) ++end;
+    HostAttributes::of(self).strings[id].assign(string, end + 1);
+    return V3_OK;
+}
+
+static v3_result V3_API attributesGetString(void* const self, const char* const id,
+                                            int16_t* const string, const uint32_t size)
+{
+    std::vector<int16_t> value;
+    if (findAttribute(HostAttributes::of(self).strings, id, &value) != V3_OK || size < sizeof(int16_t))
+        return V3_INVALID_ARG;
+    const size_t length = std::min<size_t>(value.size(), size / sizeof(int16_t));
+    std::copy(value.begin(), value.begin() + length, string);
+    string[length - 1] = 0;
+    return V3_OK;
+}
+
+static v3_result V3_API attributesSetBinary(void* const self, const char* const id,
+                                            const void* const data, const uint32_t size)
+{
+    const uint8_t* const bytes = static_cast<const uint8_t*>(data);
+    HostAttributes::of(self).binaries[id].assign(bytes, bytes + size);
+    return V3_OK;
+}
+
+static v3_result V3_API attributesGetBinary(void* const self, const char* const id,
+                                            const void** const data, uint32_t* const size)
+{
+    const std::map<std::string, std::vector<uint8_t>>& binaries = HostAttributes::of(self).binaries;
+    const std::map<std::string, std::vector<uint8_t>>::const_iterator it = binaries.find(id);
+    if (it == binaries.end())
+        return V3_INVALID_ARG;
+    *data = it->second.data();
+    *size = static_cast<uint32_t>(it->second.size());
+    return V3_OK;
+}
+
+HostAttributes::HostAttributes()
+{
+    static const v3_attribute_list_cpp functions = [] {
+        v3_attribute_list_cpp t = {};
+        t.query_interface = v3NoInterface;
+        t.ref = t.unref = v3NoRefCount;
+        t.attrlist.set_int = attributesSetInt;
+        t.attrlist.get_int = attributesGetInt;
+        t.attrlist.set_float = attributesSetFloat;
+        t.attrlist.get_float = attributesGetFloat;
+        t.attrlist.set_string = attributesSetString;
+        t.attrlist.get_string = attributesGetString;
+        t.attrlist.set_binary = attributesSetBinary;
+        t.attrlist.get_binary = attributesGetBinary;
+        return t;
+    }();
+    table = &functions;
+}
+
+static uint32_t V3_API messageRef(void* const self)
+{
+    return ++HostMessage::of(self).references;
+}
+
+static uint32_t V3_API messageUnref(void* const self)
+{
+    const uint32_t left = --HostMessage::of(self).references;
+    if (left == 0)
+        delete &HostMessage::of(self);
+    return left;
+}
+
+static const char* V3_API messageGetId(void* const self)
+{
+    return HostMessage::of(self).id.c_str();
+}
+
+static void V3_API messageSetId(void* const self, const char* const id)
+{
+    HostMessage::of(self).id = id;
+}
+
+static v3_attribute_list** V3_API messageGetAttributes(void* const self)
+{
+    return reinterpret_cast<v3_attribute_list**>(&HostMessage::of(self).attributes);
+}
+
+HostMessage::HostMessage()
+    : references(1)
+{
+    static const v3_message_cpp functions = [] {
+        v3_message_cpp t = {};
+        t.query_interface = v3NoInterface;
+        t.ref = messageRef;
+        t.unref = messageUnref;
+        t.msg.get_message_id = messageGetId;
+        t.msg.set_message_id = messageSetId;
+        t.msg.get_attributes = messageGetAttributes;
+        return t;
+    }();
+    table = &functions;
+}
+
+static v3_result V3_API handlerBeginEdit(void*, const v3_param_id id)
+{
+    ++sEdits[id].begins;
+    return V3_OK;
+}
+
+static v3_result V3_API handlerPerformEdit(void*, const v3_param_id id, double)
+{
+    ++sEdits[id].values;
+    return V3_OK;
+}
+
+static v3_result V3_API handlerEndEdit(void*, const v3_param_id id)
+{
+    ++sEdits[id].ends;
+    return V3_OK;
+}
+
+static v3_result V3_API handlerRestartComponent(void*, int32_t)
+{
+    return V3_OK;
 }
 
 static v3_result V3_API hostApplicationQueryInterface(void* const self, const v3_tuid iid, void** const obj)
@@ -234,10 +435,10 @@ static v3_result V3_API vst3HostGetName(void*, v3_str_128 name)
     return V3_OK;
 }
 
-static v3_result V3_API vst3HostCreateInstance(void*, v3_tuid, v3_tuid, void** const obj)
+static v3_result V3_API vst3HostCreateInstance(void*, v3_tuid classId, v3_tuid, void** const obj)
 {
-    *obj = nullptr;
-    return V3_NOT_IMPLEMENTED;
+    *obj = v3_tuid_match(classId, v3_message_iid) ? new HostMessage : nullptr;
+    return *obj != nullptr ? V3_OK : V3_NOT_IMPLEMENTED;
 }
 
 static v3_result V3_API vst3HostResize(void*, v3_plugin_view**, v3_view_rect* const rect)
@@ -260,6 +461,14 @@ static void setUpVst3Host()
     sHostApplicationTable.unref = v3NoRefCount;
     sHostApplicationTable.app.get_name = vst3HostGetName;
     sHostApplicationTable.app.create_instance = vst3HostCreateInstance;
+
+    sComponentHandlerTable.query_interface = v3NoInterface;
+    sComponentHandlerTable.ref = v3NoRefCount;
+    sComponentHandlerTable.unref = v3NoRefCount;
+    sComponentHandlerTable.comp.begin_edit = handlerBeginEdit;
+    sComponentHandlerTable.comp.perform_edit = handlerPerformEdit;
+    sComponentHandlerTable.comp.end_edit = handlerEndEdit;
+    sComponentHandlerTable.comp.restart_component = handlerRestartComponent;
 
     sPluginFrameTable.query_interface = pluginFrameQueryInterface;
     sPluginFrameTable.ref = v3NoRefCount;
@@ -337,6 +546,9 @@ static bool embedVst3(const char* const path, const uintptr_t parent)
         fprintf(stderr, "VST3: %s has no edit controller to create\n", path);
         exit(2);
     }
+
+    v3_cpp_obj(controller)->set_component_handler(controller,
+                                                  reinterpret_cast<v3_component_handler**>(&sComponentHandler));
 
     v3_plugin_view** const view = v3_cpp_obj(controller)->create_view(controller, "editor");
     if (view == nullptr)
@@ -526,6 +738,41 @@ static bool floatClapOnWayland(const char* const path)
 
 // --------------------------------------------------------------------------------------------------------------------
 
+// tests/edit-at-close: one edit ended while the editor was open, one that the UI ends as it is destroyed, one that it
+// never ends, and one begun twice
+static int checkEdits(const int argc, char* argv[], const uintptr_t parent)
+{
+    if (argc != 3 || std::strncmp(argv[2], "vst3=", 5) != 0)
+    {
+        fprintf(stderr, "edits needs one vst3=PATH\n");
+        return 2;
+    }
+
+    setUpVst3Host();
+    if (! embedVst3(argv[2] + 5, parent))
+    {
+        fprintf(stderr, "vst3 refused the native parent\n");
+        return 1;
+    }
+
+    const int expectedBegins[] = { 1, 1, 1, 2 };
+    int status = sEdits.size() == 4 ? 0 : 1;
+    int number = 0;
+    for (const auto& entry : sEdits)
+    {
+        const Edits& edits = entry.second;
+        const bool ok = number < 4 && edits.begins == expectedBegins[number] && edits.ends == edits.begins;
+        printf("plugin-embed-host: edit %d: %d begun, %d values, %d ended%s\n",
+               number, edits.begins, edits.values, edits.ends, ok ? "" : ", which is wrong");
+        if (! ok)
+            status = 1;
+        ++number;
+    }
+    if (number != 4)
+        printf("plugin-embed-host: %d parameters were edited, not 4\n", number);
+    return status;
+}
+
 static int checkPlugins(const int argc, char* argv[], const uintptr_t parent, const bool expectEmbedded)
 {
     setUpVst3Host();
@@ -608,9 +855,10 @@ int main(const int argc, char* argv[])
     const bool refused = false;
    #endif
     const bool embedded = argc > 1 && std::strcmp(argv[1], "embedded") == 0;
-    if (argc < 3 || (!embedded && !mixed && !refused))
+    const bool edits = argc > 1 && std::strcmp(argv[1], "edits") == 0;
+    if (argc < 3 || (!embedded && !edits && !mixed && !refused))
     {
-        std::fprintf(stderr, "usage: %s embedded [vst3=PATH] [clap=PATH]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s embedded [vst3=PATH] [clap=PATH]\n       %s edits vst3=PATH\n", argv[0], argv[0]);
        #ifdef __linux__
         std::fprintf(stderr, "Linux also supports mixed, refused, vst2=PATH, and clap-wayland=PATH.\n");
        #endif
@@ -662,6 +910,9 @@ int main(const int argc, char* argv[])
         std::fprintf(stderr, "could not create or size the native editor container\n");
         return 2;
     }
+
+    if (edits)
+        return checkEdits(argc, argv, parent);
 
     if (!mixed)
         return checkPlugins(argc, argv, parent, true);
