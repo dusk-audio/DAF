@@ -192,8 +192,8 @@ build answers with a constant, so the test folds away there. The places that nee
 - `DafUI.cpp`: a UI whose world is on Wayland takes no desktop scale factor (0) and follows the
   scale its compositor gives the window, as in a Wayland-only build, without reading `Xft.dpi` from
   an X server that may be reachable too; `DAF_SCALE_FACTOR` and a scale from the host still apply.
-  `getDesktopScaleFactor` reports 0 as well where no X server answers, which is what the CLAP
-  wrapper's size estimate sees before any UI exists. A web view UI gets no web view on Wayland.
+  `getDesktopScaleFactor` reports 0 as well where no X server answers, which is what the size
+  estimates of the CLAP and VST3 wrappers see before any UI exists. A web view UI gets no web view on Wayland.
 
 ## OpenGL
 
