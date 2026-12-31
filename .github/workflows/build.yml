@@ -42,36 +42,22 @@ jobs:
         BEFORE: ${{ github.event.before }}
       run: .github/code-changed.sh >> "$GITHUB_OUTPUT"
 
+  # Linux only, on the oldest release the products support. The macOS half runs on a Mac of our own: see
+  # .github/run-macos-checks.sh.
   build:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    strategy:
-      matrix:
-        os:
-          # Only what ships: macOS on Apple Silicon (macos-15) and the Linux
-          # product floor. macos-13/14 were deprecated images duplicating
-          # macos-15, and ubuntu-24.04 was a newer-toolchain canary above the
-          # floor rather than a configuration anything is shipped on.
-          - macos-15
-          # webgui failure
-          # - ubuntu-20.04
-          - ubuntu-22.04
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v4
     - name: Set up dependencies
-      if: ${{ runner.os == 'Linux' }}
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
         sudo apt-get update -qq
         sudo apt-get install -yq libasound2-dev libcairo2-dev libdbus-1-dev libgl1-mesa-dev liblo-dev libpipewire-0.3-dev libpulse-dev libsdl2-dev libx11-dev libxcursor-dev libxext-dev libxrandr-dev xvfb
     - name: Set num jobs
-      if: ${{ runner.os == 'Linux' }}
       run: echo "JOBS=$(nproc)" >> $GITHUB_ENV
-    - name: Set num jobs
-      if: ${{ runner.os != 'Linux' }}
-      run: echo "JOBS=$(sysctl -n hw.logicalcpu)" >> $GITHUB_ENV
     - name: Without any warnings
       env:
         CFLAGS: -Werror
@@ -84,12 +70,10 @@ jobs:
     # -noreset: a lone Xvfb resets whenever its last client disconnects, and refuses the odd connection made
     # during the reset, which the Window tests' back-to-back windows run into
     - name: Run tests
-      if: ${{ runner.os == 'Linux' }}
       run: |
         xvfb-run -s "-screen 0 1280x1024x24 -noreset" make -C tests run
     # What uses a window that is gone mostly finds its memory as it was, so the run above passes all the same.
     - name: Window tests under AddressSanitizer
-      if: ${{ runner.os == 'Linux' }}
       env:
         ASAN_OPTIONS: detect_leaks=0
         CXXFLAGS: -Werror -fsanitize=address -fno-omit-frame-pointer
@@ -98,160 +82,13 @@ jobs:
         rm build/tests/Window.stub
         make -C tests ../build/tests/Window.stub
         xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ./build/tests/Window.stub
-    - name: Test dummy audio device on macOS
-      if: ${{ runner.os == 'macOS' }}
-      run: |
-        make -C audio test-bin
-        ./build/tests/AudioDevice
     - name: ImGui modifier focus regression
-      if: ${{ runner.os == 'Linux' }}
       env:
         LIBGL_ALWAYS_SOFTWARE: 1
       run: |
         cmake -S tests/imgui-focus -B build/imgui-focus -DCMAKE_CXX_STANDARD=11
         cmake --build build/imgui-focus -j6
         xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --test-dir build/imgui-focus --output-on-failure
-    - name: Cocoa retired-view regression
-      if: ${{ runner.os == 'macOS' }}
-      env:
-        CFLAGS: -Werror
-        CXXFLAGS: -Werror
-      run: |
-        make -C tests ../build/tests/CocoaRetiredView USE_WEB_VIEW=false -j5
-        ./build/tests/CocoaRetiredView
-    - name: Test display enumeration
-      if: ${{ runner.os == 'macOS' }}
-      run: |
-        cmake -S tests/displays -B build-displays -DCMAKE_BUILD_TYPE=Release
-        cmake --build build-displays -j ${{ env.JOBS }}
-        ctest --test-dir build-displays -V --no-tests=error
-    - name: Cocoa application menu and staged quit
-      if: ${{ runner.os == 'macOS' }}
-      env:
-        CFLAGS: -Werror
-        CXXFLAGS: -Werror
-      run: |
-        make -C tests ../build/tests/CocoaApplication.stub -j5
-        ./build/tests/CocoaApplication.stub
-    - name: Cocoa file drop target
-      if: ${{ runner.os == 'macOS' }}
-      env:
-        CFLAGS: -Werror
-        CXXFLAGS: -Werror
-      run: |
-        make -C tests ../build/tests/FileDrop ../build/tests/FileDropCocoa USE_WEB_VIEW=false -j5
-        ./build/tests/FileDrop
-        ./build/tests/FileDropCocoa
-    - name: AU wrapper, sidechain-on-mono-main, latency- and parameter-notification, reconfiguration-while-rendering, host-reset, MIDI, missing-parameter restore and host text regressions
-      if: ${{ runner.os == 'macOS' }}
-      env:
-        CFLAGS: -Werror
-        CXXFLAGS: -Werror
-      run: |
-        make -C tests ../build/tests/AUWrapper ../build/tests/AUSidechainLayout ../build/tests/AULatency ../build/tests/AULatencyWatch ../build/tests/AUNotifications ../build/tests/AUIoRender ../build/tests/AUMidiSilent ../build/tests/AUMidiOnly ../build/tests/AUReset ../build/tests/AUMidiOffsets ../build/tests/AUMidiOutput ../build/tests/AUSilentOutput ../build/tests/AUSysEx ../build/tests/AUSysExEffect ../build/tests/AUMidiInputQueue ../build/tests/AUMidiPacketList ../build/tests/AUMissingParameters ../build/tests/AUMissingParametersLegacy ../build/tests/AUHostText ../build/tests/CLAPHostText ../build/tests/VST3HostText ../build/tests/VST3ControllerChanges USE_WEB_VIEW=false -j5
-        ./build/tests/AUWrapper
-        ./build/tests/AUSidechainLayout
-        ./build/tests/AULatency
-        ./build/tests/AULatencyWatch
-        ./build/tests/AUNotifications
-        ./build/tests/AUIoRender
-        ./build/tests/AUMidiSilent
-        ./build/tests/AUMidiOnly
-        ./build/tests/AUReset
-        ./build/tests/AUMidiOffsets
-        ./build/tests/AUMidiOutput
-        ./build/tests/AUSilentOutput
-        ./build/tests/AUSysEx
-        ./build/tests/AUSysExEffect
-        ./build/tests/AUMidiInputQueue
-        ./build/tests/AUMidiPacketList
-        ./build/tests/AUMissingParameters
-        ./build/tests/AUMissingParametersLegacy
-        # the last three run on Linux too, but only here are locales without a decimal point sure to be installed
-        ./build/tests/AUHostText
-        ./build/tests/CLAPHostText
-        ./build/tests/VST3HostText
-        ./build/tests/VST3ControllerChanges
-    # The MIDI output list fills a fixed buffer to its last byte, and a sysex whose host buffer is freed once the call
-    # returns must never be read again: a packet placed past the list's end or a sysex read from the freed buffer
-    # passes the tests above and is a memory error here.
-    - name: AU MIDI under AddressSanitizer
-      if: ${{ runner.os == 'macOS' }}
-      env:
-        CFLAGS: -Werror -fsanitize=address -fno-omit-frame-pointer
-        CXXFLAGS: -Werror -fsanitize=address -fno-omit-frame-pointer
-        LDFLAGS: -fsanitize=address
-      run: |
-        for test in AUMidiOutput AUMidiOffsets AUSysEx AUSysExEffect AUMidiInputQueue AUMidiPacketList; do
-          rm -f build/tests/$test build/tests/$test.cpp.o
-        done
-        make -C tests ../build/tests/AUMidiOutput ../build/tests/AUMidiOffsets ../build/tests/AUSysEx ../build/tests/AUSysExEffect ../build/tests/AUMidiInputQueue ../build/tests/AUMidiPacketList USE_WEB_VIEW=false -j5
-        ./build/tests/AUMidiOutput
-        ./build/tests/AUMidiOffsets
-        ./build/tests/AUSysEx
-        ./build/tests/AUSysExEffect
-        ./build/tests/AUMidiInputQueue
-        ./build/tests/AUMidiPacketList
-    # A listener watch that reads a disposed unit, or tells a listener the host has removed, can pass the tests above
-    # and is a use after free here.
-    - name: AU latency watch and notifications under AddressSanitizer
-      if: ${{ runner.os == 'macOS' }}
-      env:
-        CFLAGS: -Werror -fsanitize=address -fno-omit-frame-pointer
-        CXXFLAGS: -Werror -fsanitize=address -fno-omit-frame-pointer
-        LDFLAGS: -fsanitize=address
-      run: |
-        for test in AULatency AULatencyWatch AUNotifications; do rm -f build/tests/$test build/tests/$test.cpp.o; done
-        make -C tests ../build/tests/AULatency ../build/tests/AULatencyWatch ../build/tests/AUNotifications USE_WEB_VIEW=false -j5
-        ./build/tests/AULatency
-        ./build/tests/AULatencyWatch
-        ./build/tests/AUNotifications
-    # A host keeping an AU's view past its unit, on a real bundle loaded by its path. USE_WEB_VIEW=true matches the DGL
-    # library the first step built, which the bundle links. Scenario 11 runs again with guard malloc: letting go of the
-    # lock in a freed link is only seen there. A failure's last lines also go into an annotation, which the run's summary
-    # shows without the log.
-    - name: AU view outliving its unit
-      if: ${{ runner.os == 'macOS' }}
-      env:
-        CFLAGS: -Werror
-        CXXFLAGS: -Werror
-      run: |
-        make -C tests/au-view au USE_WEB_VIEW=true -j5
-        make -C tests ../build/tests/AUViewDispose USE_WEB_VIEW=false -j5
-        status=0
-        ./build/tests/AUViewDispose bin/d_au_view_test.component > build/tests/AUViewDispose.log 2>&1 || status=$?
-        [ "$status" -ne 0 ] || DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib ./build/tests/AUViewDispose \
-          bin/d_au_view_test.component 11 >> build/tests/AUViewDispose.log 2>&1 || status=$?
-        cat build/tests/AUViewDispose.log
-        if [ "$status" -ne 0 ]; then
-          message=$(grep -v 'TODO Lookup' build/tests/AUViewDispose.log | tail -n 3 | tr '\n' ' ')
-          echo "::error title=AU view outliving its unit::${message:-the test printed nothing}"
-          exit "$status"
-        fi
-    # The test UI's own checks still fire first here, before ASan can see their read: this run adds a use after free
-    # anywhere else, in the wrappers or DGL, which those checks cannot see. DGL goes too, so that it is rebuilt
-    # instrumented: make rebuilds it only when a source is newer than the library.
-    - name: AU view outliving its unit under AddressSanitizer
-      if: ${{ runner.os == 'macOS' }}
-      env:
-        CFLAGS: -Werror -fsanitize=address -fno-omit-frame-pointer
-        CXXFLAGS: -Werror -fsanitize=address -fno-omit-frame-pointer
-        LDFLAGS: -fsanitize=address
-      run: |
-        rm -rf bin/d_au_view_test.component build/d_au_view_test build/tests/AUViewDispose build/tests/AUViewDispose.cpp.o \
-          build/tests/libAUViewDisposeWatch.dylib build/tests/AUViewDisposeWatch.cpp.o build/libdgl-opengl.a build/dgl
-        make -C tests/au-view au USE_WEB_VIEW=true -j5
-        make -C tests ../build/tests/AUViewDispose USE_WEB_VIEW=false -j5
-        status=0
-        ./build/tests/AUViewDispose bin/d_au_view_test.component > build/tests/AUViewDispose.log 2>&1 || status=$?
-        cat build/tests/AUViewDispose.log
-        if [ "$status" -ne 0 ]; then
-          # an AddressSanitizer report ends in its legend: its SUMMARY line names the error
-          message=$(grep -m 1 '^SUMMARY: AddressSanitizer' build/tests/AUViewDispose.log \
-            || grep -v 'TODO Lookup' build/tests/AUViewDispose.log | tail -n 3 | tr '\n' ' ')
-          echo "::error title=AU view outliving its unit under AddressSanitizer::${message:-the test printed nothing}"
-          exit "$status"
-        fi
     # gnu++98 dropped: this fork's C++ floor is C++11 (std::atomic in the CLAP wrapper)
     - name: As C++11 mode
       env:
