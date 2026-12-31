@@ -128,6 +128,12 @@ static uint translateVST3Modifiers(const int64_t modifiers) noexcept
     return dglmods;
 }
 
+// whether two sizes are the same but for a pixel lost or won in scaling
+static bool isSizeWithinRounding(const uint width1, const uint height1, const uint width2, const uint height2) noexcept
+{
+    return std::abs(static_cast<int>(width1 - width2)) <= 1 && std::abs(static_cast<int>(height1 - height2)) <= 1;
+}
+
 /**
  * Helper class for getting a native idle timer.
  */
@@ -231,7 +237,8 @@ public:
     }
    #endif
 
-    void postInit(uint32_t nextWidth, uint32_t nextHeight)
+    // nextIsPredicted: the size the host gave its frame before it attached the view is the one get_size predicted
+    void postInit(uint32_t nextWidth, uint32_t nextHeight, const bool nextIsPredicted)
     {
         if (fIsResizingFromHost && nextWidth > 0 && nextHeight > 0)
         {
@@ -243,8 +250,20 @@ public:
 
             if (fUI.getWidth() != nextWidth || fUI.getHeight() != nextHeight)
             {
-                d_debug("postInit sets new size as %u %u", nextWidth, nextHeight);
-                fUI.setWindowSizeFromHost(nextWidth, nextHeight);
+                // The window came out at another size than predicted, a parent on a monitor with another scale
+                // factor being one way. The host did not choose that size, so ask it to match the window.
+                // Not for the one pixel that a UI with automatic scaling rounds to.
+                if (nextIsPredicted && ! isSizeWithinRounding(fUI.getWidth(), fUI.getHeight(), nextWidth, nextHeight)
+                    && fFrame != nullptr && requestSize(fUI.getWidth(), fUI.getHeight()))
+                {
+                    d_debug("postInit made the host take the size %u %u", fUI.getWidth(), fUI.getHeight());
+                }
+                else
+                {
+                    d_debug("postInit sets new size as %u %u", nextWidth, nextHeight);
+                    fIsResizingFromPlugin = false;
+                    fUI.setWindowSizeFromHost(nextWidth, nextHeight);
+                }
             }
         }
         else if (fNeedsResizeFromPlugin)
@@ -793,12 +812,6 @@ private:
         DAF_SAFE_ASSERT_RETURN(fFrame != nullptr,);
         DAF_SAFE_ASSERT_RETURN(width != 0 && height != 0,);
 
-       #ifdef DAF_OS_MAC
-        const double scaleFactor = fUI.getScaleFactor();
-        width /= scaleFactor;
-        height /= scaleFactor;
-       #endif
-
         if (fIsResizingFromHost)
         {
             if (fNeedsResizeFromPlugin)
@@ -816,6 +829,20 @@ private:
             d_debug("plugin->host setSize %u %u (OK)", width, height);
         }
 
+        requestSize(width, height);
+    }
+
+    // whether the host takes the size: it says so, or it has already called on_size by the time it answers
+    bool requestSize(uint width, uint height)
+    {
+        DAF_SAFE_ASSERT_RETURN(fFrame != nullptr, false);
+
+       #ifdef DAF_OS_MAC
+        const double scaleFactor = fUI.getScaleFactor();
+        width /= scaleFactor;
+        height /= scaleFactor;
+       #endif
+
         fIsResizingFromPlugin = true;
 
         v3_view_rect rect;
@@ -823,7 +850,7 @@ private:
         rect.right = width;
         rect.bottom = height;
         fNextPluginRect = rect;
-        v3_cpp_obj(fFrame)->resize_view(fFrame, fView, &rect);
+        return v3_cpp_obj(fFrame)->resize_view(fFrame, fView, &rect) == V3_OK || ! fIsResizingFromPlugin;
     }
 
     static void setSizeCallback(void* const ptr, const uint width, const uint height)
@@ -1094,6 +1121,8 @@ struct daf_plugin_view : v3_plugin_view_cpp {
     v3_plugin_frame** frame;
     v3_run_loop** runloop;
     uint32_t nextWidth, nextHeight;
+    uint32_t predictedWidth, predictedHeight; // what get_size last answered before being attached
+    bool nextIsPredicted; // next size is that answer, not one the host chose; always false on macOS
     bool sizeRequestedBeforeBeingAttached;
 
     daf_plugin_view(v3_funknown** const owner, v3_host_application** const host,
@@ -1107,6 +1136,9 @@ struct daf_plugin_view : v3_plugin_view_cpp {
           runloop(nullptr),
           nextWidth(0),
           nextHeight(0),
+          predictedWidth(0),
+          predictedHeight(0),
+          nextIsPredicted(false),
           sizeRequestedBeforeBeingAttached(false)
     {
         d_debug("daf_plugin_view() with hostApplication %p", hostApplication);
@@ -1330,9 +1362,12 @@ struct daf_plugin_view : v3_plugin_view_cpp {
                 }
                #endif
 
-                view->uivst3->postInit(view->nextWidth, view->nextHeight);
+                view->uivst3->postInit(view->nextWidth, view->nextHeight, view->nextIsPredicted);
                 view->nextWidth = 0;
                 view->nextHeight = 0;
+                view->predictedWidth = 0;
+                view->predictedHeight = 0;
+                view->nextIsPredicted = false;
                 view->sizeRequestedBeforeBeingAttached = false;
 
                #if DAF_VST3_USING_HOST_RUN_LOOP
@@ -1431,6 +1466,12 @@ struct daf_plugin_view : v3_plugin_view_cpp {
 
         double scaleFactor = view->scale != nullptr ? view->scale->scaleFactor : 0.0;
        #if defined(DAF_UI_DEFAULT_WIDTH) && defined(DAF_UI_DEFAULT_HEIGHT)
+       #ifndef DAF_OS_MAC
+        // A host that has given no scale factor by now gets a window created at the desktop's
+        // (see UI::PrivateData::createNextWindow), so predict the size with that same factor.
+        if (d_isZero(scaleFactor))
+            scaleFactor = getDesktopScaleFactor(0);
+       #endif
         if (d_isZero(scaleFactor))
             scaleFactor = 1.0;
         rect->right = DAF_UI_DEFAULT_WIDTH * scaleFactor;
@@ -1451,6 +1492,8 @@ struct daf_plugin_view : v3_plugin_view_cpp {
         rect->bottom /= scaleFactor;
        #endif
 
+        view->predictedWidth = static_cast<uint32_t>(rect->right);
+        view->predictedHeight = static_cast<uint32_t>(rect->bottom);
         return V3_OK;
     }
 
@@ -1468,6 +1511,12 @@ struct daf_plugin_view : v3_plugin_view_cpp {
 
         view->nextWidth = static_cast<uint32_t>(rect->right - rect->left);
         view->nextHeight = static_cast<uint32_t>(rect->bottom - rect->top);
+       #ifndef DAF_OS_MAC
+        // Decided now: the host may tell a scale factor and ask for the size again before it attaches the view.
+        // Not on macOS, where sizes are in points and no scale factor changes them.
+        view->nextIsPredicted = isSizeWithinRounding(view->nextWidth, view->nextHeight,
+                                                     view->predictedWidth, view->predictedHeight);
+       #endif
         return V3_OK;
     }
 

@@ -98,37 +98,45 @@ double getDesktopScaleFactor(const uintptr_t parentWindowHandle)
    #if defined(DAF_OS_WASM)
     return emscripten_get_device_pixel_ratio();
    #elif defined(DAF_OS_WINDOWS)
-    if (const HMODULE Shcore = LoadLibraryA("Shcore.dll"))
+    // Both calls answer for the DPI awareness that the parent window, or else the process, has, as the view itself does
+    // (puglWinGetViewScaleFactor in win.c). GetScaleFactorForMonitor rounds, for example from 150% to 140%.
+    typedef UINT(WINAPI* PFN_GetDpiForWindow)(HWND);
+    typedef HRESULT(WINAPI* PFN_GetDpiForMonitor)(HMONITOR, int, UINT*, UINT*);
+
+   #if defined(__GNUC__) && (__GNUC__ >= 9)
+    #pragma GCC diagnostic push
+    #pragma GCC diagnostic ignored "-Wcast-function-type"
+   #endif
+    UINT dpi = 0;
+
+    if (parentWindowHandle != 0)
+        if (const PFN_GetDpiForWindow GetDpiForWindow
+                = (PFN_GetDpiForWindow)GetProcAddress(GetModuleHandleA("user32.dll"), "GetDpiForWindow"))
+            dpi = GetDpiForWindow((HWND)parentWindowHandle);
+
+    if (dpi == 0)
     {
-        typedef HRESULT(WINAPI* PFN_GetProcessDpiAwareness)(HANDLE, DWORD*);
-        typedef HRESULT(WINAPI* PFN_GetScaleFactorForMonitor)(HMONITOR, DWORD*);
-
-      #if defined(__GNUC__) && (__GNUC__ >= 9)
-       #pragma GCC diagnostic push
-       #pragma GCC diagnostic ignored "-Wcast-function-type"
-      #endif
-        const PFN_GetProcessDpiAwareness GetProcessDpiAwareness
-            = (PFN_GetProcessDpiAwareness)GetProcAddress(Shcore, "GetProcessDpiAwareness");
-        const PFN_GetScaleFactorForMonitor GetScaleFactorForMonitor
-            = (PFN_GetScaleFactorForMonitor)GetProcAddress(Shcore, "GetScaleFactorForMonitor");
-      #if defined(__GNUC__) && (__GNUC__ >= 9)
-       #pragma GCC diagnostic pop
-      #endif
-
-        DWORD dpiAware = 0;
-        DWORD scaleFactor = 100;
-        if (GetProcessDpiAwareness && GetScaleFactorForMonitor
-            && GetProcessDpiAwareness(nullptr, &dpiAware) == 0 && dpiAware != 0)
+        if (const HMODULE Shcore = LoadLibraryA("Shcore.dll"))
         {
             const HMONITOR hMon = parentWindowHandle != 0
                                 ? MonitorFromWindow((HWND)parentWindowHandle, MONITOR_DEFAULTTOPRIMARY)
                                 : MonitorFromPoint(POINT(), MONITOR_DEFAULTTOPRIMARY);
-            GetScaleFactorForMonitor(hMon, &scaleFactor);
-        }
+            const int effectiveDpi = 0; // MDT_EFFECTIVE_DPI
+            UINT dpiY = 0;
 
-        FreeLibrary(Shcore);
-        return static_cast<double>(scaleFactor) / 100.0;
+            if (const PFN_GetDpiForMonitor GetDpiForMonitor
+                    = (PFN_GetDpiForMonitor)GetProcAddress(Shcore, "GetDpiForMonitor"))
+                if (GetDpiForMonitor(hMon, effectiveDpi, &dpi, &dpiY) != 0)
+                    dpi = 0;
+
+            FreeLibrary(Shcore);
+        }
     }
+   #if defined(__GNUC__) && (__GNUC__ >= 9)
+    #pragma GCC diagnostic pop
+   #endif
+
+    return dpi != 0 ? dpi / 96.0 : 1.0;
    #elif defined(HAVE_X11)
     ::Display* const display = XOpenDisplay(nullptr);
    #ifdef DGL_RUNTIME_BACKEND

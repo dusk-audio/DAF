@@ -17,9 +17,15 @@
 //
 //   plugin-embed-host embedded [vst3=PATH] [clap=PATH]
 //   plugin-embed-host edits vst3=PATH
+//   plugin-embed-host sizes vst3=PATH
 //
 // The second one is for the plug-in in tests/edit-at-close, whose editor begins edits as soon as it is connected and
 // has not ended all of them when it is closed: by then the host must have heard one end for each begin.
+//
+// The third one is for a plug-in with DAF_UI_DEFAULT_WIDTH and DAF_UI_DEFAULT_HEIGHT. Its host asks for the size and
+// gives its frame that size before it attaches the view, and tells no scale factor by then, as one workstation on
+// Windows does: the editor must keep the size that the scale factor of the desktop gives it. Not for macOS, where
+// sizes are in points.
 //
 // Linux also accepts vst2=PATH and clap-wayland=PATH and modes mixed (a Wayland main window with an X11
 // editor) and refused (a Wayland compositor with no X server, where an X11 attach must be rejected).
@@ -119,6 +125,26 @@ struct PluginModule {
 };
 
 static ExternalEditorWindow* sEditor = nullptr;
+
+// how embedVst3 sizes the frame and the view before it attaches the view, and the sizes it finds ("sizes")
+struct Sizing {
+    const char* scaleBefore; // DAF_SCALE_FACTOR as the host asks for the size
+    const char* scaleAttach; // and as it attaches the view
+    float scaleTold;         // the one the host tells in between, before it asks for the size again (0 for none)
+    int extraWidth;          // the host's own choice on top of the size it got
+    enum { kResizes, kRefuses, kResizesAndRefuses } answer; // what the host does when asked for another size
+    v3_view_rect asked, resized, after;
+};
+static Sizing* sSizing = nullptr;
+
+static void setDesktopScale(const char* const scale)
+{
+   #ifdef _WIN32
+    _putenv_s("DAF_SCALE_FACTOR", scale);
+   #else
+    setenv("DAF_SCALE_FACTOR", scale, 1);
+   #endif
+}
 
 static bool resizeEditor(const uint32_t width, const uint32_t height)
 {
@@ -447,8 +473,18 @@ static v3_result V3_API vst3HostCreateInstance(void*, v3_tuid classId, v3_tuid, 
     return *obj != nullptr ? V3_OK : V3_NOT_IMPLEMENTED;
 }
 
-static v3_result V3_API vst3HostResize(void*, v3_plugin_view**, v3_view_rect* const rect)
+static v3_result V3_API vst3HostResize(void*, v3_plugin_view** const view, v3_view_rect* const rect)
 {
+    if (sSizing != nullptr)
+    {
+        sSizing->resized = *rect;
+        if (sSizing->answer == Sizing::kRefuses)
+            return V3_FALSE;
+        v3_cpp_obj(view)->on_size(view, rect);
+        if (sSizing->answer == Sizing::kResizesAndRefuses)
+            return V3_FALSE;
+    }
+
     const auto width = rect->right - rect->left;
     const auto height = rect->bottom - rect->top;
     return width > 0 && height > 0 && resizeEditor(static_cast<uint32_t>(width), static_cast<uint32_t>(height))
@@ -565,10 +601,30 @@ static bool embedVst3(const char* const path, const uintptr_t parent)
 
     v3_cpp_obj(view)->set_frame(view, reinterpret_cast<v3_plugin_frame**>(&sPluginFrame));
 
+    if (sSizing != nullptr)
+    {
+        setDesktopScale(sSizing->scaleBefore);
+        v3_cpp_obj(view)->get_size(view, &sSizing->asked);
+        v3_view_rect frame = sSizing->asked;
+        frame.right += sSizing->extraWidth;
+        v3_cpp_obj(view)->on_size(view, &frame);
+        setDesktopScale(sSizing->scaleAttach);
+        v3_plugin_view_content_scale** scale = nullptr;
+        if (sSizing->scaleTold != 0.0f
+            && v3_cpp_obj_query_interface(view, v3_plugin_view_content_scale_iid, &scale) == V3_OK)
+        {
+            v3_cpp_obj(scale)->set_content_scale_factor(scale, sSizing->scaleTold);
+            v3_cpp_obj_unref(scale);
+            v3_cpp_obj(view)->get_size(view, &frame);
+        }
+    }
+
     const bool embedded = v3_cpp_obj(view)->attached(view, reinterpret_cast<void*>(parent),
                                                      V3_VIEW_PLATFORM_TYPE_NATIVE) == V3_OK;
     if (embedded)
     {
+        if (sSizing != nullptr)
+            v3_cpp_obj(view)->get_size(view, &sSizing->after);
         if (sEditor != nullptr)
             sEditor->focusContent();
         sClosing = sActWhileClosing ? controller : nullptr;
@@ -783,6 +839,74 @@ static int checkEdits(const int argc, char* argv[], const uintptr_t parent)
     return status;
 }
 
+// tests/plugin-editor-host builds examples/Parameters for this one.
+static int checkSizes(const int argc, char* argv[], const uintptr_t parent)
+{
+    if (argc != 3 || std::strncmp(argv[2], "vst3=", 5) != 0)
+    {
+        fprintf(stderr, "sizes needs one vst3=PATH\n");
+        return 2;
+    }
+
+    // Each case: the scale factor as the host asks for the size and as it attaches the view, which are two in a host
+    // whose window is on another monitor than the main one; the one it tells in between, if any; the width it adds;
+    // its answer to a request for another size.
+    // Then the size it must get, the one it must be asked for (0 for none) and the editor's in the end, all of them
+    // in units of the unscaled one, without the added width.
+    static const struct {
+        const char* name;
+        const char* before;
+        const char* attach;
+        float told;
+        int extraWidth;
+        decltype(Sizing::answer) answer;
+        double asked, resized, after;
+    } cases[] = {
+        { "unscaled",                               "1",   "1",   0.0f, 0,  Sizing::kResizes, 1.0, 0.0, 1.0 },
+        { "scaled",                                 "1.5", "1.5", 0.0f, 0,  Sizing::kResizes, 1.5, 0.0, 1.5 },
+        { "attached at another scale",              "1",   "1.5", 0.0f, 0,  Sizing::kResizes, 1.0, 1.5, 1.5 },
+        { "attached at another scale, host fixed",  "1",   "1.5", 0.0f, 0,  Sizing::kRefuses, 1.0, 1.5, 1.0 },
+        { "attached at another scale, resized by a host that says no",
+                                                    "1",   "1.5", 0.0f, 0,  Sizing::kResizesAndRefuses, 1.0, 1.5, 1.5 },
+        { "attached at another scale, host's size", "1",   "1.5", 0.0f, 40, Sizing::kResizes, 1.0, 0.0, 1.0 },
+        { "told a scale after sizing the frame",    "1",   "1",   1.5f, 0,  Sizing::kResizes, 1.0, 1.5, 1.5 },
+    };
+
+    setUpVst3Host();
+    int status = 0;
+    int unscaledWidth = 0, unscaledHeight = 0;
+    for (const auto& c : cases)
+    {
+        Sizing sizing = { c.before, c.attach, c.told, c.extraWidth, c.answer, {}, {}, {} };
+        sSizing = &sizing;
+        const bool embedded = embedVst3(argv[2] + 5, parent);
+        sSizing = nullptr;
+
+        const v3_view_rect& asked = sizing.asked;
+        const v3_view_rect& resized = sizing.resized;
+        const v3_view_rect& after = sizing.after;
+        if (unscaledWidth == 0)
+        {
+            unscaledWidth = asked.right - asked.left;
+            unscaledHeight = asked.bottom - asked.top;
+        }
+        const auto matches = [unscaledWidth, unscaledHeight](const v3_view_rect& rect, const double scale,
+                                                             const int extraWidth) {
+            return rect.right - rect.left == static_cast<int>(unscaledWidth * scale) + extraWidth
+                && rect.bottom - rect.top == static_cast<int>(unscaledHeight * scale);
+        };
+        const bool ok = embedded && unscaledWidth > 0 && unscaledHeight > 0 && matches(asked, c.asked, 0)
+                     && matches(resized, c.resized, 0) && matches(after, c.after, c.extraWidth);
+        printf("plugin-embed-host: %s: told %dx%d, asked the host for %dx%d, ended at %dx%d%s\n", c.name,
+               asked.right - asked.left, asked.bottom - asked.top,
+               resized.right - resized.left, resized.bottom - resized.top,
+               after.right - after.left, after.bottom - after.top, ok ? "" : ", which is wrong");
+        if (! ok)
+            status = 1;
+    }
+    return status;
+}
+
 static int checkPlugins(const int argc, char* argv[], const uintptr_t parent, const bool expectEmbedded)
 {
     setUpVst3Host();
@@ -866,9 +990,11 @@ int main(const int argc, char* argv[])
    #endif
     const bool embedded = argc > 1 && std::strcmp(argv[1], "embedded") == 0;
     const bool edits = argc > 1 && std::strcmp(argv[1], "edits") == 0;
-    if (argc < 3 || (!embedded && !edits && !mixed && !refused))
+    const bool sizes = argc > 1 && std::strcmp(argv[1], "sizes") == 0;
+    if (argc < 3 || (!embedded && !edits && !sizes && !mixed && !refused))
     {
-        std::fprintf(stderr, "usage: %s embedded [vst3=PATH] [clap=PATH]\n       %s edits vst3=PATH\n", argv[0], argv[0]);
+        std::fprintf(stderr, "usage: %s embedded [vst3=PATH] [clap=PATH]\n       %s edits vst3=PATH\n"
+                             "       %s sizes vst3=PATH\n", argv[0], argv[0], argv[0]);
        #ifdef __linux__
         std::fprintf(stderr, "Linux also supports mixed, refused, vst2=PATH, and clap-wayland=PATH.\n");
        #endif
@@ -923,6 +1049,9 @@ int main(const int argc, char* argv[])
 
     if (edits)
         return checkEdits(argc, argv, parent);
+
+    if (sizes)
+        return checkSizes(argc, argv, parent);
 
     if (!mixed)
         return checkPlugins(argc, argv, parent, true);

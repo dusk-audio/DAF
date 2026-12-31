@@ -39,6 +39,18 @@ add_test(NAME plugin-edits-at-close COMMAND plugin-embed-host edits "vst3=${edit
 # the UI ends some of its edits after the view has: DAF must take that without an assertion
 set_tests_properties(plugin-edits-at-close PROPERTIES TIMEOUT 45 FAIL_REGULAR_EXPRESSION "assertion failure")
 
+# an editor in a host that sizes its frame before it attaches the view, on a desktop with a scale factor
+if(NOT APPLE)
+  daf_add_plugin(sized-editor
+    TARGETS vst3
+    FILES_DSP "${DAF_ROOT}/examples/Parameters/ExamplePluginParameters.cpp"
+    FILES_UI "${DAF_ROOT}/examples/Parameters/ExampleUIParameters.cpp")
+  target_include_directories(sized-editor PUBLIC "${DAF_ROOT}/examples/Parameters")
+  add_dependencies(plugin-embed-host sized-editor-vst3)
+  add_test(NAME plugin-editor-sizes COMMAND plugin-embed-host sizes "vst3=$<TARGET_FILE:sized-editor-vst3>")
+  set_tests_properties(plugin-editor-sizes PROPERTIES TIMEOUT 45 FAIL_REGULAR_EXPRESSION "assertion failure")
+endif()
+
 set(DAF_EDITOR_TEST_PLUGIN_DIR "" CACHE PATH "Directory containing the built d_meters plug-ins")
 if(DAF_EDITOR_TEST_PLUGIN_DIR)
   set(vst3 "${DAF_EDITOR_TEST_PLUGIN_DIR}/d_meters.vst3")
