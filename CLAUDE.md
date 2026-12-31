@@ -82,6 +82,16 @@ incl. a native ARM Linux runner and a single MSVC x64 leg) and `wayland.yml` (Wa
 container build, X11 regression, clap-validator, pluginval + LV2 validation). Anything relying on
 external package repositories is deliberately kept out of them.
 
+macOS is not in the workflows, because GitHub's Macs are often not available: a job that gets none
+is cancelled, or waits for a long time. After a push, run `.github/run-macos-checks.sh --report
+<user@host>` (or set `DAF_MAC_HOST`). It runs `.github/macos-checks.sh`, the make and CMake builds
+with the AU, Cocoa, VST3 and CLAP tests, for HEAD on a Mac of our own over ssh, and sends the result
+to GitHub as the commit status "macOS (arm64)". It takes about 6 minutes. A pull request is ready to
+merge when that status is green as well. The ruleset does not require it, so look for it before
+merging. After a merge the same command checks `main`. A new macOS test goes into `macos-checks.sh`.
+There is no self-hosted runner, and none may be added: the repository is public, and a workflow from
+a pull request could then run code on that Mac.
+
 Each workflow runs on every push, documentation included. Its first job, `changes`, runs
 `.github/code-changed.sh` to decide whether anything needs building: on a branch it compares the
 branch with main, on main what the push added. When only Markdown, `.vscode/` or a root `LICENSE*`

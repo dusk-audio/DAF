@@ -283,74 +283,7 @@ jobs:
       - name: Show built files
         run: ls -l bin/
 
-  # No macos-13 or macos-14 job: GitHub is deprecating the 13 image, and
-  # macos-15 covers the newer-SDK risk that 14 merely duplicated.
-  # Universal binaries cover the arm64 slice we ship (and the x86_64 one for
-  # free). macos-intel and macos-10.15 dropped: both target Intel Macs, which
-  # nothing here is shipped for.
-  #
-  # Inline steps rather than dpf-cmake-action, which configures for macOS 10.12
-  # and has no input to change that: this builds for DAF's own default
-  # deployment target (11.0, see Makefile.base.mk), as the plugins ship. The
-  # steps are otherwise the action's: Homebrew's cairo removed so that nothing
-  # links it, a universal Release build, and the bundles packaged.
-  macos-15:
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Remove Homebrew cairo
-        run: brew uninstall --ignore-dependencies -f cairo
-      - name: Configure CMake
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release '-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64'
-      - name: Build all
-        run: cmake --build build -j "$(sysctl -n hw.logicalcpu)"
-      - name: Verify the example application
-        run: |
-          plutil -lint build/bin/daf-example.app/Contents/Info.plist
-          codesign --verify --deep --strict --verbose=2 build/bin/daf-example.app
-      - name: Test the bundle and signature of an application
-        run: |
-          cmake -S tests/application -B build-application -DCMAKE_BUILD_TYPE=Release '-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64'
-          cmake --build build-application -j "$(sysctl -n hw.logicalcpu)"
-          ctest --test-dir build-application --output-on-failure --no-tests=error
-      - name: Test standalone audio devices
-        run: |
-          cmake -S tests/audio-devices -B build-audio-tests -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-audio-tests -j "$(sysctl -n hw.logicalcpu)"
-          ctest --test-dir build-audio-tests --output-on-failure
-      - name: Test standalone MIDI devices
-        run: |
-          cmake -S tests/midi-devices -B build-midi-tests -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-midi-tests -j "$(sysctl -n hw.logicalcpu)"
-          ctest --test-dir build-midi-tests --output-on-failure --no-tests=error
-      - name: Test top-level window state
-        run: |
-          cmake -S tests/window-state -B build-window-state -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-window-state -j "$(sysctl -n hw.logicalcpu)"
-          ctest --test-dir build-window-state -V
-      - name: Test the native file dialog
-        run: |
-          cmake -S tests/file-browser -B build-file-browser -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-file-browser -j "$(sysctl -n hw.logicalcpu)"
-          ctest --test-dir build-file-browser --output-on-failure --no-tests=error
-      - name: Embed CLAP and VST3 editors
-        run: |
-          cmake -S tests/plugin-editor-host -B build-editor-host -DCMAKE_BUILD_TYPE=Release \
-            -DDAF_EDITOR_TEST_PLUGIN_DIR="$PWD/build/bin"
-          cmake --build build-editor-host -j "$(sysctl -n hw.logicalcpu)"
-          ctest --test-dir build-editor-host --output-on-failure --no-tests=error
-      - name: Package bundles
-        run: ./utils/package-osx-bundles.sh
-      # the script writes the per-format packages and the product installer to build/, next to bin/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-universal
-          path: build/*.pkg
-          if-no-files-found: error
+  # No macOS job: those checks run on a Mac of our own, see .github/run-macos-checks.sh.
 
   # The only Windows leg: products ship MSVC x64. 32-bit and Windows-on-ARM
   # were dropped with the targets nothing is shipped for.
@@ -417,7 +350,7 @@ jobs:
   # passed, or was skipped because .github/code-changed.sh found nothing to build. A job added to
   # this workflow must be added to needs here as well, or nothing requires it.
   cmake-passed:
-    needs: [changes, ubuntu-22-04, runtime-backend, ubuntu-arm, macos-15, msvc-win64]
+    needs: [changes, ubuntu-22-04, runtime-backend, ubuntu-arm, msvc-win64]
     # Reports also when a job above failed or the run was cancelled, rather than being skipped: a
     # required check counts a skipped job as passing.
     if: always()
