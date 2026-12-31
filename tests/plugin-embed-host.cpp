@@ -852,7 +852,7 @@ static int checkSizes(const int argc, char* argv[], const uintptr_t parent)
     // whose window is on another monitor than the main one; the one it tells in between, if any; the width it adds;
     // its answer to a request for another size.
     // Then the size it must get, the one it must be asked for (0 for none) and the editor's in the end, all of them
-    // widths in units of the unscaled one, without the added width.
+    // in units of the unscaled one, without the added width.
     static const struct {
         const char* name;
         const char* before;
@@ -874,7 +874,7 @@ static int checkSizes(const int argc, char* argv[], const uintptr_t parent)
 
     setUpVst3Host();
     int status = 0;
-    int unscaled = 0;
+    int unscaledWidth = 0, unscaledHeight = 0;
     for (const auto& c : cases)
     {
         Sizing sizing = { c.before, c.attach, c.told, c.extraWidth, c.answer, {}, {}, {} };
@@ -882,16 +882,25 @@ static int checkSizes(const int argc, char* argv[], const uintptr_t parent)
         const bool embedded = embedVst3(argv[2] + 5, parent);
         sSizing = nullptr;
 
-        const int asked = sizing.asked.right - sizing.asked.left;
-        const int resized = sizing.resized.right - sizing.resized.left;
-        const int after = sizing.after.right - sizing.after.left;
-        if (unscaled == 0)
-            unscaled = asked;
-        const bool ok = embedded && unscaled > 0 && asked == static_cast<int>(unscaled * c.asked)
-                     && resized == static_cast<int>(unscaled * c.resized)
-                     && after == static_cast<int>(unscaled * c.after) + c.extraWidth;
-        printf("plugin-embed-host: %s: told width %d, asked the host for %d, ended at %d%s\n",
-               c.name, asked, resized, after, ok ? "" : ", which is wrong");
+        const v3_view_rect& asked = sizing.asked;
+        const v3_view_rect& resized = sizing.resized;
+        const v3_view_rect& after = sizing.after;
+        if (unscaledWidth == 0)
+        {
+            unscaledWidth = asked.right - asked.left;
+            unscaledHeight = asked.bottom - asked.top;
+        }
+        const auto matches = [unscaledWidth, unscaledHeight](const v3_view_rect& rect, const double scale,
+                                                             const int extraWidth) {
+            return rect.right - rect.left == static_cast<int>(unscaledWidth * scale) + extraWidth
+                && rect.bottom - rect.top == static_cast<int>(unscaledHeight * scale);
+        };
+        const bool ok = embedded && unscaledWidth > 0 && unscaledHeight > 0 && matches(asked, c.asked, 0)
+                     && matches(resized, c.resized, 0) && matches(after, c.after, c.extraWidth);
+        printf("plugin-embed-host: %s: told %dx%d, asked the host for %dx%d, ended at %dx%d%s\n", c.name,
+               asked.right - asked.left, asked.bottom - asked.top,
+               resized.right - resized.left, resized.bottom - resized.top,
+               after.right - after.left, after.bottom - after.top, ok ? "" : ", which is wrong");
         if (! ok)
             status = 1;
     }
