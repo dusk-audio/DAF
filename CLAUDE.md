@@ -86,22 +86,22 @@ macOS is not in the workflows, because GitHub's Macs are often not available: a 
 is cancelled, or waits for a long time. After a push, run `.github/run-macos-checks.sh --report
 <user@host>` (or set `DAF_MAC_HOST`). It runs `.github/macos-checks.sh`, the make and CMake builds
 with the AU, Cocoa, VST3 and CLAP tests, for HEAD on a Mac of our own over ssh, and sends the result
-to GitHub as the commit status "macOS (arm64)". It takes about 6 minutes. A pull request is ready to
-merge when that status is green as well. The ruleset does not require it, so look for it before
-merging. After a merge the same command checks `main`. A new macOS test goes into `macos-checks.sh`.
-There is no self-hosted runner, and none may be added: the repository is public, and a workflow from
-a pull request could then run code on that Mac.
+to GitHub as the commit status "macOS (arm64)". It takes about 6 minutes. The ruleset requires that
+status, for a change to the documentation as well: there the script sends it without a run. After a
+merge the same command checks `main`. A new macOS test goes into `macos-checks.sh`. There is no
+self-hosted runner, and none may be added: the repository is public, and a workflow from a pull
+request could then run code on that Mac.
 
 Each workflow runs on every push, documentation included. Its first job, `changes`, runs
 `.github/code-changed.sh` to decide whether anything needs building: on a branch it compares the
 branch with main, on main what the push added. When only Markdown, `.vscode/` or a root `LICENSE*`
 changed, every other job skips itself. The last job, `build-passed`, `cmake-passed` or
-`wayland-passed`, passes when every job before it passed or was skipped that way, and those three
-are the only checks the "Protect main" ruleset requires. A job added to a workflow must be added
-to that workflow's `*-passed` `needs` as well, or nothing requires it. Do not go back to
-`paths-ignore` on the trigger: a push it filtered out ran no workflow, so the required checks were
-never reported, and a pull request whose last push only touched documentation could not be merged
-without an admin override.
+`wayland-passed`, passes when every job before it passed or was skipped that way, and the "Protect
+main" ruleset requires those three and "macOS (arm64)", nothing else. A job added to a workflow
+must be added to that workflow's `*-passed` `needs` as well, or nothing requires it. Do not go back
+to `paths-ignore` on the trigger: a push it filtered out ran no workflow, so the required checks
+were never reported, and a pull request whose last push only touched documentation could not be
+merged without an admin override.
 
 Each workflow also has a `runtime-backend` job for the `DGL_BACKEND=both` build, which picks X11 or
 Wayland at runtime (see `dgl/src/runtime-backend.md`). In `build.yml` it runs the tests under Xvfb,
